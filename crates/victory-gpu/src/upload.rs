@@ -87,6 +87,37 @@ pub(crate) fn reserve(len: usize) -> Option<usize> {
     (at != 0).then_some(at)
 }
 
+/// Owns a low, write-watched allocation until its address shadow is gone.
+/// Do not use this for the process-lifetime registered upload arenas yet.
+pub(crate) struct Reservation {
+    at: usize,
+    len: usize,
+}
+
+impl Reservation {
+    pub(crate) fn new(len: usize) -> Option<Self> {
+        reserve(len).map(|at| Self { at, len })
+    }
+
+    pub(crate) fn address(&self) -> usize {
+        self.at
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.len
+    }
+}
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        use windows_sys::Win32::System::Memory::{MEM_RELEASE, VirtualFree};
+        // SAFETY: this is the base of a uniquely owned VirtualAlloc2 reservation.
+        if unsafe { VirtualFree(self.at as *mut _, 0, MEM_RELEASE) } == 0 {
+            tracing::warn!(address = self.at, "could not release address reservation");
+        }
+    }
+}
+
 impl Upload {
     pub(crate) fn new(len: usize) -> Option<Upload> {
         if !low() {

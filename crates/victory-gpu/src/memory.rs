@@ -224,8 +224,9 @@ impl Memory {
         let host = host()?;
         let bytes = u64::from(MEMORY_PAGES) * 8;
         // Zeroed, and watched for writes as the title's memory is.
-        let entries = crate::upload::reserve(bytes as usize)?;
-        let directory = crate::shadow::by_address(entries as u64, bytes)?;
+        let backing = crate::upload::Reservation::new(bytes as usize)?;
+        let entries = backing.address();
+        let directory = crate::shadow::by_address_owned(backing)?;
         crate::host::name(&directory.buffer, || "title memory by address: directory".into());
         let (faults, data) = host.shared_buffer(u64::from(MEMORY_FAULTS) * 4)?;
         crate::host::name(&faults, || "title memory by address: faults".into());
@@ -390,10 +391,11 @@ impl Memory {
 
     /// Another arena's pages.
     fn another(&mut self) -> bool {
-        let Some(at) = crate::upload::reserve(ARENA as usize) else {
+        let Some(backing) = crate::upload::Reservation::new(ARENA as usize) else {
             return false;
         };
-        let Some(n) = crate::shadow::by_address(at as u64, ARENA).and_then(|s| self.number(s)) else {
+        let at = backing.address();
+        let Some(n) = crate::shadow::by_address_owned(backing).and_then(|s| self.number(s)) else {
             return false;
         };
         self.arenas.push((n, at));

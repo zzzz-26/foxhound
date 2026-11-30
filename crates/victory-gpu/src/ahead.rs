@@ -124,6 +124,14 @@ fn fill() {
     let mut want = first();
     let mut said = false;
     loop {
+        // These buffers have never been handed to a list. Only drain speculative stock;
+        // on-demand resource creation remains available through Host.
+        if crate::residency::pressured() || crate::residency::critical_commit() {
+            drop_unused(&SHARED, 64);
+            drop_unused(&CARD, 64);
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            continue;
+        }
         let shared = SHARED.lock().unwrap_or_else(|e| e.into_inner()).len();
         let card = CARD.lock().unwrap_or_else(|e| e.into_inner()).len();
         let card_wanted = CARD_WANTED.load(Ordering::Relaxed);
@@ -151,15 +159,48 @@ fn fill() {
             std::thread::sleep(std::time::Duration::from_millis(if said { 20 } else { 50 }));
             continue;
         }
-        if more_shared
-            && let Some((buffer, data)) = host.shared_buffer_now(SIZE)
-        {
-            SHARED.lock().unwrap_or_else(|e| e.into_inner()).push(Shared(buffer, data as usize));
+        let mut failed = false;
+        if more_shared {
+            if let Some((buffer, data)) = host.shared_buffer_now(SIZE) {
+                SHARED.lock().unwrap_or_else(|e| e.into_inner()).push(Shared(buffer, data as usize));
+            } else {
+                failed = true;
+            }
         }
-        if more_card
-            && let Some(buffer) = host.uav_buffer(SIZE)
-        {
-            CARD.lock().unwrap_or_else(|e| e.into_inner()).push(Card(buffer));
+        if more_card {
+            if let Some(buffer) = host.uav_buffer(SIZE) {
+                CARD.lock().unwrap_or_else(|e| e.into_inner()).push(Card(buffer));
+            } else {
+                failed = true;
+            }
         }
+        if failed {
+            // Do not spin on a failing speculative allocation or repeatedly log OOM.
+            std::thread::sleep(std::time::Duration::from_millis(250));
+        }
+    }
+}
+
+/// Move unused objects out under the lock, but release D3D12 resources outside it.
+fn drop_unused<T>(store: &Mutex<Vec<T>>, max: usize) {
+    let removed = {
+        let mut store = store.lock().unwrap_or_else(|e| e.into_inner());
+        let from = store.len().saturating_sub(max);
+        store.split_off(from)
+    };
+    drop(removed);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn speculative_trim_is_bounded() {
+        let store = Mutex::new(vec![1, 2, 3, 4]);
+        drop_unused(&store, 2);
+        assert_eq!(*store.lock().unwrap(), vec![1, 2]);
+        drop_unused(&store, 64);
+        assert!(store.lock().unwrap().is_empty());
     }
 }

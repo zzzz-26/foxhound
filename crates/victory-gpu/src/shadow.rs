@@ -110,6 +110,10 @@ pub(crate) struct Shadow {
     /// and the bytes from the buffer's first byte to `start` (the heap
     /// begins on a 64 KiB line; a title buffer need not).
     place: Option<(windows::Win32::Graphics::Direct3D12::ID3D12Heap, u64)>,
+    // Only dedicated address arenas and the directory own their title-side memory.
+    // Keep these guards after the resource fields so they outlive resource destruction.
+    _address_backing: Option<crate::upload::Reservation>,
+    _address_card_budget: Option<AddressBudget<'static>>,
 }
 
 /// What a copy in the card's memory ([`cards`]) has beside the buffer
@@ -643,7 +647,7 @@ impl SentRuns {
             return;
         }
         match self.0.iter_mut().find(|s| s.0 == number) {
-            Some((_, all)) => *all = joined([std::mem::take(all), ranges].concat()),
+            Some((_, all)) => *all = union_joined(std::mem::take(all), ranges),
             None => self.0.push((number, ranges)),
         }
     }
@@ -900,6 +904,73 @@ fn joined(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
         }
     }
     out
+}
+
+/// Union of two already sorted/coalesced half-open interval sequences.
+fn union_joined(a: Vec<(usize, usize)>, b: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
+    if a.is_empty() { return b; }
+    if b.is_empty() { return a; }
+    let mut a = a.into_iter().peekable();
+    let mut b = b.into_iter().peekable();
+    let mut out: Vec<(usize, usize)> = Vec::with_capacity(a.len().saturating_add(b.len()));
+    loop {
+        let next = match (a.peek(), b.peek()) {
+            (Some(x), Some(y)) if x <= y => a.next(),
+            (Some(_), Some(_)) => b.next(),
+            (Some(_), None) => a.next(),
+            (None, Some(_)) => b.next(),
+            (None, None) => break,
+        };
+        let (from, to) = next.expect("nonempty interval input");
+        match out.last_mut() {
+            Some(last) if from <= last.1 => last.1 = last.1.max(to),
+            _ => out.push((from, to)),
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod memory_followup_tests {
+    use super::*;
+
+    #[test]
+    fn address_budget_rejects_without_charging_and_refunds_on_drop() {
+        let used = AtomicU64::new(0);
+        let first = AddressBudget::reserve(&used, 6, 10).unwrap();
+        assert!(AddressBudget::reserve(&used, 5, 10).is_none());
+        assert_eq!(used.load(Ordering::Relaxed), 6);
+        let second = AddressBudget::reserve(&used, 4, 10).unwrap();
+        assert_eq!(used.load(Ordering::Relaxed), 10);
+        drop(second);
+        drop(first);
+        assert_eq!(used.load(Ordering::Relaxed), 0);
+        used.store(u64::MAX, Ordering::Relaxed);
+        assert!(AddressBudget::reserve(&used, 1, u64::MAX).is_none());
+        assert_eq!(used.load(Ordering::Relaxed), u64::MAX);
+    }
+
+    #[test]
+    fn union_matches_sort_and_join_reference() {
+        let mut seed = 123u64;
+        let mut next = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (seed >> 32) as usize
+        };
+        for _ in 0..1000 {
+            let a = joined((0..next() % 40).map(|_| {
+                let from = next() % 500;
+                (from, from + 1 + next() % 20)
+            }).collect());
+            let b = joined((0..next() % 40).map(|_| {
+                let from = next() % 500;
+                (from, from + 1 + next() % 20)
+            }).collect());
+            let expected = joined([a.clone(), b.clone()].concat());
+            assert_eq!(union_joined(a, b), expected);
+        }
+        assert_eq!(union_joined(vec![(0, 2), (5, 8)], vec![(2, 5)]), vec![(0, 8)]);
+    }
 }
 
 /// Runs of pieces to hash again (`Host::card_before`), those that overlap
@@ -3814,6 +3885,8 @@ impl Shadow {
             wc: AtomicU8::new(0),
             mapped: false,
             place: None,
+            _address_backing: None,
+            _address_card_budget: None,
         }
     }
 
@@ -6238,6 +6311,35 @@ pub(crate) fn small_buffer_in(address: u64, len: u64, most: u64) -> bool {
 /// the only place that has it. The CPU's side holds the bytes as they were
 /// last taken, and only dwords that changed since go up.
 pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
+    address_shadow(start, len, None)
+}
+
+pub(crate) fn by_address_owned(backing: crate::upload::Reservation) -> Option<Arc<Shadow>> {
+    address_shadow(backing.address() as u64, backing.len() as u64, Some(backing))
+}
+
+// Logical local-memory allowance for address shadows (not DXGI residency).
+struct AddressBudget<'a> {
+    used: &'a AtomicU64,
+    bytes: u64,
+}
+
+impl<'a> AddressBudget<'a> {
+    fn reserve(used: &'a AtomicU64, bytes: u64, limit: u64) -> Option<Self> {
+        used.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |old| {
+            old.checked_add(bytes).filter(|&next| next <= limit)
+        }).ok()?;
+        Some(Self { used, bytes })
+    }
+}
+
+impl Drop for AddressBudget<'_> {
+    fn drop(&mut self) {
+        self.used.fetch_sub(self.bytes, Ordering::Relaxed);
+    }
+}
+
+fn address_shadow(start: u64, len: u64, backing: Option<crate::upload::Reservation>) -> Option<Arc<Shadow>> {
     let host = host()?;
     if !cards() || !host.card_ready() {
         return None;
@@ -6249,18 +6351,19 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
     static USED: AtomicU64 = AtomicU64::new(0);
     let most = *MOST.get_or_init(|| {
         let mb = std::env::var("VICTORY_MEMORY_CARD_MB").ok().and_then(|v| v.trim().parse::<u64>().ok());
-        mb.unwrap_or(4096) << 20
+        mb.unwrap_or(4096).saturating_mul(1 << 20)
     });
-    let room = host.video_memory().is_none_or(|[budget, used, ..]| used + len < budget / 100 * 97);
+    let room = host.video_memory().is_none_or(|[budget, used, ..]| used.saturating_add(len) < budget / 100 * 97);
     let (staging, data) = host.shared_buffer(len)?;
-    let on_card = if room && USED.fetch_add(len, Ordering::Relaxed) + len <= most {
-        host.uav_buffer(len)
+    let on_card = if room {
+        AddressBudget::reserve(&USED, len, most)
+            .and_then(|reservation| host.uav_buffer(len).map(|buffer| (buffer, reservation)))
     } else {
         None
     };
-    let buffer = match on_card {
-        Some(buffer) => buffer,
-        None => host.shared_buffer(len)?.0,
+    let (buffer, budget) = match on_card {
+        Some((buffer, reservation)) => (buffer, Some(reservation)),
+        None => (host.shared_buffer(len)?.0, None),
     };
     crate::host::name(&staging, || format!("title memory {start:#x}+{len:#x} by address, the CPU's side"));
     crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x} by address"));
@@ -6269,6 +6372,8 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
     // SAFETY: a live buffer.
     let gpu = unsafe { buffer.GetGPUVirtualAddress() };
     let mut shadow = Shadow::new(buffer, data, gpu, start, len);
+    shadow._address_backing = backing;
+    shadow._address_card_budget = budget;
     shadow.window = true;
     shadow.changes_only.store(true, Ordering::Relaxed);
     shadow.card = Some(Card {
@@ -6573,6 +6678,8 @@ struct ExactPolicy {
     many: usize,
     pool_limit: u64,
     count_global: bool,
+    /// Permit adding idle allocations to the recycling pool (sizing stays unchanged).
+    recycle: bool,
 }
 
 /// Lock-stratified cache and quarantined buffer pool for [`exact`]:
@@ -6665,7 +6772,7 @@ impl ExactStore {
         // included in `retired_sub`.
         let retired_sub = sample_retired();
         let mut to_retire: Vec<Arc<Shadow>> = Vec::new();
-        if policy.pool_limit > 0 {
+        if policy.pool_limit > 0 && policy.recycle {
             let mut pool = self.pool.lock().unwrap_or_else(|e| e.into_inner());
             for shadow in dead {
                 let bucket = exact_bucket(shadow.len);
@@ -6784,7 +6891,7 @@ impl ExactStore {
         if let Some(unused) = lost_race {
             // Never seen by any GPU command: return directly to the ready pool
             // (already zeroed), or drop outside locks if the pool is full.
-            if policy.pool_limit > 0 {
+            if policy.pool_limit > 0 && policy.recycle {
                 let mut pool = self.pool.lock().unwrap_or_else(|e| e.into_inner());
                 if pool.bytes.saturating_add(alloc_size) <= policy.pool_limit {
                     let recycled = RecycledBuffer {
@@ -6804,6 +6911,68 @@ impl ExactStore {
         }
 
         Some(out)
+    }
+
+    /// Periodic live-cache trimming independent of new cache misses. Never recycle
+    /// these evictions: they are being removed specifically to reduce memory use.
+    fn trim_live(&self, now_frame: u64, pressured: bool, live_limit: u64) -> (usize, u64) {
+        if (!pressured && live_limit == 0) || self.count.load(Ordering::Relaxed) == 0 {
+            return (0, 0);
+        }
+        if self.pruning.compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed).is_err() {
+            return (0, 0);
+        }
+        let _guard = PruneGuard(&self.pruning);
+        const MAX_ENTRIES: usize = 64;
+        const MAX_BYTES: u64 = 128 << 20;
+        let (dead, bytes) = {
+            let mut map = self.map.write().unwrap_or_else(|e| e.into_inner());
+            let mut remaining = if pressured { u64::MAX } else {
+                map.values().map(|(shadow, _)| shadow.width()).fold(0u64, u64::saturating_add)
+            };
+            if !pressured && remaining <= live_limit {
+                return (0, 0);
+            }
+            let mut keys = Vec::new();
+            let mut bytes = 0u64;
+            for (&key, (shadow, last_frame)) in map.iter() {
+                if !pressured && remaining <= live_limit {
+                    break;
+                }
+                if now_frame < last_frame.load(Ordering::Relaxed).saturating_add(EXACT_IDLE_FRAMES)
+                    || Arc::strong_count(shadow) != 1
+                    || crate::host::references(&shadow.buffer) != 1
+                {
+                    continue;
+                }
+                let width = shadow.width();
+                // Allow one large entry for forward progress; otherwise bound the batch.
+                if !keys.is_empty() && bytes.saturating_add(width) > MAX_BYTES {
+                    continue;
+                }
+                keys.push(key);
+                bytes = bytes.saturating_add(width);
+                remaining = remaining.saturating_sub(width);
+                if keys.len() >= MAX_ENTRIES || bytes >= MAX_BYTES {
+                    break;
+                }
+            }
+            let mut dead = Vec::with_capacity(keys.len());
+            for key in keys {
+                if let Some((shadow, _)) = map.remove(&key) {
+                    dead.push(shadow);
+                }
+            }
+            self.count.store(map.len(), Ordering::Relaxed);
+            (dead, bytes)
+        };
+        let count = dead.len();
+        // As in maybe_prune's overflow path, retire only after releasing the map lock.
+        // The retirement helper includes submissions already queued by the title.
+        for shadow in dead {
+            crate::host::retire(shadow);
+        }
+        (count, bytes)
     }
 
     /// Graduates retired entries and, under host memory pressure, drops ready
@@ -6835,7 +7004,17 @@ static EXACT: ExactStore = ExactStore::new();
 /// Called by [`let_go_idle`] during the once-per-second submission sweep.
 fn trim_exact_pool(pressured: bool) {
     let (_, finished_sub) = crate::host::submissions();
-    EXACT.trim(crate::frame::current(), finished_sub, pressured);
+    let frame = crate::frame::current();
+    EXACT.trim(frame, finished_sub, pressured);
+    // Opt-in normal-pressure soft limit until gameplay data establishes a good default.
+    // Zero leaves normal cache behavior unchanged; pressure trimming is independent.
+    static LIVE_LIMIT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let limit = *LIVE_LIMIT.get_or_init(|| std::env::var("VICTORY_EXACT_LIVE_MB")
+        .ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0).saturating_mul(1 << 20));
+    let (count, bytes) = EXACT.trim_live(frame, pressured, limit);
+    if count != 0 {
+        tracing::debug!(count, bytes, pressured, "retiring idle exact views outside recycling pool");
+    }
 }
 
 /// A copy of the title memory `[address, address + len)` that starts at
@@ -6863,6 +7042,7 @@ pub(crate) fn exact(address: u64, len: u64) -> Option<Arc<Shadow>> {
             many: EXACT_MANY,
             pool_limit: exact_pool_limit(),
             count_global: true,
+            recycle: !crate::residency::pressured(),
         },
         || {
             let (started, _) = crate::host::submissions();
@@ -7162,6 +7342,7 @@ mod exact_tests {
             many: 2,
             pool_limit: 4 * EXACT_MIN_ALLOC,
             count_global: false,
+            recycle: true,
         };
 
         // Invalid asks are rejected without touching the host.
@@ -7230,6 +7411,22 @@ mod exact_tests {
     }
 
     #[test]
+    fn exact_pressure_sweep_prunes_below_count_threshold_without_miss() {
+        if crate::host::host().is_none() { return; }
+        let store = ExactStore::new();
+        let policy = ExactPolicy { many: 256, pool_limit: 4 * EXACT_MIN_ALLOC, count_global: false, recycle: true };
+        let idle = store.get_or_create(0x30_0000, 512, 1, policy, || 0, || 0).unwrap();
+        let held = store.get_or_create(0x40_0000, 512, 1, policy, || 0, || 0).unwrap();
+        drop(idle);
+        assert_eq!(store.trim_live(1, true, 0), (0, 0));
+        assert_eq!(store.trim_live(1 + EXACT_IDLE_FRAMES, false, 0), (0, 0));
+        assert_eq!(store.trim_live(1 + EXACT_IDLE_FRAMES, true, 0), (1, EXACT_MIN_ALLOC));
+        assert_eq!(store.snapshot(), (1, 0, 0));
+        let hit = store.get_or_create(0x40_0000, 512, 4, policy, || 0, || 0).unwrap();
+        assert!(Arc::ptr_eq(&held, &hit));
+    }
+
+    #[test]
     fn exact_pool_disabled_keeps_256_byte_allocation_size() {
         if crate::host::host().is_none() {
             return; // no host GPU
@@ -7239,6 +7436,7 @@ mod exact_tests {
             many: 64,
             pool_limit: 0,
             count_global: false,
+            recycle: true,
         };
         let s = store.get_or_create(0x20_0000, 128, 1, disabled, || 0, || 0).unwrap();
         assert_eq!(s.width(), 256, "pool_limit=0 must not round small views up to 64 KiB");
@@ -7254,6 +7452,7 @@ mod exact_tests {
             many: 64,
             pool_limit: 16 * EXACT_MIN_ALLOC,
             count_global: false,
+            recycle: true,
         };
 
         let barrier = Arc::new(std::sync::Barrier::new(8));

@@ -508,7 +508,8 @@ impl Memory {
             return;
         }
         let started = std::time::Instant::now();
-        let answer = crate::watch::writes((first * PAGE) as usize, (end * PAGE) as usize, true);
+        let mut written = crate::submission_batch::JournalScratch::take();
+        let answer = crate::watch::writes_into((first * PAGE) as usize, (end * PAGE) as usize, true, &mut written);
         for page in first..end {
             let Some(held) = self.pages.get_mut(&page) else {
                 continue;
@@ -518,10 +519,8 @@ impl Memory {
             }
             held.looked = frame;
             self.stats.looked += 1;
-            let wrote = answer
-                .as_ref()
-                .map(|(_, w)| w.binary_search_by_key(&(page as usize), |w| w.0).map_or(0, |i| w[i].1));
-            let now = answer.as_ref().map_or(1, |a| a.0);
+            let wrote = answer.map(|_| written.binary_search_by_key(&(page as usize), |w| w.0).map_or(0, |i| written[i].1));
+            let now = answer.unwrap_or(1);
             let stale = held.taken == 0 || wrote.is_none_or(|w| w > held.taken);
             if !stale {
                 continue;
@@ -744,11 +743,12 @@ impl Memory {
     /// Every copy is brought up to date when `list` is submitted, after what
     /// it deferred so far (once until a copy of the title's intervenes).
     fn bring_up(&self, list: &HostList) {
-        let (start, len) = self.directory.1.span();
-        self.directory.1.refresh(list, start, len);
-        for shadow in &self.copies {
-            let (start, len) = shadow.span();
-            shadow.refresh(list, start, len);
+        // A directory-only refresh has no batch to amortize; keep the direct path.
+        if self.copies.is_empty() {
+            let (start, len) = self.directory.1.span();
+            self.directory.1.refresh(list, start, len);
+        } else {
+            list.defer_refresh_all(std::iter::once(&self.directory.1).chain(self.copies.iter()));
         }
     }
 

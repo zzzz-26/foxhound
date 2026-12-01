@@ -157,12 +157,6 @@ impl Journal {
         pos > 0 && self.ahead[pos - 1].1 >= last
     }
 
-    fn written_in(&self, first: usize, last: usize) -> Vec<(usize, u64)> {
-        let mut out = Vec::with_capacity(last.saturating_sub(first).min(16));
-        self.written_in_into(first, last, &mut out);
-        out
-    }
-
     fn written_in_into(&self, first: usize, last: usize, out: &mut Vec<(usize, u64)>) {
         out.clear();
         if last.saturating_sub(first) <= 4 {
@@ -958,10 +952,14 @@ fn ask_run(pieces: &[(usize, usize)], asked: &mut Vec<(usize, usize)>, written: 
 /// pages written since tracking began and the asking that last found each
 /// written, with the number of the asking that stands (as [`writes`] gives
 /// it). `None` if the kernel would have to be asked.
-pub(crate) fn asked(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)> {
+pub(crate) fn asked_into(start: usize, end: usize, out: &mut Vec<(usize, u64)>) -> Option<u64> {
+    out.clear();
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
     let j = journal();
-    j.ahead_contains(first, last).then(|| (j.ahead_asked, j.written_in(first, last)))
+    j.ahead_contains(first, last).then(|| {
+        j.written_in_into(first, last, out);
+        j.ahead_asked
+    })
 }
 
 /// The pages of `[start, end)` (whole pages) as last written, for pages

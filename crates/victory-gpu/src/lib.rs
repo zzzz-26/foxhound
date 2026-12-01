@@ -17,6 +17,8 @@
 
 #[cfg(windows)]
 mod ahead;
+#[cfg(any(windows, test))]
+mod memory_admission;
 mod ambient;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod capture;
@@ -77,6 +79,8 @@ mod write_ranges;
 mod hot_ranges;
 #[cfg(test)]
 mod hot_ranges_baseline;
+#[cfg(any(windows, test))]
+mod submission_batch;
 pub mod resource;
 pub mod root;
 #[cfg(windows)]

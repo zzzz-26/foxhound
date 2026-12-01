@@ -4310,8 +4310,9 @@ impl Shadow {
         }
         let base = start / PAGE;
         let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
-        busy.into_iter().any(|(a, e)| match crate::watch::asked(a, e) {
-            Some((_, written)) => crate::hot_ranges::stale_pages(base, &copied.pages, a / PAGE, e.div_ceil(PAGE), &written).next().is_some(),
+        let mut written = crate::submission_batch::JournalScratch::take();
+        busy.into_iter().any(|(a, e)| match crate::watch::asked_into(a, e, &mut written) {
+            Some(_) => crate::hot_ranges::stale_pages(base, &copied.pages, a / PAGE, e.div_ceil(PAGE), &written).next().is_some(),
             None => true,
         })
     }
@@ -4361,6 +4362,7 @@ impl Shadow {
         // Clipping keeps the starts ordered (ties need not be ordered by end).
         let busy = if crate::watch::light() { crate::hot_ranges::coalesce_sorted(busy) } else { busy };
         let base = start / PAGE;
+        let mut written = crate::submission_batch::JournalScratch::take();
         for (a, e) in busy {
             // As the refresh itself asks (`update_free`): the journal if
             // the submission's asking covered the range, else the kernel,
@@ -4368,7 +4370,7 @@ impl Shadow {
             // of view memory, which is guarded and not write-watched, and
             // those were all of run 99's cases: the flights were settled
             // 4-5 times a frame for "0 pages looked at".
-            let Some((now, written)) = crate::watch::writes(a, e, true) else {
+            let Some(now) = crate::watch::writes_into(a, e, true, &mut written) else {
                 note_stale(1);
                 return true;
             };
@@ -6218,15 +6220,26 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
     });
     let room = host.video_memory().is_none_or(|[budget, used, ..]| used + len < budget / 100 * 97);
     let (staging, data) = host.shared_buffer(len)?;
-    let on_card = if room && USED.fetch_add(len, Ordering::Relaxed) + len <= most {
-        host.uav_buffer(len)
+    let on_card = if room {
+        crate::memory_admission::try_card(&USED, len, most, || host.uav_buffer(len))
     } else {
         None
     };
+    // Placement diagnostics are cumulative successful allocation bytes, NOT live residency.
+    static SHARED_FALLBACK: AtomicU64 = AtomicU64::new(0);
+    static PLACEMENTS: AtomicU64 = AtomicU64::new(0);
+    let local = on_card.is_some();
     let buffer = match on_card {
         Some(buffer) => buffer,
         None => host.shared_buffer(len)?.0,
     };
+    if !local { SHARED_FALLBACK.fetch_add(len, Ordering::Relaxed); }
+    let n = PLACEMENTS.fetch_add(1, Ordering::Relaxed) + 1;
+    if n == 1 || n.is_multiple_of(64) {
+        tracing::info!(local_mib = USED.load(Ordering::Relaxed) >> 20,
+            fallback_mib = SHARED_FALLBACK.load(Ordering::Relaxed) >> 20,
+            budget_mib = most >> 20, "address-memory allocations (cumulative, includes current reservations)");
+    }
     crate::host::name(&staging, || format!("title memory {start:#x}+{len:#x} by address, the CPU's side"));
     crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x} by address"));
     // (Counted down with the windows' on the card when it goes.)

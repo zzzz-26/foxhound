@@ -8598,12 +8598,21 @@ impl HostList {
         len: usize,
     ) {
         let mut deferred = self.deferred();
+        Self::note_refresh(&mut deferred, shadow, address, len);
+    }
+
+    fn note_refresh(deferred: &mut Deferred, shadow: &std::sync::Arc<crate::shadow::Shadow>, address: usize, len: usize) {
         let key = (std::sync::Arc::as_ptr(shadow) as usize, address, len);
-        if deferred.refreshed.insert(key) {
-            deferred
-                .copies
-                .push(Step::Refresh(shadow.clone(), address, len));
-        }
+        crate::submission_batch::note_once(&mut deferred.refreshed, &mut deferred.copies, key, || Step::Refresh(shadow.clone(), address, len));
+    }
+
+    /// As defer_refresh, for complete shadows in recording order. No refresh
+    /// is omitted: the existing exact-key dedup and title-write boundaries remain.
+    pub(crate) fn defer_refresh_all<'a>(&self, shadows: impl IntoIterator<Item = &'a std::sync::Arc<crate::shadow::Shadow>>) {
+        crate::submission_batch::batch_locked(&self.deferred, shadows, |deferred, shadow| {
+            let (start, len) = shadow.span();
+            Self::note_refresh(deferred, shadow, start as usize, len as usize);
+        });
     }
 
     /// Shaders of the list write `[address, address + len)` of a buffer's

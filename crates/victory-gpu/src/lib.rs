@@ -71,6 +71,12 @@ pub mod queue;
 pub mod replay;
 #[cfg(windows)]
 mod residency;
+mod idle_pool;
+mod write_ranges;
+#[cfg(any(windows, test))]
+mod hot_ranges;
+#[cfg(test)]
+mod hot_ranges_baseline;
 pub mod resource;
 pub mod root;
 #[cfg(windows)]

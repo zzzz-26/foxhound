@@ -643,7 +643,7 @@ impl SentRuns {
             return;
         }
         match self.0.iter_mut().find(|s| s.0 == number) {
-            Some((_, all)) => *all = joined([std::mem::take(all), ranges].concat()),
+            Some((_, all)) => *all = crate::hot_ranges::merge_joined(std::mem::take(all), ranges),
             None => self.0.push((number, ranges)),
         }
     }
@@ -874,9 +874,13 @@ pub(crate) fn send_copied(dst: usize, len: usize) {
         if from >= to {
             continue;
         }
-        let busy: Vec<(usize, usize)> =
-            shadow.pending.lock().unwrap_or_else(|e| e.into_inner()).iter().copied().filter(|&(a, b)| a < to && b > from).collect();
-        for (a, b) in outside(from, to, busy) {
+        // The authoritative declarations are ordered by PR #108. Calculate
+        // gaps under the lock, but do not hold it while copying.
+        let gaps = {
+            let pending = shadow.pending.lock().unwrap_or_else(|e| e.into_inner());
+            crate::write_ranges::uncovered(from, to, pending.iter().copied())
+        };
+        for (a, b) in gaps {
             shadow.copy(a, b);
         }
     }
@@ -892,14 +896,7 @@ fn joined(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
     // (The sort that finds what is in order already: they come as a few
     // stretches of tens of thousands in order, put behind one another.)
     ranges.sort();
-    let mut out: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
-    for (from, to) in ranges {
-        match out.last_mut() {
-            Some(last) if from <= last.1 => last.1 = last.1.max(to),
-            _ => out.push((from, to)),
-        }
-    }
-    out
+    crate::hot_ranges::coalesce_sorted(ranges)
 }
 
 /// Runs of pieces to hash again (`Host::card_before`), those that overlap
@@ -1645,25 +1642,17 @@ mod relay_tests {
 }
 
 /// Snapshot memory kept for reuse (already touched, so no page faults).
-static POOL: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
+static POOL: Mutex<crate::idle_pool::Pool<Vec<u8>>> = Mutex::new(crate::idle_pool::Pool::new());
 
 /// An empty buffer with room for `n` bytes, from the pool if it has one
 /// of about that size: a small copy's snapshot took the 174 MB buffer kept
 /// for the big heap's, which then got another, until eight of them were
 /// reserved (1.4 GB in run 24).
 fn pooled(n: usize) -> Vec<u8> {
-    let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
     let most = n.saturating_mul(4).max(1 << 20);
-    let fit = pool
-        .iter()
-        .enumerate()
-        .filter(|(_, v)| v.capacity() >= n && v.capacity() <= most)
-        .min_by_key(|(_, v)| v.capacity())
-        .map(|(i, _)| i);
-    let mut v = match fit {
-        Some(i) => pool.swap_remove(i),
-        None => Vec::with_capacity(n),
-    };
+    let found = POOL.lock().unwrap_or_else(|e| e.into_inner()).best_fit_bounded(n as u64, most as u64);
+    // Allocation can fault or enter the heap: never hold the cache lock there.
+    let mut v = found.unwrap_or_else(|| Vec::with_capacity(n));
     v.clear();
     v
 }
@@ -1686,21 +1675,20 @@ fn snapshots_kept() -> usize {
 /// the largest, and of those the largest one and the next ones up to `KEPT`
 /// bytes in all.
 fn give_back(v: Vec<u8>) {
-    const KEPT: usize = 512 << 20;
-    let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
-    pool.push(v);
-    pool.sort_by_key(|v| std::cmp::Reverse(v.capacity()));
-    let (mut kept, mut total) = (0, 0usize);
-    for v in pool.iter().take(snapshots_kept()) {
-        total = total.saturating_add(v.capacity());
-        if kept > 0 && total > KEPT {
-            break;
-        }
-        kept += 1;
-    }
-    // (Given back to the kernel without the lock: milliseconds.)
-    let gone = pool.split_off(kept);
-    drop(pool);
+    let (rejected, gone) = {
+        let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+        let bytes = v.capacity() as u64;
+        let rejected = pool.put(v, bytes, crate::host::coarse_ms(), usize::MAX, u64::MAX);
+        (rejected, pool.keep_largest(snapshots_kept(), 512 << 20))
+    };
+    drop((rejected, gone));
+}
+
+pub(crate) fn trim_idle_snapshots() {
+    if !crate::idle_pool::trimming() { return; }
+    let pressure = crate::residency::pressured();
+    let gone = POOL.try_lock().ok().map(|mut pool|
+        pool.trim(crate::host::coarse_ms(), pressure, if pressure { 0 } else { 2 }));
     drop(gone);
 }
 
@@ -3411,16 +3399,7 @@ mod piece_tests {
 /// shaders read zeros there (fxceless/victory-fork#206: missing geometry
 /// with `VICTORY_LATE_WAIT`/`VICTORY_RELAY`).
 fn stale_pages_in(base: usize, copied: &[u64], a: usize, e: usize, written: &[(usize, u64)]) -> Vec<usize> {
-    (a / PAGE..e.div_ceil(PAGE))
-        .filter(|&page| page >= base)
-        .filter(|&page| match copied.get(page - base) {
-            None => false,
-            Some(0) => true,
-            Some(&at) => written
-                .binary_search_by_key(&page, |&(p, _)| p)
-                .is_ok_and(|i| written[i].1 > at),
-        })
-        .collect()
+    crate::hot_ranges::collect_stale_pages(base, copied, a / PAGE, e.div_ceil(PAGE), written)
 }
 
 /// `runs` (from, to, whether the copy held it before), cut in those of pages
@@ -3670,7 +3649,7 @@ pub(crate) fn memory() -> [u64; 6] {
     };
     let (kept, kept_bytes) = {
         let pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
-        (pool.len() as u64, pool.iter().map(|v| v.capacity() as u64).sum::<u64>())
+        { let stats = pool.stats(); (stats[0], stats[1]) }
     };
     [
         LIVE[0].load(Ordering::Relaxed),
@@ -3900,40 +3879,27 @@ impl Shadow {
             self.flights.lock().unwrap_or_else(|e| e.into_inner()).declare(range, PREPARED.load(Ordering::Relaxed));
         }
         // Dispatches declare the same ranges thousands of times.
-        if pending.contains(&range) {
-            return;
-        }
+        let insert = match pending.binary_search(&range) {
+            Ok(_) => return,
+            Err(index) => index,
+        };
         // In the card's memory: no snapshot. What shaders wrote is found on
         // the card (`Host::card_before` reads the declared ranges from the
         // lists).
         if self.card.is_some() {
-            pending.push(range);
+            pending.insert(insert, range);
             self.has_pending.store(true, Ordering::Release);
             return;
         }
         // The parts no declared range holds yet: their bytes are taken now,
         // just after the range's refresh (a part declared earlier has not
         // been refreshed since, and keeps the bytes taken then).
-        let mut parts = vec![self.inside(address, len)];
-        for &(a, e) in pending.iter() {
-            let (a, e) = self.inside(a, e - a);
-            let mut rest = Vec::with_capacity(parts.len() + 1);
-            for (from, to) in parts {
-                if e <= from || a >= to {
-                    rest.push((from, to));
-                    continue;
-                }
-                if from < a {
-                    rest.push((from, a));
-                }
-                if e < to {
-                    rest.push((e, to));
-                }
-            }
-            parts = rest;
-        }
-        pending.push(range);
+        let (from, to) = self.inside(address, len);
+        let parts = crate::write_ranges::uncovered(from, to,
+            pending.iter().map(|&(a, e)| self.inside(a, e - a)));
+        pending.insert(insert, range);
         self.has_pending.store(true, Ordering::Release);
+        if parts.is_empty() { return; }
         let taken: usize = parts.iter().map(|&(from, to)| to.saturating_sub(from)).sum();
         BACK_CLASS[usize::from(!self.window)].fetch_add(taken as u64, Ordering::Relaxed);
         let total = self.len as usize;
@@ -4219,9 +4185,9 @@ impl Shadow {
         let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
         if relay() {
             let free = self.flights.lock().unwrap_or_else(|e| e.into_inner()).done(ranges);
-            pending.retain(|r| free.binary_search(r).is_err());
+            crate::write_ranges::retire(&mut pending, &free);
         } else {
-            pending.retain(|r| !ranges.contains(r));
+            crate::write_ranges::retire(&mut pending, ranges);
         }
         self.has_pending.store(!pending.is_empty(), Ordering::Release);
         if !pending.is_empty() || self.card.is_some() {
@@ -4307,7 +4273,7 @@ impl Shadow {
     /// `[from, to)`.
     pub(crate) fn writes_pending_in(&self, from: usize, to: usize) -> bool {
         self.has_pending.load(Ordering::Acquire)
-            && self.pending.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|&(a, e)| a < to && e > from)
+            && self.pending.lock().unwrap_or_else(|e| e.into_inner()).iter().take_while(|&&(a, _)| a < to).any(|&(_, e)| e > from)
     }
 
     /// Whether [`Shadow::update`] of `[address, address + len)` would leave
@@ -4332,7 +4298,8 @@ impl Shadow {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .iter()
-            .filter(|&&(a, e)| a < to && e > from)
+            .take_while(|&&(a, _)| a < to)
+            .filter(|&&(_, e)| e > from)
             .map(|&(a, e)| (a.max(from), e.min(to)))
             .collect();
         if busy.is_empty() {
@@ -4344,7 +4311,7 @@ impl Shadow {
         let base = start / PAGE;
         let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
         busy.into_iter().any(|(a, e)| match crate::watch::asked(a, e) {
-            Some((_, written)) => !stale_pages_in(base, &copied.pages, a, e, &written).is_empty(),
+            Some((_, written)) => crate::hot_ranges::stale_pages(base, &copied.pages, a / PAGE, e.div_ceil(PAGE), &written).next().is_some(),
             None => true,
         })
     }
@@ -4376,7 +4343,8 @@ impl Shadow {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .iter()
-            .filter(|&&(a, e)| a < to && e > from)
+            .take_while(|&&(a, _)| a < to)
+            .filter(|&&(_, e)| e > from)
             .map(|&(a, e)| (a.max(from), e.min(to)))
             .collect();
         if busy.is_empty() {
@@ -4390,7 +4358,8 @@ impl Shadow {
         // dozens of offsets): as one range each page is asked about and
         // compared once. Every byte of it is in a declared range, and of a
         // copy in the PC's memory in the snapshot.
-        let busy = if crate::watch::light() { joined(busy) } else { busy };
+        // Clipping keeps the starts ordered (ties need not be ordered by end).
+        let busy = if crate::watch::light() { crate::hot_ranges::coalesce_sorted(busy) } else { busy };
         let base = start / PAGE;
         for (a, e) in busy {
             // As the refresh itself asks (`update_free`): the journal if
@@ -4633,19 +4602,15 @@ impl Shadow {
             return 0;
         }
         if self.has_pending.load(Ordering::Acquire) {
-            let mut busy: Vec<(usize, usize)> = self
-                .pending
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .iter()
-                .copied()
-                .filter(|&(a, e)| a < to && e > from)
-                .collect();
+            let busy = {
+                let pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+                crate::hot_ranges::overlapping(&pending, from, to)
+            };
             if !busy.is_empty() {
                 // Around ranges shaders are writing: the gaps, each as below
                 // (in the world most submissions have such ranges; copying the
                 // gaps whole cost ~1 s per frame).
-                busy.sort_unstable();
+                // Filtering the sorted declarations preserves their order.
                 let (mut at, mut bytes) = (from, 0);
                 for (a, e) in busy {
                     if a > at {
@@ -4684,7 +4649,7 @@ impl Shadow {
         }
         // Around ranges shaders are writing the refresh asks gap by gap.
         if self.has_pending.load(Ordering::Acquire)
-            && self.pending.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|&(a, e)| a < to && e > from)
+            && self.pending.lock().unwrap_or_else(|e| e.into_inner()).iter().take_while(|&&(a, _)| a < to).any(|&(_, e)| e > from)
         {
             return false;
         }

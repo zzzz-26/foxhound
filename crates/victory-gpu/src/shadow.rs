@@ -96,6 +96,8 @@ pub(crate) struct Shadow {
     card: Option<Card>,
     /// A window of title memory outside buffers, not a title buffer's copy.
     window: bool,
+    /// An ordinary window whose shader-facing side was allocated in a DEFAULT heap.
+    loose_local: bool,
     /// Of a copy with two sides: only the dwords the title changed go up,
     /// as with [`send_changed`] ([`by_address`]).
     changes_only: std::sync::atomic::AtomicBool,
@@ -324,8 +326,20 @@ pub(crate) fn card_room_kept() -> u64 {
     // 5 GB that never came (941 MB in 97 copies after fifteen minutes), and
     // no texture was made any more with 5 GB of the card free (session
     // play-1125-0127: 1,453 passes refused, the ground and people black).
-    const SEEN: u64 = 1 << 30;
-    card_limits().1.min(SEEN).saturating_sub(CARD_BYTES[0].load(Ordering::Relaxed) + CARD_REFUSED[1].load(Ordering::Relaxed))
+    // Keep the historical 1 GiB default. An explicit larger reservation lets
+    // a measured workload prioritize shader buffers over indexed textures.
+    // This is a planning reservation, not a WDDM residency reservation.
+    static RESERVE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let reserve = *RESERVE.get_or_init(|| {
+        let mb = std::env::var("VICTORY_CARD_RESERVE_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(1024);
+        let bytes = mb.saturating_mul(1 << 20).min(card_limits().1);
+        tracing::info!(reserve_mb = bytes >> 20, "room reserved in texture admission for future card buffers (VICTORY_CARD_RESERVE_MB)");
+        bytes
+    });
+    reserve.saturating_sub(CARD_BYTES[0].load(Ordering::Relaxed).saturating_add(CARD_REFUSED[1].load(Ordering::Relaxed)))
 }
 
 /// The copies in the card's memory.
@@ -527,13 +541,59 @@ fn default_window_card_mb(local_vram_budget: Option<u64>) -> u64 {
 
 /// Bytes alive of windows' card sides ([`window_card_most`]).
 static WINDOW_CARD_BYTES: AtomicU64 = AtomicU64::new(0);
+// WINDOW_CARD_BYTES also includes address-memory arenas and optional nonlocal
+// twins. Those must not consume the independent ordinary-window allowance.
+static LOOSE_LOCAL_BYTES: AtomicU64 = AtomicU64::new(0);
+static LOOSE_LOCAL_REFUSED: AtomicU64 = AtomicU64::new(0);
+// Byte totals of the same refused requests, classified at the decision point.
+static LOOSE_REFUSED_BUDGET: AtomicU64 = AtomicU64::new(0);
+static LOOSE_REFUSED_ALLOWANCE: AtomicU64 = AtomicU64::new(0);
+static LOOSE_REFUSED_DRIVER: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn window_refusal_stats() -> [u64; 3] {
+    [LOOSE_REFUSED_BUDGET.load(Ordering::Relaxed),
+     LOOSE_REFUSED_ALLOWANCE.load(Ordering::Relaxed),
+     LOOSE_REFUSED_DRIVER.load(Ordering::Relaxed)]
+}
+
+fn separate_window_budget() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_WINDOW_SEPARATE_BUDGET"))
+}
+
+fn window_room_percent() -> u64 {
+    static PERCENT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *PERCENT.get_or_init(|| std::env::var("VICTORY_WINDOW_ROOM_PERCENT").ok()
+        .and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(80).clamp(80, 92))
+}
+
+/// Temporary room for local ordinary windows during loading. Never reserves
+/// more than their allowance, and never keeps room indefinitely for a scene
+/// that does not create windows. This is policy headroom, not a DXGI reservation.
+pub(crate) fn window_room_kept() -> u64 {
+    static SETTINGS: std::sync::OnceLock<(u64, u64)> = std::sync::OnceLock::new();
+    let (reserve, until) = *SETTINGS.get_or_init(|| {
+        let read = |name: &str| std::env::var(name).ok().and_then(|v| v.trim().parse::<u64>().ok());
+        (read("VICTORY_WINDOW_RESERVE_MB").unwrap_or(0).min(2048) << 20,
+         read("VICTORY_WINDOW_RESERVE_MS").unwrap_or(120_000).min(600_000))
+    });
+    if reserve == 0 || !cards() || !separate_window_budget() { return 0; }
+    crate::memory_admission::window_reserve(reserve, window_card_most(),
+        LOOSE_LOCAL_BYTES.load(Ordering::Relaxed), crate::host::now_ms(), until)
+}
+
+/// Requested heap placement, not physical residency; the WDDM may page it.
+pub(crate) fn window_placement_stats() -> [u64; 4] {
+    [LOOSE_LOCAL_BYTES.load(Ordering::Relaxed), WINDOW_CARD_BYTES.load(Ordering::Relaxed),
+     WINDOW_MAPPED_BYTES.load(Ordering::Relaxed), LOOSE_LOCAL_REFUSED.load(Ordering::Relaxed)]
+}
 
 /// A buffer in the card's memory for a window of `size` bytes, if it is to
 /// be there ([`window_card_most`]).
-fn window_card_for(size: u64) -> Option<ID3D12Resource> {
+fn window_card_for(size: u64) -> Option<(ID3D12Resource, bool)> {
     let there = window_room_for(size);
     if there.is_some() || !windows_own() || !cards() {
-        return there;
+        return there.map(|buffer| (buffer, true));
     }
     // Two sides all the same, the card's in the PC's memory.
     let host = host()?;
@@ -542,7 +602,7 @@ fn window_card_for(size: u64) -> Option<ID3D12Resource> {
     }
     let (buffer, _) = host.shared_buffer(size)?;
     WINDOW_CARD_BYTES.fetch_add(size, Ordering::Relaxed);
-    Some(buffer)
+    Some((buffer, false))
 }
 
 /// The most bytes of windows outside buffers that lie in the card's memory
@@ -611,19 +671,35 @@ fn window_room_for(size: u64) -> Option<ID3D12Resource> {
         return None;
     }
     if let Some([budget, used, ..]) = host.video_memory()
-        && used + size > budget / 10 * 8
+        && !crate::memory_admission::window_fits(budget, used, size, window_room_percent())
     {
+        LOOSE_LOCAL_REFUSED.fetch_add(size, Ordering::Relaxed);
+        LOOSE_REFUSED_BUDGET.fetch_add(size, Ordering::Relaxed);
         return None;
     }
-    if WINDOW_CARD_BYTES.fetch_add(size, Ordering::Relaxed) + size > most {
-        WINDOW_CARD_BYTES.fetch_sub(size, Ordering::Relaxed);
-        return None;
+    // Charge both ledgers on success, only the selected one for admission.
+    // Ordinary windows are created under LOOSE's write lock; the combined
+    // counter also has independent arena writers, as before.
+    let (limit, other) = if separate_window_budget() {
+        (&LOOSE_LOCAL_BYTES, &WINDOW_CARD_BYTES)
+    } else {
+        (&WINDOW_CARD_BYTES, &LOOSE_LOCAL_BYTES)
+    };
+    use crate::memory_admission::CardRefusal;
+    match crate::memory_admission::try_card_reason(limit, size, most, || host.uav_buffer(size)) {
+        Ok(buffer) => {
+            other.fetch_add(size, Ordering::Relaxed);
+            Some(buffer)
+        }
+        Err(reason) => {
+            LOOSE_LOCAL_REFUSED.fetch_add(size, Ordering::Relaxed);
+            match reason {
+                CardRefusal::Allowance => &LOOSE_REFUSED_ALLOWANCE,
+                CardRefusal::Allocation => &LOOSE_REFUSED_DRIVER,
+            }.fetch_add(size, Ordering::Relaxed);
+            None
+        }
     }
-    let buffer = host.uav_buffer(size);
-    if buffer.is_none() {
-        WINDOW_CARD_BYTES.fetch_sub(size, Ordering::Relaxed);
-    }
-    buffer
 }
 
 /// What went up, by send: its number, and the offsets, in order and joined
@@ -3292,6 +3368,7 @@ impl Drop for Shadow {
         }
         if let Some(card) = &mut self.card {
             if window {
+                if self.loose_local { LOOSE_LOCAL_BYTES.fetch_sub(card.size, Ordering::Relaxed); }
                 WINDOW_CARD_BYTES.fetch_sub(card.size, Ordering::Relaxed);
             } else {
                 CARD_BYTES[0].fetch_sub(card.size, Ordering::Relaxed);
@@ -3789,6 +3866,7 @@ impl Shadow {
             },
             card: None,
             window: false,
+            loose_local: false,
             changes_only: Default::default(),
             wc: AtomicU8::new(0),
             mapped: false,
@@ -6337,8 +6415,8 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
     crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x}"));
     // With room for windows on the card (`window_card_most`): shaders get a
     // buffer there, and the one just made is the CPU's side.
-    let (buffer, card) = match window_card_for(len) {
-        Some(on_card) => {
+    let (buffer, card, loose_local) = match window_card_for(len) {
+        Some((on_card, local)) => {
             crate::host::name(&on_card, || format!("title memory {start:#x}+{len:#x} on the card"));
             let card = Card {
                 staging: buffer,
@@ -6350,9 +6428,9 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
                 me: std::sync::OnceLock::new(),
                 size: len,
             };
-            (on_card, Some(card))
+            (on_card, Some(card), local)
         }
-        None => (buffer, None),
+        None => (buffer, None, false),
     };
     // SAFETY: a live buffer.
     let gpu = unsafe { buffer.GetGPUVirtualAddress() };
@@ -6364,6 +6442,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
     let mut shadow = Shadow::new(buffer, data, gpu, start, len);
     shadow.window = true;
     shadow.card = card;
+    shadow.loose_local = loose_local;
     let shadow = Arc::new(shadow);
     if shadow.card.is_some() {
         carded(&shadow);
@@ -6594,10 +6673,11 @@ impl ExactStore {
         now_tick: u64,
         now_frame: u64,
         policy: ExactPolicy,
+        pressure_pass: bool,
         sample_retired: impl FnOnce() -> u64,
     ) {
-        if self.count.load(Ordering::Relaxed) < policy.many
-            || now_tick < self.next_prune.load(Ordering::Relaxed)
+        if (!pressure_pass && (self.count.load(Ordering::Relaxed) < policy.many
+            || now_tick < self.next_prune.load(Ordering::Relaxed)))
             || self
                 .pruning
                 .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
@@ -6608,10 +6688,11 @@ impl ExactStore {
         let _guard = PruneGuard(&self.pruning);
         let dead: Vec<Arc<Shadow>> = {
             let mut map = self.map.write().unwrap_or_else(|e| e.into_inner());
-            if map.len() < policy.many {
+            if !pressure_pass && map.len() < policy.many {
                 self.count.store(map.len(), Ordering::Relaxed);
                 return;
             }
+            let mut selected_bytes = 0u64;
             let keys: Vec<(u64, u64)> = map
                 .iter()
                 .filter_map(|(&key, (shadow, last_frame))| {
@@ -6622,6 +6703,16 @@ impl ExactStore {
                         && crate::host::references(&shadow.buffer) == 1)
                         .then_some(key)
                 })
+                .take_while(|&(_, len)| {
+                    // Conservative rounded allocation estimate. At least one eligible
+                    // entry can be removed, at most ~64 MiB and 16 objects per pass.
+                    if !pressure_pass { return true; }
+                    let bytes = exact_bucket(len);
+                    if selected_bytes != 0 && selected_bytes.saturating_add(bytes) > (64 << 20) { return false; }
+                    selected_bytes = selected_bytes.saturating_add(bytes);
+                    true
+                })
+                .take(if pressure_pass { 16 } else { usize::MAX })
                 .collect();
             let mut removed = Vec::with_capacity(keys.len());
             for key in keys {
@@ -6632,11 +6723,15 @@ impl ExactStore {
             let remaining = map.len();
             self.count.store(remaining, Ordering::Relaxed);
             let step = (remaining as u64 / 2).max(policy.many as u64);
-            self.next_prune.store(now_tick.saturating_add(step), Ordering::Relaxed);
+            if !pressure_pass { self.next_prune.store(now_tick.saturating_add(step), Ordering::Relaxed); }
             removed
         };
         if dead.is_empty() {
             return;
+        }
+        if pressure_pass {
+            tracing::info!(entries = dead.len(), logical_mib = dead.iter().map(|s| s.len).sum::<u64>() >> 20,
+                "retiring idle exact views under host memory pressure");
         }
         // Sample after `map.remove` + write-lock release so no lookup can hand
         // out any entry in `dead` again and any submission begun in between is
@@ -6704,7 +6799,7 @@ impl ExactStore {
             len.next_multiple_of(256)
         };
         let now_tick = self.tick.fetch_add(1, Ordering::Relaxed) + 1;
-        self.maybe_prune(now_tick, now_frame, policy, sample_retired);
+        self.maybe_prune(now_tick, now_frame, policy, false, sample_retired);
 
         let pooled = if policy.pool_limit > 0 {
             let mut pool = self.pool.lock().unwrap_or_else(|e| e.into_inner());
@@ -6813,7 +6908,13 @@ static EXACT: ExactStore = ExactStore::new();
 /// Called by [`let_go_idle`] during the once-per-second submission sweep.
 fn trim_exact_pool(pressured: bool) {
     let (_, finished_sub) = crate::host::submissions();
-    EXACT.trim(crate::frame::current(), finished_sub, pressured);
+    let frame = crate::frame::current();
+    EXACT.trim(frame, finished_sub, pressured);
+    if pressured && crate::residency::trim_speculative() {
+        EXACT.maybe_prune(EXACT.tick.load(Ordering::Relaxed), frame,
+            ExactPolicy { many: 0, pool_limit: 0, count_global: false }, true,
+            || crate::host::submissions().0.saturating_add(crate::queue::queued()));
+    }
 }
 
 /// A copy of the title memory `[address, address + len)` that starts at
@@ -7128,6 +7229,21 @@ mod exact_tests {
         assert_eq!(drained, vec![10]);
         assert_eq!(pool.quarantined_count(), 1);
         assert_eq!(pool.bytes, b);
+    }
+
+    #[test]
+    fn pressure_prunes_idle_exact_views_below_normal_count_without_pooling() {
+        if crate::host::host().is_none() { return; }
+        let store = ExactStore::new();
+        let policy = ExactPolicy { many: 256, pool_limit: 4 * EXACT_MIN_ALLOC, count_global: false };
+        let first = store.get_or_create(0x10_0000, 1024, 1, policy, || 0, || 0).unwrap();
+        let held = store.get_or_create(0x20_0000, 1024, 1, policy, || 0, || 0).unwrap();
+        drop(first);
+        store.maybe_prune(0, 1 + EXACT_IDLE_FRAMES,
+            ExactPolicy { many: 0, pool_limit: 0, count_global: false }, true, || 0);
+        assert_eq!(store.snapshot(), (1, 0, 0));
+        assert!(store.map.read().unwrap().contains_key(&(0x20_0000, 1024)));
+        drop(held);
     }
 
     #[test]

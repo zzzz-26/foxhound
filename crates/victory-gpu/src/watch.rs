@@ -54,10 +54,31 @@ fn parts_on() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_PAGE_PARTS").is_none_or(|v| v != "0"))
 }
 
+// Coarse generation summaries are opt-in until measured on the title's
+// write-heavy workloads. Only the existing publication proof can authorize
+// a skip; these summaries just avoid detailed journal iteration.
+const EPOCH_PAGES: usize = 256;
+fn refresh_epoch() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_REFRESH_EPOCH"))
+}
+
+fn note_epoch(regions: &mut BTreeMap<usize, u64>, page: usize, now: u64) {
+    let epoch = regions.entry(page / EPOCH_PAGES).or_default();
+    *epoch = (*epoch).max(now);
+}
+
+fn epoch_clean(regions: &BTreeMap<usize, u64>, first: usize, last: usize, taken: u64) -> bool {
+    taken != 0 && first < last && regions.range(first / EPOCH_PAGES..=(last - 1) / EPOCH_PAGES)
+        .all(|(_, &at)| at <= taken)
+}
+
 impl Journal {
     /// Page `page` was found written by asking `now`: the parts in `parts`
     /// (a bit each). The asking that found it written before (0: none).
     fn note(&mut self, page: usize, parts: u16, now: u64) -> u64 {
+        self.latest_write = self.latest_write.max(now);
+        if refresh_epoch() { note_epoch(&mut self.epochs, page, now); }
         let before = self.written.insert(page, now).unwrap_or(0);
         self.written_fast.insert(page, now);
         if parts == WHOLE || !parts_on() {
@@ -132,6 +153,9 @@ pub(crate) fn track(start: usize, len: usize, views: bool) -> Option<Tracked> {
 }
 
 struct Journal {
+    /// Conservative upper bound for all recorded writes. Kept under the same lock.
+    latest_write: u64,
+    epochs: BTreeMap<usize, u64>,
     /// Page number → the asking that last found it written.
     written: BTreeMap<usize, u64>,
     /// O(1) lookup mirror of `written` for narrow page spans.
@@ -196,6 +220,8 @@ fn merge_ahead(ahead: &mut Vec<(usize, usize)>) {
 /// the submitting thread, and one in six of those at the six threads beside
 /// it, found it waiting for that lock (run pooloff1).
 static JOURNAL: RwLock<Journal> = RwLock::new(Journal {
+    latest_write: 0,
+    epochs: BTreeMap::new(),
     written: BTreeMap::new(),
     written_fast: std::collections::HashMap::with_hasher(std::hash::BuildHasherDefault::new()),
     parts: std::collections::HashMap::with_hasher(std::hash::BuildHasherDefault::new()),
@@ -1091,6 +1117,16 @@ pub(crate) fn nothing_new_in(j: &JournalRead, start: usize, end: usize, base: us
     let Some(taken) = first.checked_sub(base).and_then(|from| copied.get(from..last - base)) else {
         return false;
     };
+    // The existing publication/asking proof and bounds checks above still
+    // apply. A complete range taken after the last recorded write needs no
+    // per-page tree lookup. Zero must retain its "never copied" meaning.
+    if ranged != 0 && ranged >= j.latest_write {
+        return true;
+    }
+    if ranged != 0 && last.saturating_sub(first) >= 32 && refresh_epoch()
+        && epoch_clean(&j.epochs, first, last, ranged) {
+        return true;
+    }
     if !(ranged != 0 || taken.iter().all(|&at| at != 0)) {
         return false;
     }
@@ -3765,8 +3801,34 @@ mod parts_tests {
     use super::*;
 
     #[test]
+    fn coarse_refresh_epoch_never_hides_a_newer_write() {
+        let mut regions = BTreeMap::new();
+        let mut pages = BTreeMap::new();
+        let mut seed = 101u64;
+        for i in 1..=2000u64 {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let page = ((seed >> 32) % 8192) as usize;
+            note_epoch(&mut regions, page, i);
+            pages.insert(page, i);
+            let first = ((seed >> 16) % 8192) as usize;
+            let last = first + 1 + (seed as usize % 512);
+            let taken = i.saturating_sub(seed % 128);
+            if epoch_clean(&regions, first, last, taken) {
+                assert!(pages.range(first..last).all(|(_, &at)| at <= taken));
+            }
+        }
+        note_epoch(&mut regions, 0, 9999);
+        note_epoch(&mut regions, 1, 1);
+        assert!(!epoch_clean(&regions, 0, 1, 9998));
+        assert!(epoch_clean(&regions, 0, 1, 9999));
+        assert!(!epoch_clean(&regions, 0, 1, 0));
+    }
+
+    #[test]
     fn the_parts_of_a_page_written_since_it_was_taken() {
         let mut j = Journal {
+            latest_write: 0,
+            epochs: BTreeMap::new(),
             written: BTreeMap::new(),
             written_fast: std::collections::HashMap::with_hasher(std::hash::BuildHasherDefault::new()),
             parts: std::collections::HashMap::with_hasher(std::hash::BuildHasherDefault::new()),
@@ -3789,6 +3851,10 @@ mod parts_tests {
         assert_eq!(j.parts_since(7, 7), WHOLE);
         // A page never written before: what was not named was never written.
         assert_eq!(j.note(9, 0b100, 9), 0);
+        assert_eq!(j.latest_write, 9);
+        // Out-of-order notes cannot lower the conservative bound.
+        j.note(10, WHOLE, 4);
+        assert_eq!(j.latest_write, 9);
         assert_eq!(j.parts_since(9, 5), 0b100);
     }
 }

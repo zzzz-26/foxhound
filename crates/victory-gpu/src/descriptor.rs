@@ -613,6 +613,11 @@ pub(crate) fn sync_heaps() {
                 page += crate::watch::PAGE;
             }
         }
+        if parts.is_empty() {
+            // The deferred records above were already processed. There is
+            // no changed page to read or mirror in this heap.
+            continue;
+        }
         // A few pages a thread at a time: read, compared with what was last
         // seen there and sorted out, beside one another (14 ms a frame of one
         // thread at 160 pages, run faults-6).

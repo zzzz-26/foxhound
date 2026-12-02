@@ -123,6 +123,31 @@ pub(crate) fn refresh() {
     let Some(status) = memory_status() else { return };
     let (physical, commit) = (status.ullAvailPhys, status.ullAvailPageFile);
     HEADROOM.store(physical.min(commit), Ordering::Relaxed);
+    // Opt-in release telemetry, at most once per five seconds. No GPU waits,
+    // timestamp queries, or per-draw instrumentation.
+    static LOG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    static LAST_LOG: AtomicU64 = AtomicU64::new(0);
+    if *LOG.get_or_init(|| crate::switch::on("VICTORY_MEMORY_POLICY_LOG")) {
+        let now = crate::host::now_ms();
+        if now.saturating_sub(LAST_LOG.load(Ordering::Relaxed)) >= 5_000 {
+            LAST_LOG.store(now, Ordering::Relaxed);
+            if let Some([budget, local, shared_budget, shared]) = crate::host::host().and_then(|h| h.video_memory()) {
+                let [windows_local, combined, mapped, refused] = crate::shadow::window_placement_stats();
+                let [refused_budget, refused_allowance, refused_driver] = crate::shadow::window_refusal_stats();
+                tracing::info!(frame = crate::frame::current(),
+                    local_budget_mib = budget >> 20, local_used_mib = local >> 20,
+                    shared_budget_mib = shared_budget >> 20, shared_used_mib = shared >> 20,
+                    physical_free_mib = physical >> 20, commit_free_mib = commit >> 20,
+                    loose_default_mib = windows_local >> 20, combined_two_sided_mib = combined >> 20,
+                    loose_mapped_mib = mapped >> 20, loose_refused_cumulative_mib = refused >> 20,
+                    loose_reserved_mib = crate::shadow::window_room_kept() >> 20,
+                    loose_refused_budget_mib = refused_budget >> 20,
+                    loose_refused_allowance_mib = refused_allowance >> 20,
+                    loose_refused_driver_mib = refused_driver >> 20,
+                    "stage5 memory policy sample");
+            }
+        }
+    }
     let was = pressured();
     let pressure = next_pressure(was, physical, commit);
     if pressure != was {
@@ -152,6 +177,13 @@ pub(crate) fn headroom() -> Option<u64> {
 
 pub(crate) fn pressured() -> bool {
     PRESSURED.load(Ordering::Relaxed)
+}
+
+/// Opt-in policy: reclaim unused speculative buffers and idle exact views
+/// when pressure is confirmed. Required allocations are never refused here.
+pub(crate) fn trim_speculative() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_PRESSURE_TRIM"))
 }
 
 /// True when OS commit headroom is critically low (< 1.5 GiB) or an allocation

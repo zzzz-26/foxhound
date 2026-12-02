@@ -461,6 +461,7 @@ fn sweep() {
     crate::shadow::trim_idle_snapshots();
     if crate::residency::pressured() {
         trim_spare_chunks();
+        if crate::residency::trim_speculative() { send::trim_spare(); card_steps::trim_idle(); }
     }
     crate::pool::room(host().and_then(|h| h.video_memory()));
     crate::pipeline::trim_library();
@@ -2461,6 +2462,9 @@ struct CardWork {
     /// One dword per piece compared, odd where the piece differs: PC
     /// memory, mapped (buffer, mapping, bytes).
     differs: (ID3D12Resource, usize, u64),
+    /// Optional local result UAV. One contiguous copy per plan publishes
+    /// the same result slots to `differs` before the flight fence.
+    local_differs: Option<ID3D12Resource>,
     /// Where the pieces that differ are fetched to: PC memory, mapped.
     fetched: Option<(ID3D12Resource, usize, u64)>,
     /// The dwords of `differs` taken by plans whose results were not read
@@ -2516,8 +2520,17 @@ void main(uint3 id : SV_GroupID, uint thread : SV_GroupIndex) {
     uint4 h = uint4(0x9E3779B9u, 0x85EBCA6Bu, 0xC2B2AE35u, 0x27D4EB2Fu) + thread;
     uint at = lo + thread * 16u;
     // Eight loads at once: one after the other, each waits for memory.
+#ifdef VICTORY_FAST_HASH
+    // The normal interior piece has exactly 64 KiB. All lanes take eight
+    // iterations of the existing eight-load sequence, with no tail.
+    bool full = hi - lo == 65536u;
+    uint blocks = full ? 8u : (hi > at ? ((hi - at + 1023u) >> 13u) : 0u);
+    [loop]
+    for (uint block = 0u; block < blocks; ++block) {
+#else
     [loop]
     for (; at + 7168u < hi; at += 8192u) {
+#endif
         uint4 v0 = now.Load4(at + 0u);
         uint4 v1 = now.Load4(at + 1024u);
         uint4 v2 = now.Load4(at + 2048u);
@@ -2542,21 +2555,62 @@ void main(uint3 id : SV_GroupID, uint thread : SV_GroupIndex) {
         h = h.yzwx ^ (h >> 15);
         h = (h ^ v7) * uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
         h = h.yzwx ^ (h >> 15);
+#ifdef VICTORY_FAST_HASH
+        at += 8192u;
+#endif
     }
+#ifdef VICTORY_FAST_HASH
+    if (!full) {
+#endif
     [loop]
     for (; at < hi; at += 1024u) {
         h = (h ^ now.Load4(at)) * uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
         h = h.yzwx ^ (h >> 15);
     }
+#ifdef VICTORY_FAST_HASH
+    }
+#endif
     parts[thread] = h;
     GroupMemoryBarrierWithGroupSync();
+#ifdef VICTORY_TREE_HASH
+    // Experimental: preserve all four hash words, but mix disjoint pairs
+    // in parallel instead of a single lane's 63 serial mixes. The CPU torn
+    // fetch check uses the identical tree; never mix variants in a process.
+    [unroll]
+    for (uint stride = 1u; stride < 64u; stride *= 2u) {
+        if ((thread & (2u * stride - 1u)) == 0u) {
+            uint4 x = (parts[thread] ^ parts[thread + stride]) * uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
+            parts[thread] = x.yzwx ^ (x >> 15);
+        }
+        GroupMemoryBarrierWithGroupSync();
+    }
     if (thread != 0u) return;
     h = parts[0];
+#else
+    if (thread != 0u) return;
+    h = parts[0];
+#ifdef VICTORY_FAST_HASH
+    [loop]
+    for (uint i = 1u; i < 61u; i += 4u) {
+        [unroll]
+        for (uint j = 0u; j < 4u; ++j) {
+            h = (h ^ parts[i + j]) * uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
+            h = h.yzwx ^ (h >> 15);
+        }
+    }
+    [unroll]
+    for (uint i = 61u; i < 64u; ++i) {
+        h = (h ^ parts[i]) * uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
+        h = h.yzwx ^ (h >> 15);
+    }
+#else
     [loop]
     for (uint i = 1u; i < 64u; ++i) {
         h = (h ^ parts[i]) * uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
         h = h.yzwx ^ (h >> 15);
     }
+#endif
+#endif
     if (compare != 0u) {
         // The flag, and above it 31 bits of the hash (`torn`).
         uint folded = h.x ^ (h.y * 3u) ^ (h.z * 5u) ^ (h.w * 7u);
@@ -2573,7 +2627,12 @@ void main(uint3 id : SV_GroupID, uint thread : SV_GroupIndex) {
 /// The hash [`CARD_COMPARE`] gives of a piece with its flag.
 #[cfg(test)]
 pub(crate) fn piece_hash(bytes: &[u8]) -> u32 {
-    torn::hash(bytes)
+    torn::hash_variant(bytes, false)
+}
+
+#[cfg(test)]
+pub(crate) fn piece_hash_tree(bytes: &[u8]) -> u32 {
+    torn::hash_variant(bytes, true)
 }
 
 /// One pass of [`CARD_COMPARE`] over a span's pieces, into `differs` from
@@ -2628,8 +2687,17 @@ void main(uint3 id : SV_GroupID, uint thread : SV_GroupIndex) {
     hi = (hi + 15u) & ~15u;
     uint4 h = uint4(0x9E3779B9u, 0x85EBCA6Bu, 0xC2B2AE35u, 0x27D4EB2Fu) + thread;
     uint at = lo + thread * 16u;
+#ifdef VICTORY_FAST_HASH
+    // The normal interior piece has exactly 64 KiB. All lanes take eight
+    // iterations of the existing eight-load sequence, with no tail.
+    bool full = hi - lo == 65536u;
+    uint blocks = full ? 8u : (hi > at ? ((hi - at + 1023u) >> 13u) : 0u);
+    [loop]
+    for (uint block = 0u; block < blocks; ++block) {
+#else
     [loop]
     for (; at + 7168u < hi; at += 8192u) {
+#endif
         uint4 v0 = now.Load4(at + 0u);
         uint4 v1 = now.Load4(at + 1024u);
         uint4 v2 = now.Load4(at + 2048u);
@@ -2654,21 +2722,62 @@ void main(uint3 id : SV_GroupID, uint thread : SV_GroupIndex) {
         h = h.yzwx ^ (h >> 15);
         h = (h ^ v7) * uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
         h = h.yzwx ^ (h >> 15);
+#ifdef VICTORY_FAST_HASH
+        at += 8192u;
+#endif
     }
+#ifdef VICTORY_FAST_HASH
+    if (!full) {
+#endif
     [loop]
     for (; at < hi; at += 1024u) {
         h = (h ^ now.Load4(at)) * uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
         h = h.yzwx ^ (h >> 15);
     }
+#ifdef VICTORY_FAST_HASH
+    }
+#endif
     parts[thread] = h;
     GroupMemoryBarrierWithGroupSync();
+#ifdef VICTORY_TREE_HASH
+    // Experimental: preserve all four hash words, but mix disjoint pairs
+    // in parallel instead of a single lane's 63 serial mixes. The CPU torn
+    // fetch check uses the identical tree; never mix variants in a process.
+    [unroll]
+    for (uint stride = 1u; stride < 64u; stride *= 2u) {
+        if ((thread & (2u * stride - 1u)) == 0u) {
+            uint4 x = (parts[thread] ^ parts[thread + stride]) * uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
+            parts[thread] = x.yzwx ^ (x >> 15);
+        }
+        GroupMemoryBarrierWithGroupSync();
+    }
     if (thread != 0u) return;
     h = parts[0];
+#else
+    if (thread != 0u) return;
+    h = parts[0];
+#ifdef VICTORY_FAST_HASH
+    [loop]
+    for (uint i = 1u; i < 61u; i += 4u) {
+        [unroll]
+        for (uint j = 0u; j < 4u; ++j) {
+            h = (h ^ parts[i + j]) * uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
+            h = h.yzwx ^ (h >> 15);
+        }
+    }
+    [unroll]
+    for (uint i = 61u; i < 64u; ++i) {
+        h = (h ^ parts[i]) * uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
+        h = h.yzwx ^ (h >> 15);
+    }
+#else
     [loop]
     for (uint i = 1u; i < 64u; ++i) {
         h = (h ^ parts[i]) * uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
         h = h.yzwx ^ (h >> 15);
     }
+#endif
+#endif
     if (compare != 0u) {
         uint folded = h.x ^ (h.y * 3u) ^ (h.z * 5u) ^ (h.w * 7u);
         differs.Store(out_at, (folded << 1u) | (any(h != hashes.Load4(piece * 16u)) ? 1u : 0u));
@@ -2678,6 +2787,18 @@ void main(uint3 id : SV_GroupID, uint thread : SV_GroupIndex) {
     }
 }
 "#;
+
+/// Shader variants: fast preserves every hash operation; tree changes only
+/// the reduction and requires the matching CPU hash in `torn`.
+pub(crate) fn card_hash_source(source: &str, fast: bool, tree: bool) -> String {
+    format!("{}{}{source}", if fast { "#define VICTORY_FAST_HASH 1\n" } else { "" },
+        if tree { "#define VICTORY_TREE_HASH 1\n" } else { "" })
+}
+
+pub(super) fn card_hash_tree() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_CARD_HASH_TREE"))
+}
 
 /// Whether multi-span rehash and compare passes on a carded copy are batched
 /// through [`CARD_COMPARE_BATCH`] (`VICTORY_CARD_BATCH=0`: off, per-span
@@ -2738,6 +2859,21 @@ fn rehash_runs() -> bool {
 /// Since the last frame-rate line, of our own passes over copies in the
 /// card's memory: hash passes after ranges were sent up, the pieces they
 /// hashed, and compare passes after the lists.
+static CARD_SHARED_PIECES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static CARD_LOCAL_RESULTS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+fn card_local_results() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_CARD_LOCAL_RESULTS"))
+}
+
+/// The check's result slots are disjoint from earlier in-flight plans.
+/// Keep offsets identical; all CPU readers and torn checks still see the
+/// same mapped buffer and wait for exactly the same flight fence.
+fn card_result_span(first: u32, end: u32, capacity: u64) -> Option<(u64, u64)> {
+    let (first, end) = (u64::from(first) * 4, u64::from(end) * 4);
+    (first < end && end <= capacity).then(|| (first, end - first))
+}
 static CARD_PASSES: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
 /// Whether what shaders wrote to copies in the card's memory is merged
@@ -2764,9 +2900,22 @@ struct CardRange {
     at: u32,
     /// Whether the card compares it; else every piece is fetched.
     compared: bool,
+    /// Leading whole pieces already compared by another range of this plan.
+    /// Landing still uses the original exact byte range and shared slots.
+    compare_prefix: u32,
     /// Looked at by `crate::picked`, and not declared: what is found changed
     /// there was written through a view nobody declared. Not landed.
     picked: bool,
+}
+
+impl CardRange {
+    fn job(&self) -> Option<(crate::shadow::CardSpan, u32)> {
+        if !self.compared || self.compare_prefix >= self.span.pieces { return None; }
+        let mut span = self.span;
+        span.first += self.compare_prefix;
+        span.pieces -= self.compare_prefix;
+        Some((span, self.at + self.compare_prefix))
+    }
 }
 
 impl CardPlan {
@@ -3047,7 +3196,8 @@ pub(crate) fn late() -> bool {
 fn late_stage() -> u8 {
     static STAGE: OnceLock<u8> = OnceLock::new();
     *STAGE.get_or_init(|| {
-        if std::env::var_os("VICTORY_GPU_TIMING").is_some() {
+        #[cfg(feature = "diagnostics")]
+        if timing() {
             return 0;
         }
         match std::env::var("VICTORY_LATE_WAIT").as_deref() {
@@ -5193,8 +5343,12 @@ impl Host {
             }
             code.ok_or_else(windows::core::Error::empty)
         };
-        let code = compile(CARD_COMPARE, windows::core::s!("card compare"))?;
-        let batch_code = compile(CARD_COMPARE_BATCH, windows::core::s!("card compare batch"))?;
+        let fast = crate::switch::on("VICTORY_CARD_HASH_FAST");
+        let tree = card_hash_tree();
+        let source = |s: &str| card_hash_source(s, fast, tree);
+        let code = compile(&source(CARD_COMPARE), windows::core::s!("card compare"))?;
+        let batch_code = compile(&source(CARD_COMPARE_BATCH), windows::core::s!("card compare batch"))?;
+        tracing::info!(fast, tree, "card hash variant (VICTORY_CARD_HASH_FAST / VICTORY_CARD_HASH_TREE)");
         let list = || self.make_prelude().ok_or_else(windows::core::Error::empty);
         // A megabyte of results: 262,144 pieces, 16 GB of declared ranges
         // in one submission. Twice that for `[piece, out_at_bytes]` batch jobs.
@@ -5202,6 +5356,12 @@ impl Host {
         const JOBS: u64 = RESULTS * 2;
         let (differs, data) = self.shared_buffer(RESULTS).ok_or_else(windows::core::Error::empty)?;
         name(&differs, || "card compare results".into());
+        let local_differs = if card_local_results() {
+            let local = self.uav_buffer(RESULTS);
+            if let Some(buffer) = &local { name(buffer, || "card compare results (local)".into()); }
+            tracing::info!(enabled = local.is_some(), "stage7 local compare results");
+            local
+        } else { None };
         let (jobs, jobs_data) = self.upload_buffer(JOBS).ok_or_else(windows::core::Error::empty)?;
         name(&jobs, || "card compare batch jobs".into());
         // SAFETY: the blobs' own bytes; each root signature is inside its
@@ -5242,6 +5402,7 @@ impl Host {
                 jobs: (jobs, jobs_data as usize, JOBS),
                 jobs_taken: 0,
                 differs: (differs, data as usize, RESULTS),
+                local_differs,
                 fetched: None,
                 taken: 0,
                 out: 0,
@@ -5521,8 +5682,14 @@ impl Host {
         };
         // Each byte once, as the copy-back joins the declared ranges. The
         // results go behind those of plans still in the air.
-        let mut at = work.taken;
+        let result_begin = work.taken;
+        let mut at = result_begin;
+        let cap = (work.differs.2 / 4) as u32;
+        static SHARE: OnceLock<bool> = OnceLock::new();
+        let share = *SHARE.get_or_init(|| crate::switch::on("VICTORY_CARD_SHARE_PIECES"));
+        let mut saved = 0u64;
         for (shadow, ranges) in &declared {
+            let mut slots = crate::card_jobs::Slots::default();
             let mut sorted = ranges.clone();
             sorted.sort_unstable();
             let mut spans: Vec<(usize, usize)> = Vec::new();
@@ -5537,18 +5704,21 @@ impl Host {
                 let Some(span) = shadow.card_span(from, to) else {
                     continue;
                 };
-                let compared = twin && u64::from(at + span.pieces) * 4 <= work.differs.2;
+                let reserved = if twin { slots.reserve(&mut at, cap, span.first, span.pieces, share) } else { None };
+                let (slot, prefix) = reserved.unwrap_or((at, 0));
+                let compared = reserved.is_some();
+                if compared {
+                    saved += u64::from(prefix);
+                }
                 plan.ranges.push(CardRange {
                     shadow: shadow.clone(),
                     declared: (from, to),
                     span,
-                    at,
+                    at: slot,
                     compared,
+                    compare_prefix: prefix,
                     picked: false,
                 });
-                if compared {
-                    at += span.pieces;
-                }
             }
         }
         for (shadow, from, len) in &looked {
@@ -5563,13 +5733,15 @@ impl Host {
                     span,
                     at,
                     compared: true,
+                    compare_prefix: 0,
                     picked: true,
                 });
                 at += span.pieces;
             }
         }
         work.taken = at;
-        if plan.ranges.iter().any(|r| r.compared) {
+        if saved != 0 { CARD_SHARED_PIECES.fetch_add(saved, Ordering::Relaxed); }
+        if plan.ranges.iter().any(|r| r.job().is_some()) {
             let Some(check) = work.check.pop().or_else(|| self.make_prelude()) else {
                 fail(format_args!("no host list for the compare of host copies in the card's memory"));
             };
@@ -5591,7 +5763,13 @@ impl Host {
                             }),
                         },
                     }]);
-                    let differs_gpu = work.differs.0.GetGPUVirtualAddress();
+                    let local_results = work.local_differs.as_ref().zip(card_result_span(result_begin, at, work.differs.2));
+                    let differs_gpu = if let Some((local, _)) = local_results {
+                        list.ResourceBarrier(&[transition(local, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
+                        local.GetGPUVirtualAddress()
+                    } else {
+                        work.differs.0.GetGPUVirtualAddress()
+                    };
                     if card_batch() {
                         // Group compared ranges by `(buf_gpu, before_gpu, skew, size, mode)`
                         // for one batched dispatch per copy and mode.
@@ -5605,9 +5783,7 @@ impl Host {
                         }
                         let mut groups: Vec<(BatchKey, u64, Vec<usize>)> = Vec::new();
                         for (idx, r) in plan.ranges.iter().enumerate() {
-                            if !r.compared || r.span.pieces == 0 {
-                                continue;
-                            }
+                            let Some((span, _)) = r.job() else { continue; };
                             let (Some(before_gpu), size) = (r.shadow.card_before_gpu(), r.shadow.card_hash_size()) else {
                                 continue;
                             };
@@ -5617,15 +5793,15 @@ impl Host {
                             let key = BatchKey {
                                 buf_gpu: r.shadow.buffer_gpu(),
                                 before_gpu,
-                                skew: r.span.skew,
+                                skew: span.skew,
                                 size: size as u32,
                                 mode,
                             };
                             if let Some((_, pieces, indices)) = groups.iter_mut().find(|(k, _, _)| *k == key) {
-                                *pieces += u64::from(r.span.pieces);
+                                *pieces += u64::from(span.pieces);
                                 indices.push(idx);
                             } else {
-                                groups.push((key, u64::from(r.span.pieces), vec![idx]));
+                                groups.push((key, u64::from(span.pieces), vec![idx]));
                             }
                         }
                         let jobs_gpu = work.jobs.0.GetGPUVirtualAddress();
@@ -5654,9 +5830,9 @@ impl Host {
                                 let first_job = work.jobs_taken;
                                 let mut out = (work.jobs.1 as *mut [u32; 2]).add(first_job as usize);
                                 for idx in indices {
-                                    let r = &plan.ranges[idx];
-                                    for p in 0..r.span.pieces {
-                                        out.write([r.span.first + p, (r.at + p) * 4]);
+                                    let (span, at) = plan.ranges[idx].job().expect("compare job");
+                                    for p in 0..span.pieces {
+                                        out.write([span.first + p, (at + p) * 4]);
                                         out = out.add(1);
                                     }
                                 }
@@ -5678,8 +5854,8 @@ impl Host {
                                     last_bound = (key.buf_gpu, key.before_gpu);
                                 }
                                 for idx in indices {
-                                    let r = &plan.ranges[idx];
-                                    card_pass(list, &r.span, key.size, r.at, key.mode);
+                                    let (span, at) = plan.ranges[idx].job().expect("compare job");
+                                    card_pass(list, &span, key.size, at, key.mode);
                                     CARD_PASSES[2].fetch_add(1, Ordering::Relaxed);
                                 }
                             }
@@ -5689,7 +5865,8 @@ impl Host {
                         list.SetPipelineState(&work.pso);
                         list.SetComputeRootUnorderedAccessView(3, differs_gpu);
                         let mut last_bound = (0u64, 0u64);
-                        for r in plan.ranges.iter().filter(|r| r.compared) {
+                        for r in &plan.ranges {
+                            let Some((span, at)) = r.job() else { continue; };
                             let (Some(before_gpu), size) = (r.shadow.card_before_gpu(), r.shadow.card_hash_size()) else {
                                 continue;
                             };
@@ -5699,9 +5876,22 @@ impl Host {
                                 list.SetComputeRootUnorderedAccessView(2, before_gpu);
                                 last_bound = (buf_gpu, before_gpu);
                             }
-                            card_pass(list, &r.span, size as u32, r.at, if flown && !r.picked { 2 } else { 1 });
+                            card_pass(list, &span, size as u32, at, if flown && !r.picked { 2 } else { 1 });
                             CARD_PASSES[2].fetch_add(1, Ordering::Relaxed);
                         }
+                    }
+                    if let Some((local, (offset, bytes))) = local_results {
+                        list.ResourceBarrier(&[
+                            transition(local, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE),
+                            transition(&work.differs.0, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST),
+                        ]);
+                        list.CopyBufferRegion(&work.differs.0, offset, local, offset, bytes);
+                        list.ResourceBarrier(&[
+                            transition(local, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON),
+                            transition(&work.differs.0, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON),
+                        ]);
+                        CARD_LOCAL_RESULTS[0].fetch_add(1, Ordering::Relaxed);
+                        CARD_LOCAL_RESULTS[1].fetch_add(bytes, Ordering::Relaxed);
                     }
                     list.Close()?;
                     list.cast()
@@ -10101,7 +10291,7 @@ impl Batch {
         }
         // The time counted is the time it took, not the threads' sum.
         let took = started.elapsed().as_micros() as u64;
-        let summed = [0, 2].map(|i| PREPARING[i].load(Ordering::Relaxed)).iter().zip(before).map(|(now, was)| now.saturating_sub(was)).collect::<Vec<_>>();
+        let summed: [u64; 2] = std::array::from_fn(|i| PREPARING[[0, 2][i]].load(Ordering::Relaxed).saturating_sub(before[i]));
         PREPARING[2].fetch_sub(summed[1], Ordering::Relaxed);
         PREPARING[0].fetch_sub(summed[0], Ordering::Relaxed);
         PREPARING[0].fetch_add(took, Ordering::Relaxed);
@@ -10993,6 +11183,14 @@ impl Meter {
         {
             let [passes, pieces, compares] = [0, 1, 2].map(|i| CARD_PASSES[i].swap(0, Ordering::Relaxed) as f64 / frames);
             let wc_left = crate::shadow::WC_LEFT.swap(0, Ordering::Relaxed) as f64 / 1e6 / frames;
+            let shared = CARD_SHARED_PIECES.swap(0, Ordering::Relaxed) as f64 / frames;
+            if shared > 0.0 { tracing::info!("card compare shared {shared:.0} pieces per frame (VICTORY_CARD_SHARE_PIECES)"); }
+            if card_local_results() {
+                let [plans, bytes] = CARD_LOCAL_RESULTS.each_ref().map(|n| n.swap(0, Ordering::Relaxed));
+                tracing::info!(plans_per_frame = plans as f64 / frames, result_kib_per_frame = bytes as f64 / frames / 1024.0,
+                    "stage7 local compare readback");
+            }
+            send::log_sized(frames);
             if passes + compares + wc_left > 0.0 {
                 tracing::info!(
                     "our passes over copies in the card's memory per frame: {passes:.0} hash passes over {pieces:.0} pieces after \
@@ -13422,3 +13620,16 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
     }
 }
 
+
+#[cfg(test)]
+mod stage7_results_tests {
+    use super::card_result_span;
+    #[test]
+    fn result_slots_keep_offsets_and_bounds() {
+        assert_eq!(card_result_span(11, 15, 64), Some((44, 16)));
+        assert_eq!(card_result_span(0, 16, 64), Some((0, 64)));
+        assert_eq!(card_result_span(16, 16, 64), None);
+        assert_eq!(card_result_span(15, 14, 64), None);
+        assert_eq!(card_result_span(15, 17, 64), None);
+    }
+}

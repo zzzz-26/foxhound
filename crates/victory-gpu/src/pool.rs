@@ -59,6 +59,25 @@ fn pack() -> bool {
 /// Bytes of a PC-memory texture block; smaller so commit pressure does not
 /// block pooling or force individual committed allocations.
 const PC_BLOCK: u64 = 16 << 20;
+
+/// Experimental: deliberately stop refilling a few fragmented local heaps.
+/// Never move live textures or use an unrested piece. If a drain prevents a
+/// fitting allocation, cancel that drain rather than force a new heap.
+fn drain_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_POOL_DRAIN"))
+}
+
+fn drain_pressure(memory: Option<[u64; 4]>) -> bool {
+    memory.is_some_and(|[budget, used, ..]| budget != 0 && u128::from(used) * 100 >= u128::from(budget) * 95)
+}
+
+const DRAIN_MAX: usize = 4;
+const DRAIN_MS: u64 = 20_000;
+const DRAIN_COOLDOWN_MS: u64 = 30_000;
+static DRAIN_RELEASED: AtomicU64 = AtomicU64::new(0);
+static DRAIN_CANCELLED: AtomicU64 = AtomicU64::new(0);
+static DRAIN_SELECTED: AtomicU64 = AtomicU64::new(0);
 /// Blocks with nothing in them that are kept.
 const SPARE: usize = 2;
 /// The same while the card has room ([`room`]): 4 GiB of them.
@@ -80,7 +99,11 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
     // A full pool can become idle while another subsystem needs the VRAM.
     // A busy allocator observes the new limit on its next allocation or tick.
     if let Ok(mut pool) = TEXTURES.try_lock() {
-        pool.reclaim(tick, limit, true);
+        let draining = drain_enabled();
+        let local_limit = if draining && drain_pressure(memory) { 0 } else { limit };
+        if draining { pool.spare_override = Some(local_limit); }
+        pool.reclaim(tick, local_limit, true);
+        if draining { pool.plan_drain(tick, drain_pressure(memory)); }
     }
     if let Ok(mut pool) = STAGING.try_lock() {
         let staging_limit = if crate::residency::critical_commit() {
@@ -90,6 +113,7 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
         } else {
             limit
         };
+        if drain_enabled() { pool.spare_override = Some(staging_limit); }
         pool.reclaim(tick, staging_limit, true);
     }
     if let Ok(mut pool) = PC_TEXTURES.try_lock() {
@@ -100,6 +124,7 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
         } else {
             limit
         };
+        if drain_enabled() { pool.spare_override = Some(pc_limit); }
         pool.reclaim(tick, pc_limit, true);
     }
 }
@@ -261,6 +286,8 @@ struct Block<B> {
     /// When that was (ms).
     #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
     since: u64,
+    drain_until: u64,
+    retry_drain_at: u64,
 }
 
 struct Pool<B> {
@@ -276,12 +303,13 @@ struct Pool<B> {
     most: usize,
     block_size: u64,
     retry_growth_at: u64,
+    spare_override: Option<usize>,
 }
 
 impl<B: Clone> Pool<B> {
     /// `block_size` 0: [`texture_block`].
     const fn new(most: usize, block_size: u64) -> Pool<B> {
-        Pool { blocks: Vec::new(), resting: VecDeque::new(), resting_bytes: 0, spare: 0, most, block_size, retry_growth_at: 0 }
+        Pool { blocks: Vec::new(), resting: VecDeque::new(), resting_bytes: 0, spare: 0, most, block_size, retry_growth_at: 0, spare_override: None }
     }
 
     fn size(&self) -> u64 {
@@ -311,6 +339,8 @@ impl<B: Clone> Pool<B> {
             return None;
         }
         self.rested(now);
+        // First prefer ripe, non-draining blocks. If none fits, a marked
+        // ripe block is still preferable to growing or using an unripe heap.
         let mut found = None;
         if pack() {
             // The ripe block with the fewest free bytes that has a place.
@@ -318,12 +348,27 @@ impl<B: Clone> Pool<B> {
                 .blocks
                 .iter()
                 .enumerate()
-                .filter_map(|(i, b)| b.as_ref().filter(|b| ripe.is(b) && b.free.place(len, align).is_some()).map(|b| (b.free.1, i)))
+                .filter_map(|(i, b)| b.as_ref().filter(|b| ripe.is(b) && b.drain_until == 0 && b.free.place(len, align).is_some()).map(|b| (b.free.1, i)))
                 .min();
             found = fullest.and_then(|(_, i)| Some((i, self.blocks[i].as_mut()?.free.take(len, align)?)));
         } else {
             for (i, block) in self.blocks.iter_mut().enumerate() {
                 if let Some(block) = block
+                    && ripe.is(block)
+                    && block.drain_until == 0
+                    && let Some(start) = block.free.take(len, align)
+                {
+                    found = Some((i, start));
+                    break;
+                }
+            }
+        }
+        if found.is_none() {
+            // Do not strand usable space and force a new allocation merely
+            // to drain a block. Reuse it and give it a cooldown instead.
+            for (i, block) in self.blocks.iter_mut().enumerate() {
+                if let Some(block) = block
+                    && block.drain_until != 0
                     && ripe.is(block)
                     && let Some(start) = block.free.take(len, align)
                 {
@@ -364,6 +409,11 @@ impl<B: Clone> Pool<B> {
             }
         }
         let block = self.blocks[i].as_mut()?;
+        if block.drain_until != 0 {
+            block.drain_until = 0;
+            block.retry_drain_at = now.saturating_add(DRAIN_COOLDOWN_MS);
+            DRAIN_CANCELLED.fetch_add(1, Ordering::Relaxed);
+        }
         let again = start < block.used_to;
         block.used_to = block.used_to.max(start + len);
         Some((Piece { block: i, start, len }, block.memory.clone(), again))
@@ -388,7 +438,7 @@ impl<B: Clone> Pool<B> {
                 self.blocks.len() - 1
             }
         };
-        self.blocks[i] = Some(Block { memory, free: Ranges::new(self.size()), used_to: 0, made, since: crate::host::now_ms() });
+        self.blocks[i] = Some(Block { memory, free: Ranges::new(self.size()), used_to: 0, made, since: crate::host::now_ms(), drain_until: 0, retry_drain_at: 0 });
         i
     }
 
@@ -400,7 +450,7 @@ impl<B: Clone> Pool<B> {
     /// Makes the pieces that rested long enough free, and lets go of empty
     /// blocks past [`SPARE`].
     fn rested(&mut self, now: u64) {
-        self.reclaim(now, SPARES.load(Ordering::Relaxed), false);
+        self.reclaim(now, self.spare_override.unwrap_or_else(|| SPARES.load(Ordering::Relaxed)), false);
     }
 
     fn reclaim(&mut self, now: u64, limit: usize, sweep: bool) {
@@ -422,14 +472,46 @@ impl<B: Clone> Pool<B> {
         if sweep || any || most < previous {
             let mut spare = 0;
             for block in &mut self.blocks {
-                if block.as_ref().is_some_and(|b| b.free.whole(block_size)) {
-                    spare += 1;
-                    if spare > most {
+                if let Some(b) = block.as_ref() && b.free.whole(block_size) {
+                    if b.drain_until != 0 {
+                        // All pieces have been returned and rested. The heap
+                        // is now safe to drop, even if a spare could be kept.
+                        DRAIN_RELEASED.fetch_add(block_size, Ordering::Relaxed);
                         *block = None;
+                    } else {
+                        spare += 1;
+                        if spare > most { *block = None; }
                     }
                 }
             }
         }
+    }
+
+    fn plan_drain(&mut self, now: u64, pressure: bool) {
+        let size = self.size();
+        for b in self.blocks.iter_mut().flatten() {
+            if b.drain_until != 0 && (!pressure || b.drain_until <= now) {
+                b.drain_until = 0;
+                b.retry_drain_at = now.saturating_add(DRAIN_COOLDOWN_MS);
+                DRAIN_CANCELLED.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        if !pressure { return; }
+        let active = self.blocks.iter().flatten().filter(|b| b.drain_until != 0).count();
+        let mut candidates: Vec<_> = self.blocks.iter().enumerate().filter_map(|(i, b)| {
+            let b = b.as_ref()?;
+            (b.drain_until == 0 && b.retry_drain_at <= now && b.free.1 >= size / 4
+                && b.free.1 < size).then_some((std::cmp::Reverse(b.free.1), i))
+        }).collect();
+        candidates.sort_unstable();
+        for (_, i) in candidates.into_iter().take(DRAIN_MAX.saturating_sub(active)) {
+            self.blocks[i].as_mut().unwrap().drain_until = now.saturating_add(DRAIN_MS);
+            DRAIN_SELECTED.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn usable_free(&self) -> u64 {
+        self.blocks.iter().flatten().filter(|b| b.drain_until == 0).map(|b| b.free.1).sum()
     }
 
     fn blocks(&self) -> usize {
@@ -461,9 +543,35 @@ static HELD: AtomicU64 = AtomicU64::new(0);
 /// while the holes they left could not be taken yet.
 pub(crate) fn texture_room() -> u64 {
     let pool = lock(&TEXTURES);
-    (pool.blocks() as u64 * texture_block())
-        .saturating_sub(HELD.load(Ordering::Relaxed))
-        .saturating_sub(pool.resting_bytes)
+    if drain_enabled() {
+        // Free ranges are the authoritative accounting (also excludes
+        // pending allocations and failed placements waiting to rest).
+        // Do not credit holes we are deliberately trying to drain.
+        pool.usable_free()
+    } else {
+        (pool.blocks() as u64 * texture_block())
+            .saturating_sub(HELD.load(Ordering::Relaxed))
+            .saturating_sub(pool.resting_bytes)
+    }
+}
+
+/// Snapshot of the local blocks selected for drainage. No pool lock is
+/// held while the texture cache examines its own references.
+pub(crate) fn draining_blocks() -> Vec<usize> {
+    if !drain_enabled() { return Vec::new(); }
+    lock(&TEXTURES).blocks.iter().enumerate().filter_map(|(i, b)|
+        b.as_ref().filter(|b| b.drain_until != 0).map(|_| i)).collect()
+}
+
+/// Texture membership is registered only for the opt-in policy and removed
+/// by the same COM lifetime callback that returns the piece. No block index
+/// can be reused while a live texture owns a piece in it.
+static LOCAL_MEMBERS: std::sync::LazyLock<Mutex<std::collections::HashMap<usize, usize>>> =
+    std::sync::LazyLock::new(Default::default);
+
+pub(crate) fn local_block(texture: &ID3D12Resource) -> Option<usize> {
+    if !drain_enabled() { return None; }
+    LOCAL_MEMBERS.lock().unwrap_or_else(|e| e.into_inner()).get(&(texture.as_raw() as usize)).copied()
 }
 
 /// For the frame-rate line: the texture blocks in the card's memory and what
@@ -495,6 +603,14 @@ pub(crate) fn log() {
         HOLES_USED[1].load(Ordering::Relaxed),
         u8::from(holes_first()),
     );
+    if drain_enabled() {
+        let pool = lock(&TEXTURES);
+        let active = pool.blocks.iter().flatten().filter(|b| b.drain_until != 0).count();
+        let free: u64 = pool.blocks.iter().flatten().filter(|b| b.drain_until != 0).map(|b| b.free.1).sum();
+        tracing::info!(active, drain_free_mib = free >> 20, usable_free_mib = pool.usable_free() >> 20,
+            selected = DRAIN_SELECTED.load(Ordering::Relaxed), cancelled = DRAIN_CANCELLED.load(Ordering::Relaxed),
+            released_heap_mib = DRAIN_RELEASED.load(Ordering::Relaxed) >> 20, "stage7 texture drain");
+    }
 }
 
 /// For the memory line: blocks of textures and of staging buffers, in MiB.
@@ -552,6 +668,7 @@ struct Reclaim {
     references: AtomicU32,
     piece: Piece,
     pc: bool,
+    member: Option<usize>,
 }
 
 struct Methods([*const (); 3]);
@@ -588,6 +705,9 @@ unsafe extern "system" fn release(this: *mut c_void) -> u32 {
         let left = (*this.cast::<Reclaim>()).references.fetch_sub(1, Ordering::AcqRel) - 1;
         if left == 0 {
             let gone = Box::from_raw(this.cast::<Reclaim>());
+            if let Some(key) = gone.member {
+                LOCAL_MEMBERS.lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
+            }
             if gone.pc {
                 lock(&PC_TEXTURES).give(gone.piece, now());
             } else {
@@ -774,7 +894,8 @@ pub(crate) fn pooled(texture: &ID3D12Resource) -> bool {
 
 /// Makes `texture` give `piece` back when the last reference to it goes.
 fn give_back_with(texture: &ID3D12Resource, piece: Piece, pc: bool) {
-    let made = Box::into_raw(Box::new(Reclaim { methods: &RECLAIM.0, references: AtomicU32::new(1), piece, pc }));
+    let member = (!pc && drain_enabled()).then(|| texture.as_raw() as usize);
+    let made = Box::into_raw(Box::new(Reclaim { methods: &RECLAIM.0, references: AtomicU32::new(1), piece, pc, member }));
     // SAFETY: a COM object of ours with one reference, which this takes and
     // drops at the end; the texture takes its own.
     unsafe {
@@ -783,6 +904,8 @@ fn give_back_with(texture: &ID3D12Resource, piece: Piece, pc: bool) {
             // Never given back: the piece stays taken, nothing is reused
             // under a texture that may be alive.
             std::mem::forget(object);
+        } else if let Some(key) = member {
+            LOCAL_MEMBERS.lock().unwrap_or_else(|e| e.into_inner()).insert(key, piece.block);
         }
     }
 }
@@ -1047,6 +1170,50 @@ mod tests {
         assert_eq!(pool.resting_bytes, BLOCK / 4);
         pool.reclaim(REST, SPARE, false);
         assert_eq!(pool.resting_bytes, 0);
+    }
+
+    #[test]
+    fn drains_prefer_other_heaps_but_never_force_growth() {
+        let mut pool = Pool::new(SPARE, BLOCK);
+        let a = pool.add(1u32, 0);
+        let b = pool.add(2u32, 0);
+        pool.blocks[a].as_mut().unwrap().free.take(BLOCK / 4, 1).unwrap();
+        pool.blocks[b].as_mut().unwrap().free.take(BLOCK / 2, 1).unwrap();
+        pool.blocks[a].as_mut().unwrap().drain_until = 10_000;
+        let (p, _, _) = pool.take(BLOCK / 2, 1, 1, || panic!("must reuse existing heap")).unwrap();
+        assert_eq!(p.block, b);
+        let (p, _, _) = pool.take(BLOCK / 4, 1, 2, || panic!("must cancel drain rather than grow")).unwrap();
+        assert_eq!(p.block, a);
+        assert_eq!(pool.blocks[a].as_ref().unwrap().drain_until, 0);
+        assert!(pool.blocks[a].as_ref().unwrap().retry_drain_at > 2);
+    }
+
+    #[test]
+    fn marked_heap_is_released_only_after_last_piece_rests() {
+        let mut pool = Pool::new(SPARE, BLOCK);
+        let (p, _, _) = pool.take(BLOCK / 4, 1, 0, || Some(1u32)).unwrap();
+        pool.plan_drain(1, true);
+        assert_eq!(pool.usable_free(), 0);
+        pool.give(p, 2);
+        pool.reclaim(REST + 1, SPARE, true);
+        assert_eq!(pool.blocks(), 1);
+        pool.reclaim(REST + 2, SPARE, true);
+        assert_eq!(pool.blocks(), 0);
+    }
+
+    #[test]
+    fn drain_is_bounded_and_cools_down() {
+        let mut pool = Pool::new(SPARE, BLOCK);
+        for i in 0..8 {
+            let b = pool.add(i, 0);
+            pool.blocks[b].as_mut().unwrap().free.take(BLOCK / 4, 1).unwrap();
+        }
+        pool.plan_drain(1, true);
+        assert_eq!(pool.blocks.iter().flatten().filter(|b| b.drain_until != 0).count(), DRAIN_MAX);
+        pool.plan_drain(2, false);
+        assert!(pool.blocks.iter().flatten().all(|b| b.drain_until == 0));
+        pool.plan_drain(3, true);
+        assert!(pool.blocks.iter().flatten().take(DRAIN_MAX).all(|b| b.drain_until == 0));
     }
 
     #[test]

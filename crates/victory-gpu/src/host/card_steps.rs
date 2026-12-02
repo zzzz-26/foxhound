@@ -3,6 +3,7 @@
 //! CPU after a wait for them (`VICTORY_CARD_STEPS`, see [`stage`]).
 
 use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
 
 use super::*;
 use crate::shadow::Shadow;
@@ -179,33 +180,31 @@ fn read_behind_placed(does: &mut [Does], written: &[(usize, usize)]) -> usize {
     moved
 }
 
-/// Why a submission whose fills read where a copy at its place does ([`read_behind_placed`]) is
-/// refused all the same.
-const PLACED_READER: &str = "a step other than a fill done on the card reads what a copy at its place writes";
-
-/// Whether a step reads the destination of a copy at its place whose source or destination
+/// The first remaining reader of a copy at its place whose source or destination
 /// flights may write: title memory does not hold that copy's bytes until they have landed
 /// (`place::Placed`), so a texture, expanded vertices, a buffer copy or a fill that reads them
 /// there reads what was there before. Without [`read_behind_placed`] the fills behind the copy
 /// had the submission refused, and it waited; with them out of the way nothing did.
 /// Seen as one character's skin drawn as coloured noise for some seconds in an early scene (runs
 /// d1 and rel2b of 2026-11-27, not in v5q and v6q with the same switches).
-fn placed_read_on_cpu(does: &[Does], written: &[(usize, usize)]) -> bool {
-    does.iter().enumerate().any(|(p, d)| {
-        let Does::Placed { dst, src, len } = *d else {
-            return false;
-        };
-        if !touches(written, src, src + len) && !touches(written, dst, dst + len) {
-            return false;
-        }
+fn placed_read_on_cpu(does: &[Does], written: &[(usize, usize)]) -> Option<&'static str> {
+    for (p, d) in does.iter().enumerate() {
+        let Does::Placed { dst, src, len } = *d else { continue; };
+        if !touches(written, src, src + len) && !touches(written, dst, dst + len) { continue; }
         let to = (dst, dst + len);
-        does.iter().enumerate().any(|(i, r)| match *r {
-            Does::Read { from, to: end, .. } => meet((from, end), to),
-            Does::Copy { src, len: n, .. } | Does::Fill { src, len: n, .. } => meet((src, src + n), to),
-            Does::Placed { src, len: n, .. } => i != p && meet((src, src + n), to),
-            _ => false,
-        })
-    })
+        for (i, r) in does.iter().enumerate() {
+            let reason = match *r {
+                Does::Read { from, to: end, .. } if meet((from, end), to) => "placed dependency: other CPU read (texture or expanded vertices)",
+                Does::Copy { src, len: n, .. } if meet((src, src + n), to) => "placed dependency: ordinary copy source",
+                Does::Fill { src, len: n, to: false, .. } if meet((src, src + n), to) => "placed dependency: CPU-only fill",
+                Does::Fill { src, len: n, to: true, .. } if meet((src, src + n), to) => "placed dependency: fill not redirected",
+                Does::Placed { src, len: n, .. } if i != p && meet((src, src + n), to) => "placed dependency: another placed copy source",
+                _ => continue,
+            };
+            return Some(reason);
+        }
+    }
+    None
 }
 
 /// Why [`plan`] refuses for [`place`].
@@ -214,6 +213,27 @@ const BEHIND_PLACED: &str = "a copy at its place in a list writes what it reads,
 /// The bytes of our buffer between reading and writing: what one submission
 /// may do this way (each place read once, however many fills take it).
 const BETWEEN: u64 = 4 << 20;
+const MIN_BETWEEN: u64 = 64 << 10;
+
+fn compact_layout() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_CARD_STEPS_COMPACT"))
+}
+
+fn sized_between() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_CARD_STEPS_SIZED"))
+}
+
+fn batch_slots() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_CARD_STEPS_SLOTS_BATCH"))
+}
+
+fn between_capacity(required: u64, sized: bool) -> Option<u64> {
+    if required > BETWEEN { return None; }
+    Some(if sized { required.max(MIN_BETWEEN).next_power_of_two() } else { BETWEEN })
+}
 
 /// The most steps of a submission done this way.
 const MOST: usize = 16384;
@@ -284,7 +304,7 @@ fn lay_out(places: &mut [Place], gap: usize) -> Vec<Span> {
         let joins = open
             && mirrored
             && spans.last().is_some_and(|s| {
-                places[s.first].from == p.from && s.level == p.level && p.src <= s.src + s.len + gap
+                places[s.first].from == p.from && s.level == p.level && p.src <= s.src.saturating_add(s.len).saturating_add(gap)
             });
         if joins {
             let s = spans.last_mut().unwrap_or_else(|| unreachable!());
@@ -301,6 +321,90 @@ fn lay_out(places: &mut [Place], gap: usize) -> Vec<Span> {
         }
     }
     spans
+}
+
+/// Alternative layout: reads with the same source residue modulo 256 can
+/// share a copy even when their CBVs were not originally 256-byte aligned.
+/// Different resources and dependency levels still cannot share a span.
+/// Non-slot reads keep the original residue-zero group.
+fn lay_out_residues(places: &mut [Place], gap: usize) -> Vec<Span> {
+    if gap == 0 { return lay_out(places, 0); }
+    let residue = |p: Place| if p.slot { p.src % 256 } else { 0 };
+    let mut order: Vec<usize> = (0..places.len()).collect();
+    order.sort_unstable_by_key(|&i| (places[i].from, places[i].level, residue(places[i]), places[i].src, i));
+    let mut spans: Vec<Span> = Vec::new();
+    let mut end = 0u64;
+    for i in order {
+        let p = places[i];
+        let r = residue(p);
+        let joins = spans.last().is_some_and(|s| {
+            places[s.first].from == p.from && s.level == p.level
+                && residue(places[s.first]) == r
+                && p.src <= s.src.saturating_add(s.len).saturating_add(gap)
+        });
+        if joins {
+            let s = spans.last_mut().unwrap();
+            s.len = s.len.max(p.src + p.len - s.src);
+            places[i].at = s.at + (p.src - s.src) as u64;
+            end = end.max(s.at + s.len as u64);
+        } else {
+            // Preserve the requested CBV alignment. Non-slot ranges in
+            // the residue-zero group retain their original byte offset.
+            let at = end.next_multiple_of(256) + ((p.src % 256 + 256 - r) % 256) as u64;
+            places[i].at = at;
+            spans.push(Span { first: i, src: p.src, len: p.len, level: p.level, at });
+            end = at + p.len as u64;
+        }
+    }
+    spans
+}
+
+// D3D12 CBVs (and their raw twins) extend to a whole 256 bytes, capped at
+// 64 KiB. Include their full view in the required resource capacity.
+fn layout_required(places: &[Place], spans: &[Span]) -> u64 {
+    let copied = spans.iter().map(|s| s.at + s.len as u64).max().unwrap_or(0);
+    places.iter().filter(|p| p.slot)
+        .map(|p| p.at + (p.len.min(64 << 10) as u64).next_multiple_of(256))
+        .fold(copied, u64::max)
+}
+
+fn layout_bytes(spans: &[Span]) -> u64 {
+    spans.iter().map(|s| s.len as u64).sum()
+}
+
+// Try the alternate grouping only when it reduces commands, fits in no
+// more scratch capacity, and does not increase copied bytes by more than
+// 25%. If the configured gap makes the original layout too large, try
+// a smaller gap before falling back to a CPU wait. Never modify the plan.
+fn choose_layout(places: &mut [Place], gap: usize, compact: bool) -> (Vec<Span>, u64, bool) {
+    let mut spans = lay_out(places, gap);
+    let mut required = layout_required(places, &spans);
+    if !compact { return (spans, required, false); }
+    let mut changed = false;
+    if gap != 0 && places.iter().any(|p| p.slot && p.src % 256 != 0) {
+        let mut alt = places.to_vec();
+        let candidate = lay_out_residues(&mut alt, gap);
+        let need = layout_required(&alt, &candidate);
+        let bytes = layout_bytes(&spans);
+        if need <= BETWEEN && (required > BETWEEN ||
+            (candidate.len() < spans.len() && need <= required && layout_bytes(&candidate) <= bytes + bytes / 4)) {
+            places.copy_from_slice(&alt);
+            spans = candidate;
+            required = need;
+            changed = true;
+        }
+    }
+    if required > BETWEEN {
+        for smaller in [gap.min(4096), 0] {
+            if smaller == gap { continue; }
+            let candidate = lay_out(places, smaller);
+            required = layout_required(places, &candidate);
+            spans = candidate;
+            changed = true;
+            if required <= BETWEEN { break; }
+        }
+    }
+    (spans, required, changed)
 }
 
 /// How a fill's bytes get where its list reads them, if the card brings
@@ -837,10 +941,165 @@ fn record(
     }
 }
 
+// A gather dispatch per source buffer, one group per contiguous read.
+// Only the read-only single-level case is taken here; the old recorder
+// remains the fallback for byte-misaligned spans, writes and dependencies.
+const GATHER: &str = r#"
+#define RS "RootConstants(num32BitConstants=1, b0), SRV(t0), SRV(t1), UAV(u0)"
+cbuffer Start : register(b0) { uint first; };
+ByteAddressBuffer source : register(t0);
+ByteAddressBuffer jobs : register(t1);
+RWByteAddressBuffer result : register(u0);
+[RootSignature(RS)]
+[numthreads(64, 1, 1)]
+void main(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID) {
+    uint4 job = jobs.Load4((first + group.x) * 16u);
+    for (uint offset = thread.x * 4u; offset < job.z; offset += 256u) {
+        result.Store(job.y + offset, source.Load(job.x + offset));
+    }
+}
+"#;
+const GATHER_JOBS: usize = 4096;
+static GATHER_STATS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+fn gather_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_CARD_STEPS_GATHER"))
+}
+
+struct GatherPass {
+    root: ID3D12RootSignature,
+    pso: ID3D12PipelineState,
+}
+
+fn gather_pass(host: &Host) -> Option<&'static GatherPass> {
+    static PASS: OnceLock<Option<GatherPass>> = OnceLock::new();
+    PASS.get_or_init(|| {
+        let code = compile(GATHER, windows::core::s!("main"), windows::core::s!("cs_5_1")).ok()?;
+        // SAFETY: compiled shader and embedded root signature live through creation.
+        unsafe {
+            let root: ID3D12RootSignature = host.device.CreateRootSignature(0, &code).ok()?;
+            let pso: ID3D12PipelineState = host.device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                pRootSignature: std::mem::transmute_copy(&root),
+                CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
+                ..Default::default()
+            }).ok()?;
+            name(&pso, || "victory: gather constant buffer reads".into());
+            Some(GatherPass { root, pso })
+        }
+    }).as_ref()
+}
+
+/// Dword-aligned jobs only; independently check destination disjointness.
+fn gather_ranges(reads: &[(u64, u64, u64)], capacity: u64) -> bool {
+    if !(16..=GATHER_JOBS).contains(&reads.len()) { return false; }
+    let mut dests = Vec::with_capacity(reads.len());
+    let mut bytes = 0u64;
+    for &(src, dst, len) in reads {
+        if len == 0 || len > 16 << 10 || (src | dst | len) & 3 != 0
+            || src.checked_add(len).is_none_or(|end| end > u64::from(u32::MAX))
+            || dst.checked_add(len).is_none_or(|end| end > capacity.min(u64::from(u32::MAX))) {
+            return false;
+        }
+        bytes += len;
+        dests.push((dst, dst + len));
+    }
+    if bytes > 2 << 20 { return false; }
+    dests.sort_unstable();
+    dests.windows(2).all(|pair| pair[0].1 <= pair[1].0)
+}
+
+/// Record the same bytes as `record(true, ..., reads, &[])`. No commands
+/// are recorded until all eligibility, allocation and compilation checks
+/// have succeeded. Only DEFAULT heap source buffers are used by this path.
+fn record_gather(host: &Host, own: &mut Own, reads: &[(&ID3D12Resource, u64, u64, u64)]) -> bool {
+    GATHER_STATS[0].fetch_add(1, Ordering::Relaxed);
+    if !(16..=GATHER_JOBS).contains(&reads.len()) { return false; }
+    if !gather_ranges(&reads.iter().map(|&(_, a, b, n)| (a, b, n)).collect::<Vec<_>>(), own.capacity) {
+        return false;
+    }
+    let mut groups: std::collections::BTreeMap<usize, (&ID3D12Resource, Vec<[u32; 4]>)> = std::collections::BTreeMap::new();
+    for &(source, src, dst, len) in reads {
+        if source.as_raw() == own.between.as_raw() { return false; }
+        groups.entry(source.as_raw() as usize).or_insert_with(|| (source, Vec::new())).1
+            .push([src as u32, dst as u32, len as u32, 0]);
+    }
+    // Avoid exchanging copies for a similar number of dispatches.
+    if groups.len() * 4 > reads.len() { return false; }
+    for (source, jobs) in groups.values() {
+        let mut props = D3D12_HEAP_PROPERTIES::default();
+        // SAFETY: plain queries on live buffers. Upload heaps cannot take
+        // the explicit source state transitions below.
+        let valid = unsafe {
+            let desc = source.GetDesc();
+            source.GetHeapProperties(Some(&raw mut props), None).is_ok()
+                && props.Type == D3D12_HEAP_TYPE_DEFAULT
+                && desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER
+                && desc.Flags.0 & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE.0 == 0
+                && jobs.iter().all(|j| u64::from(j[0]) + u64::from(j[2]) <= desc.Width)
+        };
+        if !valid { return false; }
+    }
+    let Some(pass) = gather_pass(host) else { return false; };
+    // Job memory belongs to the same landed/reused list as the scratch
+    // buffer. It is written once, before submission, not while in flight.
+    if own.gather.is_none() {
+        let Some((buffer, ptr)) = host.upload_buffer((GATHER_JOBS * 16) as u64) else { return false; };
+        name(&buffer, || "constant buffer gather jobs".into());
+        own.gather = Some((buffer, ptr as usize));
+    }
+    let (jobs_buffer, ptr) = own.gather.as_ref().unwrap();
+    let list = &own.list.list;
+    let common = D3D12_RESOURCE_STATE_COMMON;
+    let read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+    let uav = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+    let constants = D3D12_RESOURCE_STATE_COPY_SOURCE | D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER;
+    let mut before = vec![transition(&own.between, common, uav)];
+    let mut after = vec![transition(&own.between, uav, constants)];
+    for (source, _) in groups.values() {
+        before.push(transition(source, common, read));
+        after.push(transition(source, read, common));
+    }
+    // SAFETY: all ranges were checked, destinations do not overlap, the
+    // buffer is not shared with another recording, and source copies are
+    // held by the existing deferred refresh steps. This is the first and
+    // only dependency level, as in the original recorder's `first` case.
+    unsafe {
+        list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
+            Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+            Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER { pResource: std::mem::ManuallyDrop::new(None) }),
+            },
+        }]);
+        list.ResourceBarrier(&before);
+        list.SetComputeRootSignature(&pass.root);
+        list.SetPipelineState(&pass.pso);
+        list.SetComputeRootShaderResourceView(2, jobs_buffer.GetGPUVirtualAddress());
+        list.SetComputeRootUnorderedAccessView(3, own.between.GetGPUVirtualAddress());
+        let mut first = 0u32;
+        for (source, jobs) in groups.values() {
+            std::ptr::copy_nonoverlapping(jobs.as_ptr(), (*ptr as *mut [u32; 4]).add(first as usize), jobs.len());
+            list.SetComputeRoot32BitConstants(0, 1, (&first as *const u32).cast(), 0);
+            list.SetComputeRootShaderResourceView(1, source.GetGPUVirtualAddress());
+            list.Dispatch(jobs.len() as u32, 1, 1);
+            first += jobs.len() as u32;
+        }
+        list.ResourceBarrier(&after);
+    }
+    GATHER_STATS[1].fetch_add(1, Ordering::Relaxed);
+    GATHER_STATS[2].fetch_add(reads.len() as u64, Ordering::Relaxed);
+    GATHER_STATS[3].fetch_add(groups.len() as u64, Ordering::Relaxed);
+    GATHER_STATS[4].fetch_add(reads.iter().map(|r| r.3).sum::<u64>(), Ordering::Relaxed);
+    true
+}
+
 /// The list in front of a submission's, and its buffer ([`BETWEEN`] bytes).
 struct Own {
     list: HostList,
     between: ID3D12Resource,
+    capacity: u64,
+    gather: Option<(ID3D12Resource, usize)>,
 }
 
 // SAFETY: D3D12 objects are free-threaded, and the list is touched by one
@@ -850,6 +1109,37 @@ unsafe impl Send for Own {}
 
 /// Those that have landed: closed, their steps dropped.
 static POOL: Mutex<Vec<Own>> = Mutex::new(Vec::new());
+// Cumulative allocations and cache hits; interval metrics are separate.
+static BETWEEN_MADE: AtomicU64 = AtomicU64::new(0);
+static BETWEEN_HITS: AtomicU64 = AtomicU64::new(0);
+static BETWEEN_ALLOCATED: AtomicU64 = AtomicU64::new(0);
+static BETWEEN_RELEASED: AtomicU64 = AtomicU64::new(0);
+static BETWEEN_REQUIRED: AtomicU64 = AtomicU64::new(0);
+static BETWEEN_CAPACITY: AtomicU64 = AtomicU64::new(0);
+static BETWEEN_COPIED: AtomicU64 = AtomicU64::new(0);
+static BETWEEN_COMPACT: AtomicU64 = AtomicU64::new(0);
+
+/// Landed lists are already eligible for reuse. Release only these cache
+/// references, not active flights or resources kept by descriptor slots.
+/// Retain two warm entries and at most 8 MiB of idle scratch under pressure.
+/// With slot holds disabled, keep the existing cache lifetime instead.
+pub(super) fn trim_idle() {
+    if !sized_between() || !crate::residency::trim_speculative()
+        || std::env::var_os("VICTORY_SLOT_HOLDS").is_some_and(|v| v == "0") { return; }
+    let mut removed = Vec::new();
+    {
+        let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+        let mut bytes: u64 = pool.iter().map(|o| o.capacity).sum();
+        while pool.len() > 2 && bytes > 8 << 20 && removed.len() < 8 {
+            let i = pool.iter().enumerate().max_by_key(|(_, o)| o.capacity).unwrap().0;
+            let own = pool.swap_remove(i);
+            bytes -= own.capacity;
+            BETWEEN_RELEASED.fetch_add(own.capacity, Ordering::Relaxed);
+            removed.push(own);
+        }
+    }
+    drop(removed);
+}
 
 /// Since the last frame-rate line: fills and copies done on the card, their
 /// bytes, submissions that waited instead, refused by a check, and fills that read where a
@@ -895,10 +1185,17 @@ impl Slots {
     pub(super) fn write(self) {
         let Slots { ops, between, parts } = self;
         crate::land::each_view(true, parts, &|part| {
-            for &(heap, index, gpu, len) in &ops {
-                if index as usize / 4 % parts == part {
-                    // (A heap that is gone: nothing can read the slot.)
-                    crate::descriptor::constant_slot(heap, index, &between, gpu, len);
+            if batch_slots() {
+                let batch: Vec<_> = ops.iter().copied()
+                    .filter(|&(_, index, _, _)| index as usize / 4 % parts == part).collect();
+                // Same order for every slot; reuse the existing batched
+                // descriptor path, including its resource retirement.
+                crate::descriptor::constant_slots(&between, &batch);
+            } else {
+                for &(heap, index, gpu, len) in &ops {
+                    if index as usize / 4 % parts == part {
+                        crate::descriptor::constant_slot(heap, index, &between, gpu, len);
+                    }
                 }
             }
         });
@@ -980,8 +1277,8 @@ impl Host {
         let mut spent = crate::timeline::span("steps on the card: chosen");
         let (mut does, steps, mut dests) = does_and_fills(written, runs, true);
         let by_source = placed_reads() && read_behind_placed(&mut does, written) > 0;
-        if by_source && placed_read_on_cpu(&does, written) {
-            return Err(PLACED_READER);
+        if by_source && let Some(reason) = placed_read_on_cpu(&does, written) {
+            return Err(reason);
         }
         let chosen = plan(&does, stage(), placed_order() || by_source, &mut None)?;
         if chosen.is_empty() {
@@ -1083,9 +1380,7 @@ impl Host {
                 read_at[op.at as usize].slot = true;
             }
         }
-        let read_spans = lay_out(&mut read_at, join_gap());
-        READS.fetch_add(read_spans.len() as u64, Ordering::Relaxed);
-        let end = read_spans.iter().map(|s| s.at + s.len as u64).max().unwrap_or(0);
+        let (read_spans, end, compacted) = choose_layout(&mut read_at, join_gap(), compact_layout());
         if end > BETWEEN {
             return Err("too much at once");
         }
@@ -1093,9 +1388,16 @@ impl Host {
             op.at = read_at[op.at as usize].at;
         }
         spent.next("steps on the card: the list");
-        let Some(own) = self.own_list() else {
+        let Some(mut own) = self.own_list(end) else {
             return Err("no host list or buffer for it");
         };
+        READS.fetch_add(read_spans.len() as u64, Ordering::Relaxed);
+        if sized_between() || compact_layout() || batch_slots() {
+            BETWEEN_REQUIRED.fetch_add(end, Ordering::Relaxed);
+            BETWEEN_CAPACITY.fetch_add(own.capacity, Ordering::Relaxed);
+            BETWEEN_COPIED.fetch_add(layout_bytes(&read_spans), Ordering::Relaxed);
+            if compacted { BETWEEN_COMPACT.fetch_add(1, Ordering::Relaxed); }
+        }
         // First every refresh, then the writes: the bytes compared with are
         // the title's. (One step for each host copy, over all that is read of
         // it: a flush brings a copy up to date from the first range asked for
@@ -1143,7 +1445,8 @@ impl Host {
                     To::Slot(..) => {}
                 }
             }
-            record(level == 0, &own.list.list, &own.between, &reads, &writes);
+            let gathered = gather_on() && levels == 0 && writes.is_empty() && record_gather(self, &mut own, &reads);
+            if !gathered { record(level == 0, &own.list.list, &own.between, &reads, &writes); }
         }
         own.list.close();
         // SAFETY: a live buffer.
@@ -1212,16 +1515,48 @@ impl Host {
     }
 
     /// A list of ours open for recording, and its buffer.
-    fn own_list(&self) -> Option<Own> {
-        let pooled = POOL.lock().unwrap_or_else(|e| e.into_inner()).pop();
+    fn own_list(&self, required: u64) -> Option<Own> {
+        let capacity = between_capacity(required, sized_between())?;
+        let pooled = {
+            let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+            // Prefer the smallest adequate size, but don't indefinitely
+            // reuse a 4 MiB buffer for a 64 KiB request. Under pressure a
+            // larger existing buffer avoids a new allocation if available.
+            if !sized_between() {
+                pool.pop()
+            } else {
+                let best = pool.iter().enumerate().filter(|(_, o)| o.capacity >= capacity)
+                    .min_by_key(|(_, o)| o.capacity).map(|(i, _)| i);
+                best.filter(|&i| pool[i].capacity <= capacity.saturating_mul(2)
+                    || crate::residency::pressured()).map(|i| pool.swap_remove(i))
+            }
+        };
         if let Some(own) = pooled {
+            BETWEEN_HITS.fetch_add(1, Ordering::Relaxed);
             own.list.reset();
             return Some(own);
         }
-        let between = self.uav_buffer(BETWEEN)?;
+        let Some(between) = self.uav_buffer(capacity) else {
+            // A larger idle buffer is preferable to a CPU wait if the
+            // attempt to allocate a smaller class failed.
+            let pooled = {
+                let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+                let best = pool.iter().enumerate().filter(|(_, o)| o.capacity >= capacity)
+                    .min_by_key(|(_, o)| o.capacity).map(|(i, _)| i);
+                best.map(|i| pool.swap_remove(i))
+            };
+            if let Some(own) = pooled {
+                BETWEEN_HITS.fetch_add(1, Ordering::Relaxed);
+                own.list.reset();
+                return Some(own);
+            }
+            return None;
+        };
         name(&between, || "copies of title memory on the card".into());
         let list = self.new_list().ok()?;
-        Some(Own { list, between })
+        BETWEEN_MADE.fetch_add(1, Ordering::Relaxed);
+        BETWEEN_ALLOCATED.fetch_add(capacity, Ordering::Relaxed);
+        Some(Own { list, between, capacity, gather: None })
     }
 }
 
@@ -1282,6 +1617,27 @@ pub(super) fn log(frames: f64) {
         d[3],
         d[4],
     );
+    if sized_between() || compact_layout() || batch_slots() {
+        let (idle, idle_bytes) = {
+            let pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+            (pool.len(), pool.iter().map(|o| o.capacity).sum::<u64>())
+        };
+        tracing::info!(required_kib_per_frame = BETWEEN_REQUIRED.swap(0, Ordering::Relaxed) as f64 / frames / 1024.0,
+            assigned_kib_per_frame = BETWEEN_CAPACITY.swap(0, Ordering::Relaxed) as f64 / frames / 1024.0,
+            copied_kib_per_frame = BETWEEN_COPIED.swap(0, Ordering::Relaxed) as f64 / frames / 1024.0,
+            compacted_per_frame = BETWEEN_COMPACT.swap(0, Ordering::Relaxed) as f64 / frames,
+            idle, idle_mib = idle_bytes >> 20,
+            made = BETWEEN_MADE.load(Ordering::Relaxed), hits = BETWEEN_HITS.load(Ordering::Relaxed),
+            allocated_mib_cumulative = BETWEEN_ALLOCATED.load(Ordering::Relaxed) >> 20,
+            released_cache_mib_cumulative = BETWEEN_RELEASED.load(Ordering::Relaxed) >> 20,
+            "stage6 card steps scratch");
+    }
+    if gather_on() {
+        let [attempts, gathered, commands, dispatches, bytes] = GATHER_STATS.each_ref().map(|n| n.swap(0, Ordering::Relaxed));
+        tracing::info!(attempts_per_frame = attempts as f64 / frames, gathered_per_frame = gathered as f64 / frames,
+            original_copies_per_frame = commands as f64 / frames, dispatches_per_frame = dispatches as f64 / frames,
+            kib_per_frame = bytes as f64 / frames / 1024.0, "stage7 card steps gather");
+    }
     #[cfg(feature = "diagnostics")]
     {
         let noted = NOTED.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
@@ -1398,6 +1754,62 @@ mod tests {
         assert_eq!(spans.len(), 1);
         assert_eq!(spans[0].len, 0x300);
         laid_out_right(&places, &spans);
+    }
+
+    #[test]
+    fn placed_dependency_classification_keeps_refusal() {
+        let placed = Does::Placed { dst: 1000, src: 2000, len: 256 };
+        let cpu = Does::Read { from: 1010, to: 1020, asked: false };
+        assert_eq!(placed_read_on_cpu(&[placed, cpu], &[(2000, 2256)]),
+            Some("placed dependency: other CPU read (texture or expanded vertices)"));
+        assert_eq!(placed_read_on_cpu(&[placed, cpu], &[(3000, 4000)]), None);
+    }
+
+    #[test]
+    fn compact_residue_layout_shares_unaligned_slots() {
+        let mut places: Vec<_> = (0..16).map(|i| place(7, 0x1010 + i * 256, 256, 0, true)).collect();
+        let baseline = lay_out(&mut places, 4096);
+        assert_eq!(baseline.len(), 16);
+        let (compact, need, changed) = choose_layout(&mut places, 4096, true);
+        assert!(changed);
+        assert_eq!(compact.len(), 1);
+        assert_eq!(need, 4096);
+        laid_out_right(&places, &compact);
+    }
+
+    #[test]
+    fn scratch_sizes_include_rounded_cbv_and_bound() {
+        assert_eq!(between_capacity(0, true), Some(64 << 10));
+        assert_eq!(between_capacity(65537, true), Some(128 << 10));
+        assert_eq!(between_capacity(BETWEEN, true), Some(BETWEEN));
+        assert_eq!(between_capacity(BETWEEN + 1, true), None);
+        assert_eq!(between_capacity(1, false), Some(BETWEEN));
+        let mut p = [place(1, 0x1000, 257, 0, true)];
+        let spans = lay_out(&mut p, 4096);
+        assert_eq!(layout_required(&p, &spans), 512);
+    }
+
+    #[test]
+    fn large_gap_retries_without_refusing_small_payloads() {
+        let mut p: Vec<_> = (0..100).map(|i| place(1, i * 65536, 256, 0, true)).collect();
+        let (spans, need, changed) = choose_layout(&mut p, 65536, true);
+        assert!(changed && need <= BETWEEN);
+        assert_eq!(spans.len(), 100);
+        laid_out_right(&p, &spans);
+    }
+
+    #[test]
+    fn mixed_residues_never_mix_resources_or_levels() {
+        let mut seed = 1234u64;
+        for _ in 0..1000 {
+            let mut p: Vec<_> = (0..80).map(|_| {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                place((seed >> 60) as usize % 3, (seed >> 16) as usize % 65536,
+                    1 + (seed >> 32) as usize % 512, (seed >> 58) as u32 % 3, seed & 1 != 0)
+            }).collect();
+            let spans = lay_out_residues(&mut p, 4096);
+            laid_out_right(&p, &spans);
+        }
     }
 
     fn copy(dst: usize, src: usize, len: usize, asked: bool) -> Does {
@@ -1651,6 +2063,69 @@ mod tests {
         assert!(holder(&writers, 104, 120).is_err());
     }
 
+    #[test]
+    fn gather_rejects_unaligned_overlapping_and_out_of_bounds_jobs() {
+        let reads: Vec<_> = (0..32u64).map(|i| (i * 16, i * 256, 16)).collect();
+        assert!(gather_ranges(&reads, 8192));
+        assert!(!gather_ranges(&reads, 1024));
+        let mut bad = reads.clone();
+        bad[1].1 = 4;
+        assert!(!gather_ranges(&bad, 8192));
+        let mut bad = reads.clone();
+        bad[1].0 += 1;
+        assert!(!gather_ranges(&bad, 8192));
+        let mut bad = reads.clone();
+        bad[1].2 = 0;
+        assert!(!gather_ranges(&bad, 8192));
+        let mut bad = reads.clone();
+        bad[1].0 = u64::MAX - 3;
+        assert!(!gather_ranges(&bad, 8192));
+    }
+
+    #[test]
+    fn gather_matches_the_original_copy_commands() {
+        let Some(host) = host() else { return; };
+        let (upload, data) = host.shared_buffer(1 << 16).unwrap();
+        // SAFETY: mapping of 64 KiB, no work uses it yet.
+        let bytes = unsafe { std::slice::from_raw_parts_mut(data, 1 << 16) };
+        for (i, byte) in bytes.iter_mut().enumerate() { *byte = (i ^ (i >> 8)) as u8; }
+        let a = host.uav_buffer(1 << 16).unwrap();
+        let b = host.uav_buffer(1 << 16).unwrap();
+        let init = host.new_list().unwrap();
+        unsafe {
+            init.list.CopyBufferRegion(&a, 0, &upload, 0, 1 << 16);
+            init.list.CopyBufferRegion(&b, 0, &upload, 0, 1 << 16);
+        }
+        init.close();
+        host.execute(&[&init]);
+        let reads: Vec<_> = (0..32u64).map(|i| (if i % 2 == 0 { &a } else { &b }, i * 64, i * 256, 64)).collect();
+        let mut gather = host.own_list(8192).unwrap();
+        let baseline = host.own_list(8192).unwrap();
+        assert!(record_gather(host, &mut gather, &reads));
+        record(true, &baseline.list.list, &baseline.between, &reads, &[]);
+        gather.list.close();
+        baseline.list.close();
+        let (out1, d1) = host.shared_buffer(8192).unwrap();
+        let (out2, d2) = host.shared_buffer(8192).unwrap();
+        let next = host.new_list().unwrap();
+        unsafe {
+            for &(_, _, dst, len) in &reads {
+                next.list.CopyBufferRegion(&out1, dst, &gather.between, dst, len);
+                next.list.CopyBufferRegion(&out2, dst, &baseline.between, dst, len);
+            }
+        }
+        next.close();
+        host.execute(&[&gather.list, &baseline.list, &next]);
+        for &(_, src, dst, len) in &reads {
+            // SAFETY: both readback mappings have been filled by completed work.
+            let x = unsafe { std::slice::from_raw_parts(d1.add(dst as usize), len as usize) };
+            let y = unsafe { std::slice::from_raw_parts(d2.add(dst as usize), len as usize) };
+            assert_eq!(x, y);
+            assert_eq!(x, &bytes[src as usize..(src + len) as usize]);
+        }
+        assert_eq!(host.log_messages(), None);
+    }
+
     /// Reads are all before writes, between two buffers and within one, and
     /// the buffers are usable in the lists that follow in the same call.
     #[test]
@@ -1667,7 +2142,7 @@ mod tests {
             (*x, *y) = (i as u8 ^ (i >> 8) as u8, 0xee);
         }
         let was = a_bytes.to_vec();
-        let own = host.own_list().unwrap();
+        let own = host.own_list(BETWEEN).unwrap();
         // Within `a` (there and back), from `a` to `b`, and a read alone.
         record(
             true,
@@ -1704,7 +2179,7 @@ mod tests {
         assert_eq!(a_bytes, &was[..]);
         // As the landing does: its next use records anew.
         POOL.lock().unwrap().push(own);
-        let own = host.own_list().unwrap();
+        let own = host.own_list(BETWEEN).unwrap();
         own.list.close();
     }
 

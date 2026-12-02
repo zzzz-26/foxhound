@@ -77,6 +77,8 @@ mod idle_pool;
 mod write_ranges;
 #[cfg(any(windows, test))]
 mod hot_ranges;
+#[cfg(any(windows, test))]
+mod card_jobs;
 #[cfg(test)]
 mod hot_ranges_baseline;
 #[cfg(any(windows, test))]

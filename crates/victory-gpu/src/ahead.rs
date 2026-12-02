@@ -123,14 +123,38 @@ fn fill() {
     let began = std::time::Instant::now();
     let mut want = first();
     let mut said = false;
+    let mut recovering = false;
     loop {
+        if crate::residency::trim_speculative() && (crate::residency::pressured() || crate::residency::critical_commit()) {
+            recovering = true;
+            let shared = trim_stock(&SHARED, 0);
+            let card = trim_stock(&CARD, 0);
+            if shared + card > 0 {
+                tracing::debug!(shared, card, "unused ahead buffers released under pressure");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            continue;
+        }
+        if recovering {
+            // Pressure controller has hysteresis; wait a little more before refilling.
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            want = want.min(KEPT);
+            recovering = false;
+            continue;
+        }
         let shared = SHARED.lock().unwrap_or_else(|e| e.into_inner()).len();
         let card = CARD.lock().unwrap_or_else(|e| e.into_inner()).len();
         let card_wanted = CARD_WANTED.load(Ordering::Relaxed);
         // On the card only while it has room to spare: a store there must not take what
         // textures need (seven tenths of the budget; the title's own copies stop at eight).
+        let video = if card_wanted { host.video_memory() } else { None };
         let card_room = card_wanted
-            && host.video_memory().is_none_or(|[budget, used, ..]| used + SIZE <= budget / 100 * 70);
+            && video.is_none_or(|[budget, used, ..]| used + SIZE <= budget / 100 * 70);
+        // Hysteresis: fill below 70%, discard only above 80%. Stock has never
+        // been published to a list, so it can be released without GPU retirement.
+        if crate::residency::trim_speculative() && card > 0 && video.is_some_and(|[budget, used, ..]| used >= budget / 100 * 80) {
+            trim_stock(&CARD, 0);
+        }
         let (more_shared, more_card) = (shared < want, card < want && card_room);
         if !more_shared && !more_card {
             if !said && shared >= want && (card >= want || !card_room) && card_wanted {
@@ -151,15 +175,28 @@ fn fill() {
             std::thread::sleep(std::time::Duration::from_millis(if said { 20 } else { 50 }));
             continue;
         }
-        if more_shared
-            && let Some((buffer, data)) = host.shared_buffer_now(SIZE)
-        {
-            SHARED.lock().unwrap_or_else(|e| e.into_inner()).push(Shared(buffer, data as usize));
+        let mut failed = false;
+        if more_shared {
+            if let Some((buffer, data)) = host.shared_buffer_now(SIZE) {
+                SHARED.lock().unwrap_or_else(|e| e.into_inner()).push(Shared(buffer, data as usize));
+            } else { failed = true; }
         }
-        if more_card
-            && let Some(buffer) = host.uav_buffer(SIZE)
-        {
-            CARD.lock().unwrap_or_else(|e| e.into_inner()).push(Card(buffer));
+        if more_card {
+            if let Some(buffer) = host.uav_buffer(SIZE) {
+                CARD.lock().unwrap_or_else(|e| e.into_inner()).push(Card(buffer));
+            } else { failed = true; }
         }
+        if failed { std::thread::sleep(std::time::Duration::from_millis(250)); }
     }
+}
+
+/// These are speculative buffers never handed out to a command list.
+fn trim_stock<T>(store: &Mutex<Vec<T>>, target: usize) -> usize {
+    let removed = {
+        let mut store = store.lock().unwrap_or_else(|e| e.into_inner());
+        crate::memory_admission::take_surplus(&mut store, target, 64)
+    };
+    let count = removed.len();
+    drop(removed);
+    count
 }

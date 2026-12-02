@@ -145,32 +145,76 @@ fn writeback() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_SEND_WB").is_some_and(|v| v == "1"))
 }
 
-fn memory(host: &Host, size: u64) -> Option<Memory> {
-    {
-        let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
-        let fit = spare.iter().enumerate().filter(|(_, m)| m.size >= size).min_by_key(|(_, m)| m.size).map(|(i, _)| i);
-        if let Some(i) = fit {
-            return Some(spare.swap_remove(i));
-        }
+fn sized() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_SEND_SIZED"))
+}
+
+fn send_capacity(size: u64, sized: bool) -> Option<u64> {
+    size.max(if sized { 64 << 10 } else { 8 << 20 }).checked_next_power_of_two()
+}
+
+// Requested/assigned bytes and allocation/cache reuse counts. Live capacity
+// includes both in-flight immutable sends and completed cached sends.
+use std::sync::atomic::AtomicU64;
+static SIZED_STATS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+static SEND_LIVE: AtomicU64 = AtomicU64::new(0);
+static SEND_PEAK: AtomicU64 = AtomicU64::new(0);
+
+impl Drop for Memory {
+    fn drop(&mut self) {
+        if sized() { SEND_LIVE.fetch_sub(self.size, Ordering::Relaxed); }
     }
-    // By doubles, so that the next of about this size finds it: what
-    // submissions send differs from frame to frame.
-    let size = size.max(8 << 20).next_power_of_two();
-    let mapped = if on_card() { host.mapped_card_buffer(size, false) } else { None };
-    let (buffer, data) = match mapped {
-        Some(made) => made,
-        None if writeback() => host.writeback_upload_buffer(size).or_else(|| host.upload_buffer(size))?,
-        None => host.upload_buffer(size)?,
+}
+
+fn take_spare(size: u64, max: u64) -> Option<Memory> {
+    let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+    let fit = spare.iter().enumerate().filter(|(_, m)| size <= m.size && m.size <= max)
+        .min_by_key(|(_, m)| m.size).map(|(i, _)| i)?;
+    Some(spare.swap_remove(fit))
+}
+
+fn memory(host: &Host, needed: u64) -> Option<Memory> {
+    let on = sized();
+    let capacity = send_capacity(needed, on)?;
+    // Under pressure, prefer an already-committed large buffer to a new
+    // allocation. Otherwise keep large classes available for large sends.
+    let max = if !on || crate::residency::pressured() { u64::MAX } else { capacity.saturating_mul(2) };
+    let note = |m: Memory, reused: bool| {
+        if on {
+            SIZED_STATS[0].fetch_add(needed, Ordering::Relaxed);
+            SIZED_STATS[1].fetch_add(m.size, Ordering::Relaxed);
+            SIZED_STATS[if reused { 3 } else { 2 }].fetch_add(1, Ordering::Relaxed);
+        }
+        m
+    };
+    if let Some(m) = take_spare(needed, max) { return Some(note(m, true)); }
+    let mapped = if on_card() { host.mapped_card_buffer(capacity, false) } else { None };
+    let allocation = match mapped {
+        Some(made) => Some(made),
+        None if writeback() => host.writeback_upload_buffer(capacity).or_else(|| host.upload_buffer(capacity)),
+        None => host.upload_buffer(capacity),
+    };
+    let Some((buffer, data)) = allocation else {
+        return take_spare(needed, u64::MAX).map(|m| note(m, true));
     };
     name(&buffer, || "bytes a submission sends up".into());
     // SAFETY: a live upload/card buffer.
     let gpu = unsafe { buffer.GetGPUVirtualAddress() };
-    Some(Memory {
-        buffer,
-        data: data as usize,
-        gpu,
-        size,
-    })
+    if on {
+        let live = SEND_LIVE.fetch_add(capacity, Ordering::Relaxed) + capacity;
+        SEND_PEAK.fetch_max(live, Ordering::Relaxed);
+    }
+    Some(note(Memory { buffer, data: data as usize, gpu, size: capacity }, false))
+}
+
+pub(super) fn log_sized(frames: f64) {
+    if !sized() { return; }
+    let [required, assigned, made, hits] = SIZED_STATS.each_ref().map(|n| n.swap(0, Ordering::Relaxed));
+    tracing::info!(required_mib_per_frame = required as f64 / frames / (1 << 20) as f64,
+        assigned_mib_per_frame = assigned as f64 / frames / (1 << 20) as f64,
+        made, hits, live_mib = SEND_LIVE.load(Ordering::Relaxed) >> 20,
+        peak_mib = SEND_PEAK.load(Ordering::Relaxed) >> 20, "stage7 submission send storage");
 }
 
 /// The submission has run.
@@ -178,9 +222,34 @@ pub(super) fn give_back(memory: Memory) {
     let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
     spare.push(memory);
     spare.sort_by_key(|m| std::cmp::Reverse(m.size));
-    while spare.iter().map(|m| m.size).sum::<u64>() > kept() {
-        spare.remove(0);
+    let limit = if crate::residency::trim_speculative() && crate::residency::pressured() { 64 << 20 } else { kept() };
+    let dead = trim_to(&mut spare, limit);
+    drop(spare);
+    drop(dead);
+}
+
+// Every entry here was returned by a completed CardPlan, not an in-flight send.
+fn trim_to(spare: &mut Vec<Memory>, limit: u64) -> Vec<Memory> {
+    let mut total = spare.iter().map(|m| m.size).sum::<u64>();
+    let mut n = 0;
+    for m in spare.iter() {
+        if total <= limit { break; }
+        total -= m.size;
+        n += 1;
     }
+    spare.drain(..n).collect()
+}
+
+pub(super) fn trim_spare() {
+    let dead = {
+        let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+        // swap_remove on checkout can disturb size order.
+        spare.sort_by_key(|m| std::cmp::Reverse(m.size));
+        trim_to(&mut spare, 64 << 20)
+    };
+    let bytes = dead.iter().map(|m| m.size).sum::<u64>();
+    if bytes != 0 { tracing::info!(mib = bytes >> 20, "unused submission send buffers released under pressure"); }
+    drop(dead);
 }
 
 /// Since the last frame-rate line: bytes copied, runs copied, words stored,
@@ -585,5 +654,18 @@ mod tests {
         assert_eq!(reconstructed[2], (0x10_0000, 0x20_0000, COPY_TASK_BYTES));
         assert_eq!(reconstructed[3], (0x10_0000 + COPY_TASK_BYTES, 0x20_0000 + COPY_TASK_BYTES, COPY_TASK_BYTES));
         assert_eq!(reconstructed[4], (0x10_0000 + COPY_TASK_BYTES * 2, 0x20_0000 + COPY_TASK_BYTES * 2, 5000));
+    }
+}
+
+#[cfg(test)]
+mod stage7_send_tests {
+    use super::send_capacity;
+    #[test]
+    fn send_classes_hold_the_exact_request() {
+        assert_eq!(send_capacity(1, false), Some(8 << 20));
+        assert_eq!(send_capacity(1, true), Some(64 << 10));
+        assert_eq!(send_capacity(65537, true), Some(128 << 10));
+        assert_eq!(send_capacity(9 << 20, true), Some(16 << 20));
+        assert_eq!(send_capacity(u64::MAX, true), None);
     }
 }

@@ -17,7 +17,7 @@
 //! goes (an object of ours the texture holds says so), a staging buffer's
 //! when the last list that recorded its copy is reset.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ffi::c_void;
 use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -216,11 +216,22 @@ static UNRIPE: AtomicU64 = AtomicU64::new(0);
 
 /// The free ranges of a block: start and length, never two that touch; and
 /// their bytes.
-struct Ranges(BTreeMap<u64, u64>, u64);
+struct Ranges(BTreeMap<u64, u64>, u64, BTreeSet<(u64, u64)>);
 
 impl Ranges {
     fn new(size: u64) -> Ranges {
-        Ranges(BTreeMap::from([(0, size)]), size)
+        Ranges(BTreeMap::from([(0, size)]), size, if indexed_pack() || cfg!(test) { BTreeSet::from([(size, 0)]) } else { BTreeSet::new() })
+    }
+
+    fn remove_range(&mut self, start: u64) -> Option<u64> {
+        let size = self.0.remove(&start)?;
+        if indexed_pack() || cfg!(test) { self.2.remove(&(size, start)); }
+        Some(size)
+    }
+
+    fn insert_range(&mut self, start: u64, size: u64) {
+        self.0.insert(start, size);
+        if indexed_pack() || cfg!(test) { self.2.insert((size, start)); }
     }
 
     /// The tightest place for `len` bytes at a multiple of `align`: the free
@@ -232,6 +243,11 @@ impl Ranges {
     /// while new textures went to the PC's memory (2026-11-28, RTX 4070 SUPER).
     /// The free range's start and length, and the place.
     fn place(&self, len: u64, align: u64) -> Option<(u64, u64, u64)> {
+        if indexed_pack() && align != 0 { return self.place_indexed(len, align); }
+        self.place_linear(len, align)
+    }
+
+    fn place_linear(&self, len: u64, align: u64) -> Option<(u64, u64, u64)> {
         if self.1 < len { return None; }
         let mut best: Option<(u64, u64, u64, u64)> = None;
         for (&start, &size) in self.0.iter() {
@@ -251,16 +267,31 @@ impl Ranges {
         best.map(|(_, start, size, at)| (start, size, at))
     }
 
+    fn place_indexed(&self, len: u64, align: u64) -> Option<(u64, u64, u64)> {
+        if self.1 < len || align == 0 { return None; }
+        let mut best: Option<(u64, u64, u64, u64)> = None;
+        for &(size, start) in self.2.range((len, 0)..) {
+            // Alignment consumes at most align-1 bytes. Any subsequent
+            // range that cannot improve even with that padding is done.
+            if best.is_some_and(|(left, ..)| size.saturating_sub(len).saturating_sub(align - 1) > left) { break; }
+            let at = start.next_multiple_of(align);
+            if at + len > start + size { continue; }
+            let candidate = (start + size - at - len, start, size, at);
+            if best.is_none_or(|old| candidate < old) { best = Some(candidate); }
+        }
+        best.map(|(_, start, size, at)| (start, size, at))
+    }
+
     /// Takes the tightest place for `len` bytes at a multiple of `align`.
     fn take(&mut self, len: u64, align: u64) -> Option<u64> {
         let (start, size, at) = self.place(len, align)?;
         self.1 -= len;
-        self.0.remove(&start);
+        self.remove_range(start);
         if at > start {
-            self.0.insert(start, at - start);
+            self.insert_range(start, at - start);
         }
         if at + len < start + size {
-            self.0.insert(at + len, start + size - at - len);
+            self.insert_range(at + len, start + size - at - len);
         }
         Some(at)
     }
@@ -270,13 +301,13 @@ impl Ranges {
         if let Some((&before, &size)) = self.0.range(..start).next_back()
             && before + size == start
         {
-            self.0.remove(&before);
+            self.remove_range(before);
             (start, len) = (before, len + size);
         }
-        if let Some(size) = self.0.remove(&(start + len)) {
+        if let Some(size) = self.remove_range(start + len) {
             len += size;
         }
-        self.0.insert(start, len);
+        self.insert_range(start, len);
     }
 
     fn whole(&self, size: u64) -> bool {
@@ -285,7 +316,8 @@ impl Ranges {
 
     /// The longest free range.
     fn longest(&self) -> u64 {
-        self.0.values().copied().max().unwrap_or(0)
+        if indexed_pack() || cfg!(test) { self.2.last().map_or(0, |&(size, _)| size) }
+        else { self.0.values().copied().max().unwrap_or(0) }
     }
 }
 
@@ -313,7 +345,26 @@ struct Block<B> {
     retry_drain_at: u64,
 }
 
+fn pc_sized_heaps() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_PC_HEAPS_SIZED"))
+}
+
+fn indexed_pack() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_POOL_INDEXED"))
+}
+
+static INDEX_LOOKS: AtomicU64 = AtomicU64::new(0);
+static INDEX_SEARCHES: AtomicU64 = AtomicU64::new(0);
+
 struct Pool<B> {
+    // The same ranking used by the old exhaustive best-fit scan. Contains
+    // only blocks with free bytes; marked/unripe blocks remain filtered at lookup.
+    packing: BTreeSet<(u64, u64, usize)>,
+    // Longest hole -> occupancy rank. Large requests skip every block that
+    // cannot possibly hold them, without probing its individual holes.
+    fits: BTreeSet<(u64, u64, u64, usize)>,
     /// `None`: a block let go, its place to be used again.
     blocks: Vec<Option<Block<B>>>,
     /// Pieces given back, and when each may be used again.
@@ -334,7 +385,53 @@ struct Pool<B> {
 impl<B: Clone> Pool<B> {
     /// `block_size` 0: [`texture_block`].
     const fn new(most: usize, block_size: u64) -> Pool<B> {
-        Pool { blocks: Vec::new(), resting: VecDeque::new(), resting_bytes: 0, spare: 0, most, block_size, retry_growth_at: 0, spare_override: None, made_bytes: 0, released_bytes: 0 }
+        Pool { packing: BTreeSet::new(), fits: BTreeSet::new(), blocks: Vec::new(), resting: VecDeque::new(), resting_bytes: 0, spare: 0, most, block_size, retry_growth_at: 0, spare_override: None, made_bytes: 0, released_bytes: 0 }
+    }
+
+    fn rank(&self, i: usize) -> Option<(u64, u64, usize)> {
+        let b = self.blocks.get(i)?.as_ref()?;
+        (b.free.1 != 0).then_some((b.free.1 * 1024 / b.capacity, b.free.1, i))
+    }
+
+    fn unindex(&mut self, i: usize) {
+        if (indexed_pack() || cfg!(test)) && let Some(key @ (ratio, free, i)) = self.rank(i) {
+            self.packing.remove(&key);
+            self.fits.remove(&(self.blocks[i].as_ref().unwrap().free.longest(), ratio, free, i));
+        }
+    }
+
+    fn index(&mut self, i: usize) {
+        if (indexed_pack() || cfg!(test)) && let Some(key @ (ratio, free, i)) = self.rank(i) {
+            self.packing.insert(key);
+            self.fits.insert((self.blocks[i].as_ref().unwrap().free.longest(), ratio, free, i));
+        }
+    }
+
+    fn take_from(&mut self, i: usize, len: u64, align: u64) -> Option<u64> {
+        self.unindex(i);
+        let at = self.blocks.get_mut(i).and_then(Option::as_mut).and_then(|b| b.free.take(len, align));
+        self.index(i);
+        at
+    }
+
+    fn indexed_fit(&self, len: u64, align: u64, ripe: Ripe) -> Option<usize> {
+        let mut examined = 0;
+        let found = if len >= 256 << 10 {
+            self.fits.range((len, 0, 0, 0)..).filter_map(|&(_, ratio, free, i)| {
+                examined += 1;
+                let b = self.blocks[i].as_ref()?;
+                (b.drain_until == 0 && ripe.is(b) && b.free.place(len, align).is_some()).then_some((ratio, free, i))
+            }).min().map(|(_, _, i)| i)
+        } else {
+            self.packing.iter().find_map(|&(_, free, i)| {
+                examined += 1;
+                let b = self.blocks[i].as_ref()?;
+                (free >= len && b.free.longest() >= len && b.drain_until == 0 && ripe.is(b) && b.free.place(len, align).is_some()).then_some(i)
+            })
+        };
+        INDEX_LOOKS.fetch_add(examined, Ordering::Relaxed);
+        INDEX_SEARCHES.fetch_add(1, Ordering::Relaxed);
+        found
     }
 
     fn size(&self) -> u64 {
@@ -375,7 +472,9 @@ impl<B: Clone> Pool<B> {
         // First prefer ripe, non-draining blocks. If none fits, a marked
         // ripe block is still preferable to growing or using an unripe heap.
         let mut found = None;
-        if pack() {
+        if pack() && indexed_pack() {
+            found = self.indexed_fit(len, align, ripe).and_then(|i| Some((i, self.take_from(i, len, align)?)));
+        } else if pack() {
             // The ripe block with the fewest free bytes that has a place.
             let fullest = self
                 .blocks
@@ -383,13 +482,11 @@ impl<B: Clone> Pool<B> {
                 .enumerate()
                 .filter_map(|(i, b)| b.as_ref().filter(|b| ripe.is(b) && b.drain_until == 0 && b.free.place(len, align).is_some()).map(|b| (b.free.1 * 1024 / b.capacity, b.free.1, i)))
                 .min();
-            found = fullest.and_then(|(_, _, i)| Some((i, self.blocks[i].as_mut()?.free.take(len, align)?)));
+            found = fullest.and_then(|(_, _, i)| Some((i, self.take_from(i, len, align)?)));
         } else {
-            for (i, block) in self.blocks.iter_mut().enumerate() {
-                if let Some(block) = block
-                    && ripe.is(block)
-                    && block.drain_until == 0
-                    && let Some(start) = block.free.take(len, align)
+            for i in 0..self.blocks.len() {
+                if self.blocks[i].as_ref().is_some_and(|block| ripe.is(block) && block.drain_until == 0)
+                    && let Some(start) = self.take_from(i, len, align)
                 {
                     found = Some((i, start));
                     break;
@@ -399,11 +496,9 @@ impl<B: Clone> Pool<B> {
         if found.is_none() {
             // Do not strand usable space and force a new allocation merely
             // to drain a block. Reuse it and give it a cooldown instead.
-            for (i, block) in self.blocks.iter_mut().enumerate() {
-                if let Some(block) = block
-                    && block.drain_until != 0
-                    && ripe.is(block)
-                    && let Some(start) = block.free.take(len, align)
+            for i in 0..self.blocks.len() {
+                if self.blocks[i].as_ref().is_some_and(|block| ripe.is(block) && block.drain_until != 0)
+                    && let Some(start) = self.take_from(i, len, align)
                 {
                     found = Some((i, start));
                     break;
@@ -415,7 +510,7 @@ impl<B: Clone> Pool<B> {
             let mut unripe: Vec<(u64, usize)> =
                 self.blocks.iter().enumerate().filter_map(|(i, b)| Some((b.as_ref()?.made, i))).collect();
             unripe.sort_unstable();
-            found = unripe.into_iter().find_map(|(_, i)| Some((i, self.blocks[i].as_mut()?.free.take(len, align)?)));
+            found = unripe.into_iter().find_map(|(_, i)| Some((i, self.take_from(i, len, align)?)));
         }
         // A failed block must not trigger another driver call for each
         // small texture. Existing free ranges remain usable during backoff.
@@ -425,7 +520,7 @@ impl<B: Clone> Pool<B> {
                 if !grow || capacity < len || !admit(capacity) { return None; }
                 let memory = self.grow(now, &mut || make(capacity))?;
                 let i = self.add_sized(memory, ripe.started, capacity);
-                (i, self.blocks[i].as_mut()?.free.take(len, align)?)
+                (i, self.take_from(i, len, align)?)
             }
         };
         if ripe.ahead > 0 {
@@ -465,8 +560,8 @@ impl<B: Clone> Pool<B> {
             (i != source && b.drain_until == 0 && ripe.is(b) && b.free.1 * 1024 / b.capacity < source_free
                 && b.free.place(len, align).is_some()).then_some((b.free.1 * 1024 / b.capacity, i))
         }).min()?;
+        let start = self.take_from(i, len, align)?;
         let block = self.blocks[i].as_mut()?;
-        let start = block.free.take(len, align)?;
         let again = start < block.used_to;
         block.used_to = block.used_to.max(start + len);
         Some((Piece { block: i, start, len }, block.memory.clone(), again))
@@ -498,6 +593,7 @@ impl<B: Clone> Pool<B> {
         };
         self.made_bytes = self.made_bytes.saturating_add(capacity);
         self.blocks[i] = Some(Block { memory, capacity, free: Ranges::new(capacity), used_to: 0, made, since: crate::host::now_ms(), drain_until: 0, retry_drain_at: 0 });
+        self.index(i);
         i
     }
 
@@ -519,27 +615,30 @@ impl<B: Clone> Pool<B> {
         {
             self.resting.pop_front();
             self.resting_bytes -= piece.len;
+            self.unindex(piece.block);
             if let Some(block) = self.blocks[piece.block].as_mut() {
                 block.free.give(piece.start, piece.len);
                 any |= block.free.whole(block.capacity);
             }
+            self.index(piece.block);
         }
         // (Without a piece given back too, once there is less room.)
         let most = limit.min(self.most);
         let previous = std::mem::replace(&mut self.spare, most);
         if sweep || any || most < previous {
             let mut spare = 0;
-            for block in &mut self.blocks {
-                if let Some(b) = block.as_ref() && b.free.whole(b.capacity) {
+            for i in 0..self.blocks.len() {
+                if let Some(b) = self.blocks[i].as_ref() && b.free.whole(b.capacity) {
                     if b.drain_until != 0 {
                         // All pieces have been returned and rested. The heap
                         // is now safe to drop, even if a spare could be kept.
                         DRAIN_RELEASED.fetch_add(b.capacity, Ordering::Relaxed);
                         self.released_bytes += b.capacity;
-                        *block = None;
+                        self.unindex(i);
+                        self.blocks[i] = None;
                     } else {
                         spare += 1;
-                        if spare > most { self.released_bytes += b.capacity; *block = None; }
+                        if spare > most { self.released_bytes += b.capacity; self.unindex(i); self.blocks[i] = None; }
                     }
                 }
             }
@@ -641,6 +740,19 @@ pub(crate) fn local_block(texture: &ID3D12Resource) -> Option<usize> {
 /// lies free in them ([`texture_block`], [`pack`]).
 pub(crate) fn log() {
     crate::resource::log_texture_admission();
+    crate::shadow::log_stage10();
+    if indexed_pack() {
+        tracing::info!(searches = INDEX_SEARCHES.swap(0, Ordering::Relaxed),
+            candidates = INDEX_LOOKS.swap(0, Ordering::Relaxed), "stage10 indexed heap search");
+    }
+    if pc_sized_heaps() {
+        let pc = lock(&PC_TEXTURES);
+        let capacity = pc.capacity();
+        let free: u64 = pc.blocks.iter().flatten().map(|b| b.free.1).sum();
+        tracing::info!(blocks = pc.blocks(), capacity_mib = capacity >> 20, free_mib = free >> 20,
+            resting_mib = pc.resting_bytes >> 20, released_mib = pc.released_bytes >> 20,
+            "stage10 nonlocal texture heaps");
+    }
     let (blocks, empty, resting, free, longest, thin, capacity, made, released, classes) = {
         let pool = lock(&TEXTURES);
         let live: Vec<&Block<ID3D12Heap>> = pool.blocks.iter().flatten().collect();
@@ -1114,7 +1226,9 @@ unsafe fn texture_in_with(
     }
     let ripe = if pc { Ripe::ALL } else { Ripe::now() };
     let max = if pc { PC_BLOCK } else { texture_block() };
-    let capacity = if !pc && sized_heaps() { heap_capacity(max, info.SizeInBytes) } else { max };
+    let capacity = if (!pc && sized_heaps()) || (pc && pc_sized_heaps()) {
+        heap_capacity(max, info.SizeInBytes)
+    } else { max };
     #[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))]
     let (piece, heap, again) = if let Some(source) = relocate {
         lock(pool).take_relocation(info.SizeInBytes, info.Alignment.max(1), now(), ripe, source)
@@ -1200,6 +1314,47 @@ mod tests {
     use super::*;
 
     #[test]
+    fn stage10_size_index_matches_linear_hole_selection() {
+        let mut r = Ranges::new(1024);
+        let mut used = Vec::new();
+        for n in 1..16 {
+            let len = n * 3;
+            if let Some(at) = r.take(len, 4) { used.push((at, len)); }
+        }
+        for &(at, len) in used.iter().step_by(2) { r.give(at, len); }
+        for len in 1..1024 {
+            for align in [1, 2, 4, 8, 16, 32, 64, 128] {
+                assert_eq!(r.place_indexed(len, align), r.place_linear(len, align));
+            }
+        }
+        assert_eq!(r.2.last().map(|x| x.0), r.0.values().copied().max());
+    }
+
+    #[test]
+    fn stage10_index_matches_exhaustive_rank_through_rest_and_reclaim() {
+        let mut pool = Pool::new(0, BLOCK);
+        let a = pool.add_sized(1u32, 0, 8 << 20);
+        let b = pool.add_sized(2u32, 0, 16 << 20);
+        let x = pool.take_from(a, 6 << 20, 65536).unwrap();
+        let y = pool.take_from(b, 8 << 20, 65536).unwrap();
+        for len in [65536, 2 << 20, 3 << 20, 9 << 20] {
+            let expected = pool.blocks.iter().enumerate().filter_map(|(i, b)| {
+                let b = b.as_ref()?;
+                b.free.place(len, 65536).map(|_| (b.free.1 * 1024 / b.capacity, b.free.1, i))
+            }).min().map(|(_, _, i)| i);
+            assert_eq!(pool.indexed_fit(len, 65536, Ripe::ALL), expected);
+        }
+        pool.give(Piece { block: a, start: x, len: 6 << 20 }, 1);
+        pool.give(Piece { block: b, start: y, len: 8 << 20 }, 1);
+        pool.reclaim(REST + 2, 0, true);
+        assert!(pool.packing.is_empty());
+        assert!(pool.fits.is_empty());
+        assert_eq!(pool.capacity(), 0);
+        let c = pool.add_sized(3, 0, 8 << 20);
+        assert_eq!(pool.indexed_fit(65536, 65536, Ripe::ALL), Some(c));
+    }
+
+    #[test]
     fn stage9_sized_heaps_reuse_and_retire_actual_capacity() {
         let mut pool = Pool::new(2, BLOCK);
         let small = 8 << 20;
@@ -1239,9 +1394,9 @@ mod tests {
         let source = pool.add(1u32, 0);
         let dest = pool.add(2, 0);
         let marked = pool.add(3, 0);
-        pool.blocks[source].as_mut().unwrap().free.take(BLOCK / 8, 1).unwrap();
-        pool.blocks[dest].as_mut().unwrap().free.take(BLOCK / 2, 1).unwrap();
-        pool.blocks[marked].as_mut().unwrap().free.take(BLOCK * 3 / 4, 1).unwrap();
+        pool.take_from(source, BLOCK / 8, 1).unwrap();
+        pool.take_from(dest, BLOCK / 2, 1).unwrap();
+        pool.take_from(marked, BLOCK * 3 / 4, 1).unwrap();
         pool.blocks[source].as_mut().unwrap().drain_until = 10_000;
         pool.blocks[marked].as_mut().unwrap().drain_until = 10_000;
         let (p, _, _) = pool.take_relocation(BLOCK / 8, 1, 1, Ripe::ALL, source).unwrap();
@@ -1313,8 +1468,8 @@ mod tests {
         let mut pool = Pool::new(SPARE, BLOCK);
         let a = pool.add(1u32, 0);
         let b = pool.add(2u32, 0);
-        pool.blocks[a].as_mut().unwrap().free.take(BLOCK / 4, 1).unwrap();
-        pool.blocks[b].as_mut().unwrap().free.take(BLOCK / 2, 1).unwrap();
+        pool.take_from(a, BLOCK / 4, 1).unwrap();
+        pool.take_from(b, BLOCK / 2, 1).unwrap();
         pool.blocks[a].as_mut().unwrap().drain_until = 10_000;
         let (p, _, _) = pool.take(BLOCK / 2, 1, 1, || panic!("must reuse existing heap")).unwrap();
         assert_eq!(p.block, b);
@@ -1342,7 +1497,7 @@ mod tests {
         let mut pool = Pool::new(SPARE, BLOCK);
         for i in 0..8 {
             let b = pool.add(i, 0);
-            pool.blocks[b].as_mut().unwrap().free.take(BLOCK / 4, 1).unwrap();
+            pool.take_from(b, BLOCK / 4, 1).unwrap();
         }
         pool.plan_drain(1, true);
         assert_eq!(pool.blocks.iter().flatten().filter(|b| b.drain_until != 0).count(), DRAIN_MAX);

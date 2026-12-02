@@ -5,7 +5,7 @@
 //! (unless `VICTORY_LATE_WAIT=1`, see [`late`]);
 //! overlap them with per-submission fences once more than clears run.
 
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, RECT, WPARAM};
@@ -9602,6 +9602,11 @@ impl Split {
 fn submit_split_line(frames: f64) {
     let ms: [f64; 16] = std::array::from_fn(|i| SPLIT[i].swap(0, Ordering::Relaxed) as f64 / 1e6 / frames);
     let f: [f64; 4] = std::array::from_fn(|i| FLUSHES[i].swap(0, Ordering::Relaxed) as f64 / frames);
+    if dense_refresh() {
+        let requests = DENSE_REFRESHES[0].swap(0, Ordering::Relaxed);
+        let spans = DENSE_REFRESHES[1].swap(0, Ordering::Relaxed);
+        tracing::info!(requests, spans, "stage10 dense refresh plan");
+    }
     let after = AFTER_SEND.swap(0, Ordering::Relaxed) as f64 / 1e6 / frames;
     let all: f64 = [0, 1, 2, 3, 4, 5, 11, 12, 13, 14, 15].iter().map(|&i| ms[i]).sum();
     if all + after <= 0.0 {
@@ -9868,6 +9873,51 @@ fn refresh_front() -> bool {
     ahead_of_writes() && (joins_asked().0 > 1 || *ON.get_or_init(|| crate::switch::on("VICTORY_REFRESH_FRONT")))
 }
 
+// A direct-index refresh plan. The submission already indexed every shadow
+// for its write-watch query; do not build another hash table of Touch objects.
+#[derive(Clone, Copy)]
+struct FrontEntry { from: usize, to: usize, given: usize, seen: bool }
+
+struct DenseFront {
+    entries: Vec<FrontEntry>,
+    order: Vec<usize>,
+    part: usize,
+}
+impl DenseFront {
+    fn new(n: usize) -> Self {
+        Self { entries: vec![FrontEntry { from: usize::MAX, to: 0, given: 0, seen: false }; n],
+            order: Vec::with_capacity(n), part: 1 }
+    }
+    fn part(&mut self) { self.part += 1; }
+    fn entry(&mut self, i: usize) -> &mut FrontEntry {
+        let e = &mut self.entries[i];
+        if !e.seen { e.seen = true; self.order.push(i); }
+        e
+    }
+    fn refresh(&mut self, i: usize, from: usize, to: usize) {
+        let part = self.part;
+        let e = self.entry(i);
+        if e.given != part { e.from = e.from.min(from); e.to = e.to.max(to); }
+    }
+    fn write(&mut self, i: usize) {
+        let part = self.part;
+        self.entry(i).given = part;
+    }
+    fn finish(self) -> impl Iterator<Item = (usize, usize, usize)> {
+        let Self { entries, order, .. } = self;
+        order.into_iter().filter_map(move |i| {
+            let e = entries[i];
+            (e.from < e.to).then_some((i, e.from, e.to))
+        })
+    }
+}
+
+fn dense_refresh() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_REFRESH_DENSE"))
+}
+static DENSE_REFRESHES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
 /// Per copy what is refreshed in front of a submission's steps, as
 /// [`written_spans`]'s but of all copies, up to the copy's first write by
 /// shaders in each part of the submission (`Touch::Part`: another begins).
@@ -9914,6 +9964,36 @@ fn front_spans(steps: impl Iterator<Item = Touch>) -> Vec<(usize, usize, usize)>
     }
     spans.retain(|s| s.1 < s.2);
     spans
+}
+
+#[cfg(test)]
+mod stage10_dense_tests {
+    use super::*;
+    #[test]
+    fn stage10_dense_plan_matches_existing_plan() {
+        // Exhaustive small sequences, including a GPU write before the first
+        // refresh and resets of per-part write boundaries.
+        for mut sequence in 0usize..7usize.pow(6) {
+            let mut plan = DenseFront::new(2);
+            let mut steps = Vec::new();
+            for _ in 0..6 {
+                let item = sequence % 7;
+                sequence /= 7;
+                match item {
+                    0 => { plan.part(); steps.push(Touch::Part); }
+                    1 | 2 => { let i = item - 1; plan.write(i); steps.push(Touch::Write(i)); }
+                    3..=6 => {
+                        let i = (item - 3) % 2;
+                        let from = (item - 3) / 2 * 8;
+                        plan.refresh(i, from, from + 16);
+                        steps.push(Touch::Refresh(i, from, from + 16));
+                    }
+                    _ => unreachable!(),
+                }
+            }
+            assert_eq!(plan.finish().collect::<Vec<_>>(), front_spans(steps.into_iter()));
+        }
+    }
 }
 
 /// What a step is to the copies' refreshes, for [`written_spans`].
@@ -10197,63 +10277,92 @@ impl Batch {
             self.copy_spans(runs);
         }
         let mut due = Vec::new();
-        self.touches.clear();
-        for (n, list) in runs.iter().enumerate() {
-            if parts.contains(&n) {
-                self.touches.push(Touch::Part);
-            }
-            for step in &list.deferred().copies {
-                match step {
-                    Step::Refresh(shadow, at, len) => {
-                        self.touches.push(Touch::Refresh(std::sync::Arc::as_ptr(shadow) as usize, *at, *at + *len));
+        // Keep diagnostics' detailed Touch-based gap measurements available.
+        let spans: Vec<_> = if dense_refresh() && !cfg!(feature = "diagnostics") {
+            let mut plan = DenseFront::new(self.spans.len());
+            let mut requests = 0u64;
+            for (n, list) in runs.iter().enumerate() {
+                if parts.contains(&n) { plan.part(); }
+                for step in &list.deferred().copies {
+                    match step {
+                        Step::Refresh(shadow, at, len) => {
+                            requests += 1;
+                            if let Some(&i) = self.spans_at.get(&(std::sync::Arc::as_ptr(shadow) as usize)) {
+                                plan.refresh(i, *at, *at + *len);
+                            }
+                        }
+                        Step::GpuWrite(shadow, ..) => {
+                            if let Some(&i) = self.spans_at.get(&(std::sync::Arc::as_ptr(shadow) as usize)) { plan.write(i); }
+                        }
+                        Step::Texture(staging) if wide_textures() => {
+                            if self.texture_due(staging) { due.push(staging.clone()); }
+                        }
+                        _ => {}
                     }
-                    Step::GpuWrite(shadow, ..) => self.touches.push(Touch::Write(std::sync::Arc::as_ptr(shadow) as usize)),
-                    Step::Texture(staging) if wide_textures() => {
-                        if self.texture_due(staging) {
-                            due.push(staging.clone());
+                }
+            }
+            let spans: Vec<_> = plan.finish().map(|(i, from, to)| (self.spans[i].0.clone(), from, to)).collect();
+            DENSE_REFRESHES[0].fetch_add(requests, Ordering::Relaxed);
+            DENSE_REFRESHES[1].fetch_add(spans.len() as u64, Ordering::Relaxed);
+            spans
+        } else {
+            self.touches.clear();
+            for (n, list) in runs.iter().enumerate() {
+                if parts.contains(&n) {
+                    self.touches.push(Touch::Part);
+                }
+                for step in &list.deferred().copies {
+                    match step {
+                        Step::Refresh(shadow, at, len) => {
+                            self.touches.push(Touch::Refresh(std::sync::Arc::as_ptr(shadow) as usize, *at, *at + *len));
+                        }
+                        Step::GpuWrite(shadow, ..) => self.touches.push(Touch::Write(std::sync::Arc::as_ptr(shadow) as usize)),
+                        Step::Texture(staging) if wide_textures() => {
+                            if self.texture_due(staging) {
+                                due.push(staging.clone());
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            // Diagnostics: how much of each copy's one span its refreshes really ask for (see `GAPS`).
+            #[cfg(feature = "diagnostics")]
+            {
+                const NEAR: usize = 64 << 10;
+                let mut by: ByCopy<Vec<(usize, usize)>> = ByCopy::default();
+                for touch in &self.touches {
+                    if let Touch::Refresh(copy, from, to) = touch {
+                        by.entry(*copy).or_default().push((*from, *to));
+                    }
+                }
+                let (mut span, mut exact, mut pieces) = (0u64, 0u64, 0u64);
+                for ranges in by.values_mut() {
+                    ranges.sort_unstable();
+                    let (mut from, mut to) = ranges[0];
+                    span += (ranges.iter().map(|r| r.1).max().unwrap_or(to) - from) as u64;
+                    for &(a, b) in &ranges[1..] {
+                        if a <= to + NEAR {
+                            to = to.max(b);
+                        } else {
+                            exact += (to - from) as u64;
+                            pieces += 1;
+                            (from, to) = (a, b);
                         }
                     }
-                    _ => {}
+                    exact += (to - from) as u64;
+                    pieces += 1;
                 }
+                GAPS[0].fetch_add(span, Ordering::Relaxed);
+                GAPS[1].fetch_add(exact, Ordering::Relaxed);
+                GAPS[2].fetch_add(pieces, Ordering::Relaxed);
+                GAPS[3].fetch_add(by.len() as u64, Ordering::Relaxed);
             }
-        }
-        // Diagnostics: how much of each copy's one span its refreshes really ask for (see `GAPS`).
-        #[cfg(feature = "diagnostics")]
-        {
-            const NEAR: usize = 64 << 10;
-            let mut by: ByCopy<Vec<(usize, usize)>> = ByCopy::default();
-            for touch in &self.touches {
-                if let Touch::Refresh(copy, from, to) = touch {
-                    by.entry(*copy).or_default().push((*from, *to));
-                }
-            }
-            let (mut span, mut exact, mut pieces) = (0u64, 0u64, 0u64);
-            for ranges in by.values_mut() {
-                ranges.sort_unstable();
-                let (mut from, mut to) = ranges[0];
-                span += (ranges.iter().map(|r| r.1).max().unwrap_or(to) - from) as u64;
-                for &(a, b) in &ranges[1..] {
-                    if a <= to + NEAR {
-                        to = to.max(b);
-                    } else {
-                        exact += (to - from) as u64;
-                        pieces += 1;
-                        (from, to) = (a, b);
-                    }
-                }
-                exact += (to - from) as u64;
-                pieces += 1;
-            }
-            GAPS[0].fetch_add(span, Ordering::Relaxed);
-            GAPS[1].fetch_add(exact, Ordering::Relaxed);
-            GAPS[2].fetch_add(pieces, Ordering::Relaxed);
-            GAPS[3].fetch_add(by.len() as u64, Ordering::Relaxed);
-        }
-        let found = front_spans(self.touches.drain(..));
-        let spans: Vec<_> = found
-            .into_iter()
-            .filter_map(|(key, from, to)| Some((self.spans.get(*self.spans_at.get(&key)?)?.0.clone(), from, to)))
-            .collect();
+            let found = front_spans(self.touches.drain(..));
+            found.into_iter()
+                .filter_map(|(key, from, to)| Some((self.spans.get(*self.spans_at.get(&key)?)?.0.clone(), from, to)))
+                .collect()
+        };
         self.front = true;
         for (shadow, from, to) in &spans {
             self.ahead.insert(std::sync::Arc::as_ptr(shadow) as usize, (*from, *to));

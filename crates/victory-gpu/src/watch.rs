@@ -73,11 +73,22 @@ fn epoch_clean(regions: &BTreeMap<usize, u64>, first: usize, last: usize, taken:
         .all(|(_, &at)| at <= taken)
 }
 
+const VERSION_PAGES: usize = 16;
+
+pub(crate) fn version_refresh() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_REFRESH_VERSIONS"))
+}
+
 impl Journal {
     /// Page `page` was found written by asking `now`: the parts in `parts`
     /// (a bit each). The asking that found it written before (0: none).
     fn note(&mut self, page: usize, parts: u16, now: u64) -> u64 {
         self.latest_write = self.latest_write.max(now);
+        if version_refresh() {
+            self.version = self.version.checked_add(1).expect("journal version exhausted");
+            self.versions.insert(page / VERSION_PAGES, self.version);
+        }
         if refresh_epoch() { note_epoch(&mut self.epochs, page, now); }
         let before = self.written.insert(page, now).unwrap_or(0);
         self.written_fast.insert(page, now);
@@ -155,6 +166,10 @@ pub(crate) fn track(start: usize, len: usize, views: bool) -> Option<Tracked> {
 struct Journal {
     /// Conservative upper bound for all recorded writes. Kept under the same lock.
     latest_write: u64,
+    // A serial of mutations, not the write-watch timestamp (notes can arrive
+    // out of order). Each region holds the serial of its latest mutation.
+    version: u64,
+    versions: BTreeMap<usize, u64>,
     epochs: BTreeMap<usize, u64>,
     /// Page number → the asking that last found it written.
     written: BTreeMap<usize, u64>,
@@ -221,6 +236,8 @@ fn merge_ahead(ahead: &mut Vec<(usize, usize)>) {
 /// it, found it waiting for that lock (run pooloff1).
 static JOURNAL: RwLock<Journal> = RwLock::new(Journal {
     latest_write: 0,
+    version: 0,
+    versions: BTreeMap::new(),
     epochs: BTreeMap::new(),
     written: BTreeMap::new(),
     written_fast: std::collections::HashMap::with_hasher(std::hash::BuildHasherDefault::new()),
@@ -1100,6 +1117,22 @@ pub(crate) struct JournalRead(std::sync::RwLockReadGuard<'static, Journal>);
 
 pub(crate) fn read_journal() -> JournalRead {
     JournalRead(journal())
+}
+
+/// A certificate is only created after the normal exact refresh check.
+/// Reuse requires the same publication/asking proof and no mutation of the
+/// journal in any region it covers. Adjacent writes may cause false misses.
+pub(crate) fn refresh_version(j: &JournalRead) -> u64 { j.0.version }
+
+fn unchanged_regions(versions: &BTreeMap<usize, u64>, first: usize, last: usize, version: u64) -> bool {
+    first < last && versions.range(first / VERSION_PAGES..=(last - 1) / VERSION_PAGES)
+        .all(|(_, &serial)| serial <= version)
+}
+
+pub(crate) fn refresh_proof(j: &JournalRead, start: usize, end: usize, version: u64) -> bool {
+    let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+    if !published(start, end) && !j.0.ahead_contains(first, last) { return false; }
+    first < last && (j.0.version == version || unchanged_regions(&j.0.versions, first, last, version))
 }
 
 pub(crate) fn nothing_new_in(j: &JournalRead, start: usize, end: usize, base: usize, copied: &[u64], ranged: u64) -> bool {
@@ -3825,9 +3858,25 @@ mod parts_tests {
     }
 
     #[test]
+    fn stage10_region_version_proof_rejects_new_notes_even_if_their_timestamp_is_old() {
+        let mut versions = BTreeMap::new();
+        versions.insert(0, 20);
+        versions.insert(1, 30);
+        versions.insert(2, 40);
+        assert!(unchanged_regions(&versions, 0, 16, 20));
+        assert!(!unchanged_regions(&versions, 15, 17, 20));
+        assert!(unchanged_regions(&versions, 16, 32, 30));
+        versions.insert(1, 41);
+        assert!(!unchanged_regions(&versions, 16, 32, 30));
+        assert!(unchanged_regions(&versions, 0, 16, 20));
+    }
+
+    #[test]
     fn the_parts_of_a_page_written_since_it_was_taken() {
         let mut j = Journal {
             latest_write: 0,
+            version: 0,
+            versions: BTreeMap::new(),
             epochs: BTreeMap::new(),
             written: BTreeMap::new(),
             written_fast: std::collections::HashMap::with_hasher(std::hash::BuildHasherDefault::new()),

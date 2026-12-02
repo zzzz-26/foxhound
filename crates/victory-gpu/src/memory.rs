@@ -82,6 +82,19 @@ const COPIES: u32 = (1 << 12) - 1;
 const PAGE: u64 = 1 << 16;
 /// An arena's bytes.
 const ARENA: u64 = 64 << 20;
+
+fn sized_address_arenas() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_ADDRESS_ARENAS_SIZED"))
+}
+
+// Address-only readers can touch just a handful of pages. Start with 4 MiB,
+// then grow geometrically as demand is observed; keep the existing 64 MiB
+// ceiling and the builder's explicit spare-page requirement.
+fn arena_bytes(existing: usize, sized: bool) -> u64 {
+    if sized { (4u64 << 20) << existing.min(4) } else { ARENA }
+}
+
 /// What is compared at a time.
 const PIECE: usize = 4096;
 /// Pages held, at most (3 GiB).
@@ -394,17 +407,27 @@ impl Memory {
 
     /// Another arena's pages.
     fn another(&mut self) -> bool {
-        let Some(at) = crate::upload::reserve(ARENA as usize) else {
+        if self.copies.len() >= COPIES as usize { return false; }
+        let bytes = arena_bytes(self.arenas.len(), sized_address_arenas());
+        let Some(at) = crate::upload::reserve(bytes as usize) else {
             return false;
         };
-        let Some(shadow) = crate::shadow::by_address(at as u64, ARENA) else {
+        let Some(shadow) = crate::shadow::by_address(at as u64, bytes) else {
             crate::upload::release_unpublished(at);
             return false;
         };
-        let Some(n) = self.number(shadow) else { return false; };
+        let Some(n) = self.number(shadow) else {
+            crate::upload::release_unpublished(at);
+            return false;
+        };
         self.arenas.push((n, at));
         // The lowest first.
-        self.free.extend((0..(ARENA / PAGE) as usize).rev().map(|i| (n, at + i * PAGE as usize)));
+        self.free.extend((0..(bytes / PAGE) as usize).rev().map(|i| (n, at + i * PAGE as usize)));
+        if sized_address_arenas() {
+            let capacity: u64 = self.arenas.iter().map(|&(n, _)| self.copies[n].span().1).sum();
+            tracing::info!(arena_mib = bytes >> 20, capacity_mib = capacity >> 20,
+                arenas = self.arenas.len(), free_pages = self.free.len(), "stage10 address arena growth");
+        }
         true
     }
 
@@ -1186,7 +1209,7 @@ mod dump {
         /// and the last frame, how often.
         pub(super) built: std::collections::BTreeMap<u64, (u64, u64, u64)>,
         /// The frame it is written at, and the copies.
-        due: Option<(u64, Vec<(ID3D12Resource, usize)>)>,
+        due: Option<(u64, Vec<(ID3D12Resource, usize, usize)>)>,
         done: bool,
     }
 
@@ -1246,10 +1269,10 @@ mod dump {
                     text += &format!("{:#x} {arena} {at:#x}\n", page * PAGE);
                 }
                 let _ = std::fs::write(folder.join("pages.txt"), text);
-                for (n, (_, data)) in copies.iter().enumerate() {
+                for (n, (_, data, len)) in copies.iter().enumerate() {
                     // SAFETY: a mapping of an arena's bytes; the copies ran
                     // frames ago.
-                    let bytes = unsafe { std::slice::from_raw_parts(*data as *const u8, ARENA as usize) };
+                    let bytes = unsafe { std::slice::from_raw_parts(*data as *const u8, *len) };
                     let _ = std::fs::write(folder.join(format!("arena-{n}.bin")), bytes);
                 }
                 tracing::info!(arenas = copies.len(), "title memory by address: the arenas are written out");
@@ -1263,16 +1286,17 @@ mod dump {
             let mut copies = Vec::new();
             for &(n, _) in &self.arenas {
                 let buffer = &self.copies[n].buffer;
-                let Some((to, data)) = host.shared_buffer(ARENA) else { break };
+                let len = self.copies[n].span().1;
+                let Some((to, data)) = host.shared_buffer(len) else { break };
                 // SAFETY: an open list; live buffers of those sizes. The list
                 // has not used the arena yet.
                 unsafe {
                     list.list.ResourceBarrier(&[turn(buffer, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
-                    list.list.CopyBufferRegion(&to, 0, buffer, 0, ARENA);
+                    list.list.CopyBufferRegion(&to, 0, buffer, 0, len);
                     list.list.ResourceBarrier(&[turn(buffer, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON)]);
                 }
                 list.keep(&to);
-                copies.push((to, data as usize));
+                copies.push((to, data as usize, len as usize));
             }
             self.dump.due = Some((self.frame + 12, copies));
         }
@@ -1282,6 +1306,14 @@ mod dump {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stage10_address_arena_capacity_grows_geometrically() {
+        let mib = 1 << 20;
+        assert_eq!((0..7).map(|i| arena_bytes(i, true) / mib).collect::<Vec<_>>(), vec![4, 8, 16, 32, 64, 64, 64]);
+        assert_eq!(arena_bytes(0, false), ARENA);
+        assert_eq!(arena_bytes(usize::MAX, true), ARENA);
+    }
 
     #[test]
     fn a_piece_takes_what_changed() {

@@ -30,6 +30,9 @@ struct Copied {
     /// and the asking after which each was ([`Shadow::copy_stale`]). A page
     /// a range holds in part cannot say so in `pages`.
     ranged: [(usize, usize, u64); 2],
+    // A previous exact clean-range proof, with the journal mutation serial.
+    // Never used without repeating the pending-write and publication checks.
+    proof: Option<(usize, usize, u64)>,
 }
 
 /// A title buffer's host copy.
@@ -98,6 +101,8 @@ pub(crate) struct Shadow {
     window: bool,
     /// An ordinary window whose shader-facing side was allocated in a DEFAULT heap.
     loose_local: bool,
+    /// A by-address arena's local side, charged separately from ordinary windows.
+    address_local: bool,
     /// Of a copy with two sides: only the dwords the title changed go up,
     /// as with [`send_changed`] ([`by_address`]).
     changes_only: std::sync::atomic::AtomicBool,
@@ -541,6 +546,7 @@ fn default_window_card_mb(local_vram_budget: Option<u64>) -> u64 {
 
 /// Bytes alive of windows' card sides ([`window_card_most`]).
 static WINDOW_CARD_BYTES: AtomicU64 = AtomicU64::new(0);
+static ADDRESS_LOCAL_BYTES: AtomicU64 = AtomicU64::new(0);
 // WINDOW_CARD_BYTES also includes address-memory arenas and optional nonlocal
 // twins. Those must not consume the independent ordinary-window allowance.
 static LOOSE_LOCAL_BYTES: AtomicU64 = AtomicU64::new(0);
@@ -3489,6 +3495,7 @@ impl Drop for Shadow {
         if let Some(card) = &mut self.card {
             if window {
                 if self.loose_local { LOOSE_LOCAL_BYTES.fetch_sub(card.size, Ordering::Relaxed); }
+                if self.address_local { ADDRESS_LOCAL_BYTES.fetch_sub(card.size, Ordering::Relaxed); }
                 WINDOW_CARD_BYTES.fetch_sub(card.size, Ordering::Relaxed);
             } else {
                 CARD_BYTES[0].fetch_sub(card.size, Ordering::Relaxed);
@@ -3718,6 +3725,30 @@ mod stale_tests {
         // Part of a page counts as the page; pages outside the copy do not.
         assert_eq!(stale_pages_in(base, &copied, at(0x101) + 8, at(0x101) + 16, &[]), [0x101]);
         assert!(stale_pages_in(base, &copied, at(0x104), at(0x106), &[(0x104, 9)]).is_empty());
+    }
+}
+
+static VERSION_CHECKS: AtomicU64 = AtomicU64::new(0);
+static VERSION_HITS: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn log_stage10() {
+    if crate::watch::version_refresh() {
+        tracing::info!(checks = VERSION_CHECKS.swap(0, Ordering::Relaxed),
+            proof_hits = VERSION_HITS.swap(0, Ordering::Relaxed), "stage10 refresh versions");
+    }
+    if adaptive_windows() {
+        let map = LOOSE.read().unwrap_or_else(|e| e.into_inner());
+        let capacity: u64 = map.values().map(|s| s.len).sum();
+        let coverage = cover(map.keys().copied());
+        let unsized_bytes: u64 = map.values().filter(|s| s.unsized_asks.load(Ordering::Relaxed) != 0).map(|s| s.len).sum();
+        let nonlocal: u64 = map.values().filter(|s| !s.mapped && !s.loose_local && s.place.is_none()).map(|s| s.len).sum();
+        tracing::info!(windows = map.len(), capacity_mib = capacity >> 20, unique_mib = coverage >> 20,
+            unsized_mib = unsized_bytes >> 20, nonlocal_mib = nonlocal >> 20,
+            live_shadow_logical_mib = LIVE[1].load(Ordering::Relaxed) >> 20,
+            title_card_side_mib = CARD_BYTES[0].load(Ordering::Relaxed) >> 20,
+            window_and_address_side_mib = WINDOW_CARD_BYTES.load(Ordering::Relaxed) >> 20,
+            address_local_side_mib = ADDRESS_LOCAL_BYTES.load(Ordering::Relaxed) >> 20,
+            "stage10 adaptive windows");
     }
 }
 
@@ -3968,7 +3999,7 @@ impl Shadow {
             gpu,
             start,
             len,
-            copied: Mutex::new(Copied { pages: vec![0; pages as usize], ranged: [(0, 0, 0); 2] }),
+            copied: Mutex::new(Copied { pages: vec![0; pages as usize], ranged: [(0, 0, 0); 2], proof: None }),
             watched: AtomicU8::new(0),
             pending: Mutex::default(),
             has_pending: std::sync::atomic::AtomicBool::new(false),
@@ -3987,6 +4018,7 @@ impl Shadow {
             card: None,
             window: false,
             loose_local: false,
+            address_local: false,
             changes_only: Default::default(),
             wc: AtomicU8::new(0),
             mapped: false,
@@ -4683,6 +4715,7 @@ impl Shadow {
             let mut total_bytes = 0u64;
             {
                 let mut copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
+                copied.proof = None;
                 for (i, entry) in done.iter().enumerate() {
                     match entry {
                         PageMerge::Unread => continue,
@@ -4854,8 +4887,20 @@ impl Shadow {
         {
             return false;
         }
-        let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
-        let same = crate::watch::nothing_new_in(j, from, to, start / PAGE, &copied.pages, Self::ranged_in(&copied.ranged, from, to));
+        let mut copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
+        let versioned = crate::watch::version_refresh() && to.div_ceil(PAGE) - from / PAGE >= 5;
+        let certified = versioned && copied.proof.is_some_and(|(a, b, version)| {
+            a <= from && to <= b && crate::watch::refresh_proof(j, from, to, version)
+        });
+        let same = certified || crate::watch::nothing_new_in(j, from, to, start / PAGE, &copied.pages, Self::ranged_in(&copied.ranged, from, to));
+        if versioned {
+            VERSION_CHECKS.fetch_add(1, Ordering::Relaxed);
+            if certified {
+                VERSION_HITS.fetch_add(1, Ordering::Relaxed);
+            } else if same {
+                copied.proof = Some((from, to, crate::watch::refresh_version(j)));
+            }
+        }
         #[cfg(feature = "diagnostics")]
         if same {
             use crate::copystat::{C, add};
@@ -4975,6 +5020,7 @@ impl Shadow {
         }
         let base = self.start as usize / PAGE;
         let mut copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
+        copied.proof = None;
         let mut writes = written.iter().peekable();
         // Pages the range holds in part are never noted in `copied`, and
         // were copied again at every refresh of the range, written or not:
@@ -5736,6 +5782,7 @@ impl Shadow {
             return false;
         };
         let mut copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
+        copied.proof = None;
         let Some(at) = copied.pages.get_mut(page) else {
             return false;
         };
@@ -6340,8 +6387,25 @@ fn holder(windows: impl Iterator<Item = (u64, u64)>, address: u64, end: u64) -> 
 
 /// Whether windows may be smaller than their 4 MiB cell (a finer grid, or
 /// tails): only then is there more than one window to choose from.
+fn adaptive_windows() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_WINDOWS_ADAPTIVE"))
+}
+
+// Deterministic by address and length: descriptor creation and refresh must
+// choose the same backing. Never shorten an unsized (root) binding here.
+fn demand_window(address: u64, end: u64) -> (u64, u64) {
+    let mut grid = window().min(1 << 20);
+    while grid < WINDOW {
+        let named = window_of(address, end, grid);
+        if named.1 <= grid { return named; }
+        grid *= 2;
+    }
+    window_of(address, end, WINDOW)
+}
+
 fn fine() -> bool {
-    tails() || window() < WINDOW
+    adaptive_windows() || tails() || window() < WINDOW
 }
 
 /// For the memory line: the bytes of title memory the windows alive lie
@@ -6413,7 +6477,6 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
     // `VICTORY_MEMORY_CARD_MB` says otherwise), and while it has room; past
     // that the side shaders see is in the PC's memory.
     static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    static USED: AtomicU64 = AtomicU64::new(0);
     let most = *MOST.get_or_init(|| {
         let mb = std::env::var("VICTORY_MEMORY_CARD_MB").ok().and_then(|v| v.trim().parse::<u64>().ok());
         mb.unwrap_or(4096) << 20
@@ -6421,7 +6484,7 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
     let room = host.video_memory().is_none_or(|[budget, used, ..]| used + len < budget / 100 * 97);
     let (staging, data) = host.shared_buffer(len)?;
     let on_card = if room {
-        crate::memory_admission::try_card(&USED, len, most, || host.uav_buffer(len))
+        crate::memory_admission::try_card(&ADDRESS_LOCAL_BYTES, len, most, || host.uav_buffer(len))
     } else {
         None
     };
@@ -6436,7 +6499,7 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
     if !local { SHARED_FALLBACK.fetch_add(len, Ordering::Relaxed); }
     let n = PLACEMENTS.fetch_add(1, Ordering::Relaxed) + 1;
     if n == 1 || n.is_multiple_of(64) {
-        tracing::info!(local_mib = USED.load(Ordering::Relaxed) >> 20,
+        tracing::info!(local_mib = ADDRESS_LOCAL_BYTES.load(Ordering::Relaxed) >> 20,
             fallback_mib = SHARED_FALLBACK.load(Ordering::Relaxed) >> 20,
             budget_mib = most >> 20, "address-memory allocations (cumulative, includes current reservations)");
     }
@@ -6448,6 +6511,7 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
     let gpu = unsafe { buffer.GetGPUVirtualAddress() };
     let mut shadow = Shadow::new(buffer, data, gpu, start, len);
     shadow.window = true;
+    shadow.address_local = local;
     shadow.changes_only.store(true, Ordering::Relaxed);
     shadow.card = Some(Card {
         staging,
@@ -6469,7 +6533,8 @@ static LOOSE: std::sync::RwLock<BTreeMap<(u64, u64), Arc<Shadow>>> = std::sync::
 
 fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Shadow>> {
     let (cell, _) = window_of(address, end, WINDOW);
-    let named = window_of(address, end, if unsized_ask { WINDOW } else { window() });
+    let named = if adaptive_windows() && !unsized_ask { demand_window(address, end) }
+        else { window_of(address, end, if unsized_ask { WINDOW } else { window() }) };
     // Under the lock, with the handing out: see `let_go_idle`.
     let note = |shadow: &Shadow| {
         // (Read first: the lines are shared by all recording threads.)
@@ -7265,6 +7330,16 @@ mod window_tests {
 
     /// A window holds its ask and is cut on the grid; on the default grid
     /// it is the window there always was.
+    #[test]
+    fn stage10_demand_windows_hold_the_requested_bytes() {
+        for (address, len) in [(0x123456, 64), (0x1ffff0, 64), (0x3ffff0, 64), (0x1fffff, 6 << 20)] {
+            let end = address + len;
+            let (start, bytes) = demand_window(address, end);
+            assert!(start <= address && start + bytes >= end);
+            assert_eq!((start, bytes), demand_window(address, end));
+        }
+    }
+
     #[test]
     fn windows_hold_their_ask_on_the_grid() {
         let (address, end) = (0xd_1234_5678u64, 0xd_1234_5678u64 + 0x9000);

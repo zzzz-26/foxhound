@@ -3046,6 +3046,68 @@ fn give_list_uploads(uploads: Vec<ListUpload>) {
 /// What a list does on the CPU when it is submitted: copies between host
 /// memory regions (title buffers, upload buffers and buffer copies), and
 /// the upload buffers its GPU commands read, kept until the list is reset.
+// An exact union of at most four disjoint intervals. When it fills, forget
+// earlier proofs instead of inventing coverage across a hole. It is always
+// safe to emit a redundant step; never safe to omit an unproven one.
+#[derive(Default)]
+struct RefreshCoverage { ranges: [(usize, usize); 4], used: usize }
+impl RefreshCoverage {
+    fn note(&mut self, from: usize, to: usize) -> bool {
+        if from >= to { return false; }
+        if self.ranges[..self.used].iter().any(|&(a,b)| a <= from && to <= b) { return true; }
+        let (mut a, mut b) = (from, to);
+        let mut first = 0;
+        while first < self.used && self.ranges[first].1 < a { first += 1; }
+        let mut last = first;
+        while last < self.used && self.ranges[last].0 <= b {
+            a = a.min(self.ranges[last].0);
+            b = b.max(self.ranges[last].1);
+            last += 1;
+        }
+        if first == last && self.used == self.ranges.len() {
+            self.ranges[0] = (from,to); self.used = 1;
+            return false;
+        }
+        self.ranges.copy_within(last..self.used, first + 1);
+        self.ranges[first] = (a,b);
+        self.used = self.used - (last-first) + 1;
+        false
+    }
+}
+fn refresh_coverage_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_REFRESH_COVERAGE"))
+}
+static REFRESH_COVERAGE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+#[cfg(test)]
+mod stage11_coverage_tests {
+    use super::*;
+    #[test]
+    fn stage11_coverage_does_not_bridge_holes() {
+        let mut c = RefreshCoverage::default();
+        assert!(!c.note(0, 10)); assert!(!c.note(20, 30));
+        assert!(c.note(2, 6)); assert!(!c.note(5, 25));
+        assert!(c.note(0, 30));
+        for a in [40,60,80,100] { assert!(!c.note(a,a+10)); }
+        assert!(!c.note(0,30)); assert!(c.note(101,109));
+    }
+    #[test]
+    fn stage11_coverage_matches_byte_oracle() {
+        let mut seed = 51u64;
+        let mut coverage = RefreshCoverage::default();
+        let mut seen = [false; 128];
+        for i in 0..100_000 {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let from = ((seed >> 32) as usize) % 120;
+            let to = (from + 1 + (seed as usize & 15)).min(128);
+            if i % 37 == 0 { coverage = RefreshCoverage::default(); seen.fill(false); }
+            if coverage.note(from,to) { assert!(seen[from..to].iter().all(|&v| v)); }
+            seen[from..to].fill(true);
+        }
+    }
+}
+
 #[derive(Default)]
 struct Deferred {
     /// Destination, source, bytes.
@@ -3069,6 +3131,10 @@ struct Deferred {
     /// Buffer ranges refreshed since the last title copy (host copy,
     /// address, bytes): refreshing them again would find the same bytes.
     refreshed: std::collections::HashSet<(usize, usize, usize), std::hash::BuildHasherDefault<AddressHash>>,
+    // A bounded union of ranges actually emitted in the current consecutive
+    // refresh run. No proof survives another kind of deferred step.
+    refresh_coverage: ByCopy<RefreshCoverage>,
+    refresh_coverage_stats: [u64; 2],
     /// Ranges declared written by shaders since the list last wrote title
     /// memory (host copy, address, bytes): declaring them again would
     /// change nothing.
@@ -3124,6 +3190,7 @@ impl Deferred {
     /// date before them is not any more.
     fn title_written(&mut self) {
         self.refreshed.clear();
+        self.refresh_coverage.clear();
         self.gpu_written.clear();
         self.filled.clear();
     }
@@ -8823,7 +8890,28 @@ impl HostList {
 
     fn note_refresh(deferred: &mut Deferred, shadow: &std::sync::Arc<crate::shadow::Shadow>, address: usize, len: usize) {
         let key = (std::sync::Arc::as_ptr(shadow) as usize, address, len);
-        crate::submission_batch::note_once(&mut deferred.refreshed, &mut deferred.copies, key, || Step::Refresh(shadow.clone(), address, len));
+        if !refresh_coverage_on() {
+            crate::submission_batch::note_once(&mut deferred.refreshed, &mut deferred.copies, key, || Step::Refresh(shadow.clone(), address, len));
+            return;
+        }
+        // Preserve the old exact-key deduplication. Do not use it as a
+        // coverage proof: the previous exact step may be before a boundary.
+        if !matches!(deferred.copies.last(), Some(Step::Refresh(..))) {
+            deferred.refresh_coverage.clear();
+        }
+        if !deferred.refreshed.insert(key) { return; }
+        deferred.refresh_coverage_stats[0] += 1;
+        if let Some(end) = address.checked_add(len) {
+            // Cap retained per-list metadata; an untracked shadow simply
+            // takes the original path. Never approximate a missing proof.
+            let may_track = deferred.refresh_coverage.len() < 128
+                || deferred.refresh_coverage.contains_key(&key.0);
+            if address < end && may_track && deferred.refresh_coverage.entry(key.0).or_default().note(address, end) {
+                deferred.refresh_coverage_stats[1] += 1;
+                return;
+            }
+        }
+        deferred.copies.push(Step::Refresh(shadow.clone(), address, len));
     }
 
     /// As defer_refresh, for complete shadows in recording order. No refresh
@@ -8848,6 +8936,9 @@ impl HostList {
     ) {
         let mut deferred = self.deferred();
         let key = (std::sync::Arc::as_ptr(shadow) as usize, address, len);
+        // Even a deduplicated GPU write is a barrier for the stronger range
+        // proof. Other copies may alias these bytes.
+        deferred.refresh_coverage.clear();
         if deferred.gpu_written.insert(key) || !declare_once() {
             deferred.copies.push(Step::GpuWrite(shadow.clone(), address, len));
         }
@@ -9304,7 +9395,13 @@ impl HostList {
         let (mut us, mut bytes) = (std::time::Duration::ZERO, 0u64);
         #[cfg(feature = "diagnostics")]
         let (mut copies, mut refreshes, mut refreshed) = (0u64, 0u64, 0u64);
-        for (i, step) in self.deferred().copies.iter().enumerate() {
+        let deferred = self.deferred();
+        if refresh_coverage_on() {
+            for (counter, count) in REFRESH_COVERAGE.iter().zip(deferred.refresh_coverage_stats) {
+                counter.fetch_add(count, Ordering::Relaxed);
+            }
+        }
+        for (i, step) in deferred.copies.iter().enumerate() {
             if matches!(step, Step::Copy(..) | Step::Fill(..)) && taken(i) {
                 continue;
             }
@@ -9434,6 +9531,7 @@ impl HostList {
             us += started.elapsed();
             bytes += copied as u64;
         }
+        drop(deferred);
         PREPARING[0].fetch_add(us.as_micros() as u64, Ordering::Relaxed);
         PREPARING[1].fetch_add(bytes, Ordering::Relaxed);
         SPLIT[7].fetch_add(us.as_nanos() as u64, Ordering::Relaxed);
@@ -9606,6 +9704,10 @@ fn submit_split_line(frames: f64) {
         let requests = DENSE_REFRESHES[0].swap(0, Ordering::Relaxed);
         let spans = DENSE_REFRESHES[1].swap(0, Ordering::Relaxed);
         tracing::info!(requests, spans, "stage10 dense refresh plan");
+    }
+    if refresh_coverage_on() {
+        tracing::info!(candidates = REFRESH_COVERAGE[0].swap(0, Ordering::Relaxed),
+            covered = REFRESH_COVERAGE[1].swap(0, Ordering::Relaxed), "stage11 translation refresh coverage");
     }
     let after = AFTER_SEND.swap(0, Ordering::Relaxed) as f64 / 1e6 / frames;
     let all: f64 = [0, 1, 2, 3, 4, 5, 11, 12, 13, 14, 15].iter().map(|&i| ms[i]).sum();

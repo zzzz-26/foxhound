@@ -3736,19 +3736,29 @@ pub(crate) fn log_stage10() {
         tracing::info!(checks = VERSION_CHECKS.swap(0, Ordering::Relaxed),
             proof_hits = VERSION_HITS.swap(0, Ordering::Relaxed), "stage10 refresh versions");
     }
-    if adaptive_windows() {
+    if adaptive_windows() || canonical_windows() || crate::switch::on("VICTORY_WINDOW_CENSUS") {
         let map = LOOSE.read().unwrap_or_else(|e| e.into_inner());
         let capacity: u64 = map.values().map(|s| s.len).sum();
         let coverage = cover(map.keys().copied());
         let unsized_bytes: u64 = map.values().filter(|s| s.unsized_asks.load(Ordering::Relaxed) != 0).map(|s| s.len).sum();
         let nonlocal: u64 = map.values().filter(|s| !s.mapped && !s.loose_local && s.place.is_none()).map(|s| s.len).sum();
         tracing::info!(windows = map.len(), capacity_mib = capacity >> 20, unique_mib = coverage >> 20,
+            overlap_mib = capacity.saturating_sub(coverage) >> 20,
             unsized_mib = unsized_bytes >> 20, nonlocal_mib = nonlocal >> 20,
             live_shadow_logical_mib = LIVE[1].load(Ordering::Relaxed) >> 20,
             title_card_side_mib = CARD_BYTES[0].load(Ordering::Relaxed) >> 20,
             window_and_address_side_mib = WINDOW_CARD_BYTES.load(Ordering::Relaxed) >> 20,
             address_local_side_mib = ADDRESS_LOCAL_BYTES.load(Ordering::Relaxed) >> 20,
             "stage10 adaptive windows");
+        if canonical_windows() {
+            tracing::info!(aliases = map.aliases.len(),
+                alias_hits = CANONICAL_HITS.swap(0, Ordering::Relaxed),
+                aliases_made = CANONICAL_MADE.swap(0, Ordering::Relaxed),
+                transient_hits = CANONICAL_TRANSIENT.swap(0, Ordering::Relaxed),
+                avoided_nominal_mib = CANONICAL_AVOIDED.swap(0, Ordering::Relaxed) >> 20,
+                bounded_lookups = BOUNDED_VIEWS.swap(0, Ordering::Relaxed),
+                "stage11 canonical windows");
+        }
     }
 }
 
@@ -3842,7 +3852,9 @@ pub(crate) fn let_go_idle() {
             })
             .map(|(key, _)| *key)
             .collect();
-        idle.into_iter().filter_map(|key| map.remove(&key)).collect()
+        let gone = idle.into_iter().filter_map(|key| map.remove(&key)).collect();
+        map.prune_aliases();
+        gone
     };
     if !gone.is_empty() {
         let (went, bytes) = (gone.len(), gone.iter().map(|s| s.len).sum::<u64>());
@@ -6098,6 +6110,7 @@ pub(crate) fn in_place_let_go(at: u64, len: u64) -> u64 {
             .map(|(key, _)| *key)
             .collect();
         gone.extend(keys.into_iter().filter_map(|key| map.remove(&key)));
+        map.prune_aliases();
     }
     {
         // As `lookup` finds a buffer: among the 256 that start below.
@@ -6129,7 +6142,7 @@ pub(crate) fn spans() -> Vec<(u64, u64, bool)> {
 /// len)`, made on first use. A `len` of 0 or 1 is an ask without a length
 /// (a root view: the caller reads on to the copy's end).
 pub(crate) fn find(address: u64, len: u64) -> Option<Arc<Shadow>> {
-    lookup(address, len, false)
+    lookup(address, len, false, None)
 }
 
 /// As [`find`], for an ask that is done with the copy when its list has
@@ -6154,7 +6167,7 @@ pub(crate) fn find_any(address: u64, len: u64) -> Option<Arc<Shadow>> {
     if !fine() {
         return find(address, len);
     }
-    lookup(address, len, true)
+    lookup(address, len, true, None)
 }
 
 /// The copy [`find`] gives for a range inside a title buffer, if it was made.
@@ -6163,12 +6176,28 @@ pub(crate) fn peek(address: u64, len: u64) -> Option<Arc<Shadow>> {
     buffers_read().range(..=(address, usize::MAX)).rev().take(64).find(|(_, e)| e.end >= end).and_then(|(_, e)| e.shadow.clone())
 }
 
-fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
+// The descriptor's declared resource extent is still the lookup anchor
+// for title buffer objects. Only the unregistered-memory fallback uses
+// the explicitly bounded view instead of allocating the whole extent.
+pub(crate) fn find_bounded_view(base: u64, width: u64, start: u64, bytes: u64) -> Option<Arc<Shadow>> {
+    let end = start.checked_add(bytes)?;
+    if start < base || end > base.checked_add(width)? || bytes <= 1 { return None; }
+    lookup(base, width, false, Some((start, end)))
+}
+
+fn lookup(address: u64, len: u64, any: bool, bounded: Option<(u64, u64)>) -> Option<Arc<Shadow>> {
     let quick = quick_find();
     if quick && let Some(shadow) = found(address, len) {
         return Some(shadow);
     }
     let end = address.checked_add(len.max(1))?;
+    let outside = || match bounded {
+        Some((start, last)) => {
+            BOUNDED_VIEWS.fetch_add(1, Ordering::Relaxed);
+            loose(start, last, false, false)
+        }
+        None => loose(address, end, len <= 1, any),
+    };
     {
         let map = buffers_read();
         match map.range(..=(address, usize::MAX)).rev().take(64).find(|(_, e)| e.end >= end) {
@@ -6183,7 +6212,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
             Some(_) => {}
             None => {
                 drop(map);
-                return loose(address, end, len <= 1, any);
+                return outside();
             }
         }
     }
@@ -6196,7 +6225,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         .map(|(k, _)| *k);
     let Some(key) = key else {
         drop(map);
-        return loose(address, end, len <= 1, any);
+        return outside();
     };
     let entry = map.get_mut(&key)?;
     if entry.shadow.is_none() {
@@ -6405,7 +6434,7 @@ fn demand_window(address: u64, end: u64) -> (u64, u64) {
 }
 
 fn fine() -> bool {
-    adaptive_windows() || tails() || window() < WINDOW
+    canonical_windows() || adaptive_windows() || tails() || window() < WINDOW
 }
 
 /// For the memory line: the bytes of title memory the windows alive lie
@@ -6528,12 +6557,103 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
     Some(shadow)
 }
 
-/// Copies of title memory outside buffers, by (start, length).
-static LOOSE: std::sync::RwLock<BTreeMap<(u64, u64), Arc<Shadow>>> = std::sync::RwLock::new(BTreeMap::new());
+// Actual backing resources are stored exactly once. A stable binding name
+// can refer to a containing owner without adding another strong Arc or
+// another GPU allocation. A binding cannot change while its owner is alive:
+// descriptor creation and refresh lookup both use the same name.
+type WindowKey = (u64, u64);
+type WindowName = (WindowKey, bool); // nominal range, unsized root ask
+struct LooseWindows<T> {
+    owners: BTreeMap<WindowKey, Arc<T>>,
+    aliases: BTreeMap<WindowName, WindowKey>,
+}
+impl<T> LooseWindows<T> {
+    const fn new() -> Self { Self { owners: BTreeMap::new(), aliases: BTreeMap::new() } }
+    fn insert(&mut self, key: WindowKey, owner: Arc<T>) {
+        self.owners.insert(key, owner);
+    }
+    fn remove(&mut self, key: &WindowKey) -> Option<Arc<T>> { self.owners.remove(key) }
+    // Both removal paths call this under the same write lock, before any
+    // removed address can be given another backing resource.
+    fn prune_aliases(&mut self) {
+        let owners = &self.owners;
+        self.aliases.retain(|_, key| owners.contains_key(key));
+    }
+    fn bound(&self, name: WindowName) -> Option<&Arc<T>> {
+        if let Some(key) = self.aliases.get(&name) {
+            if let Some(owner) = self.owners.get(key) {
+                CANONICAL_HITS.fetch_add(1, Ordering::Relaxed);
+                return Some(owner);
+            }
+        }
+        self.owners.get(&name.0)
+    }
+    // Never replace a live binding name. Tests exercise this independently
+    // of D3D12 resource construction.
+    fn bind_key(&mut self, name: WindowName, key: WindowKey) -> Option<Arc<T>> {
+        if let Some(owner) = self.bound(name) { return Some(owner.clone()); }
+        if self.aliases.len() >= 16384 { return None; }
+        let owner = self.owners.get(&key)?.clone();
+        self.aliases.insert(name, key);
+        Some(owner)
+    }
+}
+impl LooseWindows<Shadow> {
+    fn containing(&self, range: WindowKey, root: bool) -> Option<WindowKey> {
+        // Only on a name miss. Bound the predecessor walk; an unexamined
+        // candidate merely loses a reuse opportunity, never changes data.
+        canonical_owner(self.owners.range(..=(range.0, u64::MAX)).rev().take(128)
+            // Share ordinary nonlocal backing first: a mapped or two-sided
+            // owner can have different write-back and resource-state rules.
+            .filter(|(_, s)| s.place.is_none() && s.card.is_none() && !s.mapped)
+            .map(|(key, _)| *key), range, root)
+    }
+    fn bind_existing(&mut self, name: WindowName) -> Option<Arc<Shadow>> {
+        // Never evict an alias on capacity pressure: a descriptor may still
+        // name it. Bounded bookkeeping, conservative exact allocation fallback.
+        if self.aliases.len() >= 16384 { return None; }
+        let key = self.containing(name.0, name.1)?;
+        let owner = self.bind_key(name, key)?;
+        CANONICAL_MADE.fetch_add(1, Ordering::Relaxed);
+        CANONICAL_AVOIDED.fetch_add(name.0.1, Ordering::Relaxed);
+        Some(owner)
+    }
+}
+impl<T> std::ops::Deref for LooseWindows<T> {
+    type Target = BTreeMap<WindowKey, Arc<T>>;
+    fn deref(&self) -> &Self::Target { &self.owners }
+}
+static LOOSE: RwLock<LooseWindows<Shadow>> = RwLock::new(LooseWindows::new());
+
+pub(crate) fn bounded_view_compatible() -> bool {
+    !wc_no_back()
+}
+
+pub(crate) fn canonical_windows() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_WINDOWS_CANONICAL"))
+}
+static CANONICAL_HITS: AtomicU64 = AtomicU64::new(0);
+static CANONICAL_MADE: AtomicU64 = AtomicU64::new(0);
+static CANONICAL_TRANSIENT: AtomicU64 = AtomicU64::new(0);
+static CANONICAL_AVOIDED: AtomicU64 = AtomicU64::new(0);
+static BOUNDED_VIEWS: AtomicU64 = AtomicU64::new(0);
+
+fn canonical_owner(keys: impl Iterator<Item = WindowKey>, range: WindowKey, root: bool) -> Option<WindowKey> {
+    let end = range.0.checked_add(range.1)?;
+    keys.filter(|&(start, size)| start <= range.0 && start.checked_add(size)
+        .is_some_and(|last| last >= end && (!root || last == end)))
+        .min_by_key(|&(start, size)| (size, start))
+}
+
 
 fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Shadow>> {
     let (cell, _) = window_of(address, end, WINDOW);
-    let named = if adaptive_windows() && !unsized_ask { demand_window(address, end) }
+    let canonical = canonical_windows();
+    // One fixed ownership grid, including root views. The adaptive-size
+    // policy is intentionally not combined with this one.
+    let named = if canonical { window_of(address, end, WINDOW) }
+        else if adaptive_windows() && !unsized_ask { demand_window(address, end) }
         else { window_of(address, end, if unsized_ask { WINDOW } else { window() }) };
     // Under the lock, with the handing out: see `let_go_idle`.
     let note = |shadow: &Shadow| {
@@ -6552,8 +6672,28 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
             shadow.unsized_asks.fetch_add(1, Ordering::Relaxed);
         }
     };
+    // Stable names are resolved under a read lock on the hot path. A
+    // temporary sized binding can use a containing owner without recording
+    // an alias; it holds the actual Arc with the list that binds it.
+    let name = (named, unsized_ask);
+    if canonical {
+        let map = LOOSE.read().unwrap_or_else(|e| e.into_inner());
+        if let Some(shadow) = map.bound(name) {
+            note(shadow);
+            return Some(shadow.clone());
+        }
+        if any && !unsized_ask {
+            if let Some(key) = map.containing((address, end - address), false) {
+                if let Some(shadow) = map.get(&key) {
+                    note(shadow);
+                    CANONICAL_TRANSIENT.fetch_add(1, Ordering::Relaxed);
+                    return Some(shadow.clone());
+                }
+            }
+        }
+    }
     // The window is there already (nearly always): readers share the lock.
-    if !(unsized_ask && tails()) && !(any && fine() && !unsized_ask) {
+    if !canonical && !(unsized_ask && tails()) && !(any && fine() && !unsized_ask) {
         let map = LOOSE.read().unwrap_or_else(|e| e.into_inner());
         if let Some(shadow) = map.get(&named) {
             note(shadow);
@@ -6561,7 +6701,26 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         }
     }
     let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
-    let (start, len) = if unsized_ask && tails() {
+    if canonical {
+        // Another recording thread may have published this name meanwhile.
+        if let Some(shadow) = map.bound(name) {
+            note(shadow);
+            return Some(shadow.clone());
+        }
+        if any && !unsized_ask {
+            if let Some(key) = map.containing((address, end - address), false) {
+                if let Some(shadow) = map.get(&key) {
+                    note(shadow);
+                    CANONICAL_TRANSIENT.fetch_add(1, Ordering::Relaxed);
+                    return Some(shadow.clone());
+                }
+            }
+        } else if let Some(shadow) = map.bind_existing(name) {
+            note(&shadow);
+            return Some(shadow);
+        }
+    }
+    let (start, len) = if canonical { named } else if unsized_ask && tails() {
         let there = map.range((cell, 0)..=(address, u64::MAX)).map(|(key, _)| *key);
         longest_tail(there, address, end).unwrap_or_else(|| tail_of(address, end))
     } else if any && fine() && !unsized_ask {
@@ -7607,4 +7766,38 @@ pub(crate) fn near(va: u64) -> String {
         ));
     }
     text
+}
+
+#[cfg(test)]
+mod stage11_window_tests {
+    use super::*;
+    #[test]
+    fn stage11_directory_keeps_live_alias_and_prunes_retired_owner() {
+        let mut map = LooseWindows::<u32>::new();
+        let old = Arc::new(7);
+        let wide = (0, 8);
+        let narrow = (4, 4);
+        map.insert(wide, old.clone());
+        assert!(Arc::ptr_eq(&map.bind_key((narrow,false), wide).unwrap(), &old));
+        assert_eq!(Arc::strong_count(&old), 2); // aliases add no reference
+        let new = Arc::new(8);
+        map.insert(narrow, new.clone()); // another root asks for its own owner
+        assert!(Arc::ptr_eq(map.bound((narrow,false)).unwrap(), &old));
+        assert!(Arc::ptr_eq(map.bound((narrow,true)).unwrap(), &new));
+        assert!(Arc::ptr_eq(&map.bind_key((narrow,false), narrow).unwrap(), &old));
+        drop(map.remove(&wide));
+        map.prune_aliases();
+        assert!(map.aliases.is_empty());
+        assert!(Arc::ptr_eq(map.bound((narrow,false)).unwrap(), &new));
+    }
+    #[test]
+    fn stage11_containment_preserves_root_end() {
+        let m = 1 << 20;
+        let keys = [(0, 8*m), (4*m, 8*m), (12*m, 4*m)];
+        assert_eq!(canonical_owner(keys.into_iter(), (4*m, 4*m), true), Some((0, 8*m)));
+        assert_eq!(canonical_owner(keys.into_iter(), (4*m, 2*m), true), None);
+        assert_eq!(canonical_owner(keys.into_iter(), (4*m, 2*m), false), Some((0, 8*m)));
+        assert_eq!(canonical_owner(keys.into_iter(), (8*m, 8*m), false), None);
+        assert_eq!(canonical_owner(keys.into_iter(), (u64::MAX, 2), false), None);
+    }
 }

@@ -104,7 +104,9 @@ fn build() -> [u8; 32] {
             bytes.push(0);
         }
         // And which clean-up passes ran over the translated code.
-        bytes.extend_from_slice(&victory_shader::emit::shader_opt().to_le_bytes());
+        let opt = victory_shader::emit::shader_opt();
+        tracing::info!(opt, "shader optimization mask (VICTORY_SHADER_OPT)");
+        bytes.extend_from_slice(&opt.to_le_bytes());
         bytes
     });
     let mut hash = blake3::Hasher::new();

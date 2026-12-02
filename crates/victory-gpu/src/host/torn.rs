@@ -167,7 +167,9 @@ pub(super) fn folded(result: u32) -> u32 {
 /// The hash the compare on the card ([`CARD_COMPARE`]) makes of a piece
 /// that holds `bytes` (a multiple of 16 of them), as [`folded`].
 pub(super) fn hash(bytes: &[u8]) -> u32 {
-    hash_variant(bytes, super::card_hash_tree())
+    let lanes = super::card_hash_lanes();
+    if lanes == 64 { hash_variant(bytes, super::card_hash_tree()) }
+    else { hash_parallel(bytes, lanes as usize) }
 }
 
 pub(super) fn hash_variant(bytes: &[u8], tree: bool) -> u32 {
@@ -177,6 +179,30 @@ pub(super) fn hash_variant(bytes: &[u8], tree: bool) -> u32 {
         return unsafe { hash_avx2(bytes, tree) };
     }
     hash_plain(bytes, tree)
+}
+
+// Match the wider GPU group's stripes and descending-span reduction.
+// Called only by optional torn-fetch checks; the normal path stays AVX2.
+pub(super) fn hash_parallel(bytes: &[u8], lanes: usize) -> u32 {
+    assert!(matches!(lanes, 128 | 256));
+    let mut parts = [[0u32; 4]; 256];
+    for (i, p) in parts[..lanes].iter_mut().enumerate() {
+        *p = SEED.map(|s| s.wrapping_add(i as u32));
+    }
+    for (i, chunk) in bytes.chunks_exact(16).enumerate() {
+        let with = std::array::from_fn(|j| u32::from_le_bytes(chunk[j*4..j*4+4].try_into().unwrap()));
+        step(&mut parts[i % lanes], with);
+    }
+    let mut span = lanes / 2;
+    while span != 0 {
+        for i in 0..span {
+            let right = parts[i + span];
+            step(&mut parts[i], right);
+        }
+        span /= 2;
+    }
+    let h = parts[0];
+    (h[0] ^ h[1].wrapping_mul(3) ^ h[2].wrapping_mul(5) ^ h[3].wrapping_mul(7)) & 0x7FFF_FFFF
 }
 
 const MUL: [u32; 4] = [0x0100_0193, 0x9E37_79B1, 0x85EB_CA77, 0xC2B2_AE3D];

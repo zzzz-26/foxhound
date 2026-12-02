@@ -296,7 +296,8 @@ pub fn builder_bounds() -> bool {
 ///   32 a first-lane read of two host waves without the round that asks
 ///   which half has a lane (where every lane has one).
 ///   64 the dwords of one console load read by one call for every four
-///   (not on unless asked: `127` is every pass with it).
+///   (not on unless asked), 128 read reuse across straight-line CFG edges,
+///   256 integer operation chains and canonical comparisons. `511` enables all.
 ///
 /// Part of the translation: the shader cache keys on it (`victory-gpu`'s
 /// does).
@@ -304,6 +305,10 @@ pub fn shader_opt() -> u32 {
     static PASSES: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     *PASSES.get_or_init(|| parse_shader_opt(std::env::var("VICTORY_SHADER_OPT").ok().as_deref()))
 }
+
+/// Stage 15 transformations applied during shader translation, since launch.
+/// A cached shader does not repeat these counts.
+pub fn stage15_opt_stats() -> [u64;3] { bitcode::opt::stage15_stats() }
 
 /// On a host whose shaders run on the console's own kind of hardware (AMD
 /// RDNA, [`set_host_rdna`]): which of the console's float instructions are
@@ -1460,7 +1465,8 @@ mod tests {
         assert_eq!(parse_shader_opt(Some("0")), 0);
         assert_eq!(parse_shader_opt(Some(" 1 ")), 1);
         assert_eq!(parse_shader_opt(Some("0x1")), 1);
-        assert_eq!(parse_shader_opt(Some("127")), all);
+        assert_eq!(parse_shader_opt(Some("127")), 127);
+        assert_eq!(parse_shader_opt(Some("511")), all);
         assert_eq!(parse_shader_opt(Some("0xffffffff")), all);
         assert_eq!(parse_shader_opt(Some("on")), usual);
     }

@@ -947,9 +947,16 @@ void main() {
         }
     }
 
-    fn card_compare_store_cases(fast: bool, tree: bool) {
+    #[test]
+    fn stage15_wide_hash_matches_cpu_and_detects_changes() {
+        for lanes in [128, 256] { card_compare_store_cases_lanes(false, false, lanes); }
+    }
+
+    fn card_compare_store_cases(fast: bool, tree: bool) { card_compare_store_cases_lanes(fast, tree, 64); }
+
+    fn card_compare_store_cases_lanes(fast: bool, tree: bool, lanes: u32) {
         let mut warp = WarpHarness::new().expect("WARP adapter required for compare correctness");
-        let source = crate::host::card_hash_source(crate::host::CARD_COMPARE, fast, tree);
+        let source = if lanes == 64 { crate::host::card_hash_source(crate::host::CARD_COMPARE, fast, tree) } else { crate::host::card_hash_parallel_source(crate::host::CARD_COMPARE, lanes) };
         let compare = compile_cs(&warp.device, &source).expect("the card compare must compile on WARP");
         const PIECE: usize = 64 << 10;
         const PIECES: u32 = 3;
@@ -988,7 +995,7 @@ void main() {
             for (piece, d) in found.iter().enumerate() {
                 // SAFETY: inside the mapping, which the card has read.
                 let bytes = unsafe { std::slice::from_raw_parts(now_ptr.add(piece * PIECE).cast_const(), PIECE) };
-                let expected = if tree { crate::host::piece_hash_tree(bytes) } else { crate::host::piece_hash(bytes) };
+                let expected = if lanes != 64 { crate::host::piece_hash_parallel(bytes, lanes) } else if tree { crate::host::piece_hash_tree(bytes) } else { crate::host::piece_hash(bytes) };
                 assert_eq!(d >> 1, expected, "piece {piece}, fast {fast}, tree {tree}");
             }
             found.map(|d| d & 1)
@@ -1037,10 +1044,18 @@ void main() {
         card_compare_pair(false, true, true);
     }
 
-    fn card_compare_pair(single_fast: bool, batch_fast: bool, tree: bool) {
+    #[test]
+    fn stage15_wide_hash_partial_and_batch() {
+        for lanes in [128, 256] { card_compare_pair_lanes(false, false, false, lanes); }
+    }
+
+    fn card_compare_pair(single_fast: bool, batch_fast: bool, tree: bool) { card_compare_pair_lanes(single_fast, batch_fast, tree, 64); }
+
+    fn card_compare_pair_lanes(single_fast: bool, batch_fast: bool, tree: bool, lanes: u32) {
         let mut warp = WarpHarness::new().expect("WARP adapter required for compare correctness");
-        let single = compile_cs(&warp.device, &crate::host::card_hash_source(crate::host::CARD_COMPARE, single_fast, tree)).expect("CARD_COMPARE must compile");
-        let batch = compile_cs(&warp.device, &crate::host::card_hash_source(crate::host::CARD_COMPARE_BATCH, batch_fast, tree)).expect("CARD_COMPARE_BATCH must compile");
+        let source = |s,fast| if lanes == 64 { crate::host::card_hash_source(s, fast, tree) } else { crate::host::card_hash_parallel_source(s, lanes) };
+        let single = compile_cs(&warp.device, &source(crate::host::CARD_COMPARE, single_fast)).expect("CARD_COMPARE must compile");
+        let batch = compile_cs(&warp.device, &source(crate::host::CARD_COMPARE_BATCH, batch_fast)).expect("CARD_COMPARE_BATCH must compile");
         const PIECE: usize = 64 << 10;
         const PIECES: u32 = 6;
         const SKEW: u32 = 4096;
@@ -1104,7 +1119,7 @@ void main() {
                         let lo = (piece as usize * PIECE).saturating_sub(SKEW as usize) & !15;
                         let hi = (((piece as usize + 1) * PIECE - SKEW as usize).min(size) + 15) & !15;
                         let bytes = std::slice::from_raw_parts(now_ptr.add(lo).cast_const(), hi - lo);
-                        let expected = if tree { crate::host::piece_hash_tree(bytes) } else { crate::host::piece_hash(bytes) };
+                        let expected = if lanes != 64 { crate::host::piece_hash_parallel(bytes, lanes) } else if tree { crate::host::piece_hash_tree(bytes) } else { crate::host::piece_hash(bytes) };
                         assert_eq!(d_s[slot as usize] >> 1, expected, "partial piece {piece}, tree {tree}");
                     }
                 }
@@ -1128,10 +1143,21 @@ void main() {
     #[test]
     #[ignore = "hardware GPU measurement; run with the game closed"]
     fn card_compare_stage4_costs() {
+        card_compare_costs_variants(&[("baseline",false,false,64),("fast",true,false,64),("tree",false,true,64),("fast-tree",true,true,64)],"STAGE4_GPU");
+    }
+
+    #[test]
+    #[ignore = "hardware GPU measurement; run with the game closed"]
+    fn stage15_card_hash_costs() {
+        card_compare_costs_variants(&[("fast64",true,false,64),("wide128",false,false,128),("wide256",false,false,256)],"STAGE15_GPU");
+    }
+
+    fn card_compare_costs_variants(variants: &[(&str,bool,bool,u32)], label: &str) {
         let mut gpu = WarpHarness::on(false).expect("hardware D3D12 adapter required");
-        let variants = [("baseline", false, false), ("fast", true, false), ("tree", false, true), ("fast-tree", true, true)];
-        let psos: Vec<_> = variants.iter().map(|&(_, fast, tree)| {
-            compile_cs(&gpu.device, &crate::host::card_hash_source(crate::host::CARD_COMPARE, fast, tree)).expect("compare shader")
+        let psos: Vec<_> = variants.iter().map(|&(_,fast,tree,lanes)| {
+            let source = if lanes == 64 { crate::host::card_hash_source(crate::host::CARD_COMPARE,fast,tree) }
+                else { crate::host::card_hash_parallel_source(crate::host::CARD_COMPARE,lanes) };
+            compile_cs(&gpu.device,&source).expect("compare shader")
         }).collect();
         const BYTES: u64 = 256 << 20;
         let (upload, data, upload_gpu) = gpu.upload_buffer(BYTES);
@@ -1171,7 +1197,7 @@ void main() {
             (stamps.unwrap(), back.unwrap(), gpu.queue.GetTimestampFrequency().unwrap().max(1),
                 local.GetGPUVirtualAddress(), hashes.GetGPUVirtualAddress(), differs.GetGPUVirtualAddress())
         };
-        println!("STAGE4_GPU,placement,mib,mode,variant,sample,gpu_ms");
+        println!("{label},placement,mib,mode,variant,sample,gpu_ms");
         for (placement, source_gpu) in [("local", local_gpu), ("upload", upload_gpu)] {
             for mib in [1u32, 16, 64, 174, 256] {
                 let pieces = mib * 16;
@@ -1219,7 +1245,7 @@ void main() {
                             assert!(ticks > 0, "GPU timestamps were not recorded");
                             if sample != 0 {
                                 let ms = ticks as f64 * 1000.0 / frequency as f64 / 3.0;
-                                println!("STAGE4_GPU,{placement},{mib},{mode},{},{sample},{ms:.6}", variants[idx].0);
+                                println!("{label},{placement},{mib},{mode},{},{sample},{ms:.6}", variants[idx].0);
                             }
                         }
                     }

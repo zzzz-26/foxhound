@@ -462,6 +462,7 @@ fn sweep() {
     send::trim_adaptive();
     if crate::residency::pressured() {
         trim_spare_chunks();
+        place::trim_native();
         if crate::residency::trim_speculative() {
             send::trim_spare(); card_steps::trim_idle();
             if place::ordered_on() { trim_list_uploads(); }
@@ -2647,6 +2648,7 @@ pub(crate) fn piece_hash_tree(bytes: &[u8]) -> u32 {
 /// The list is open with the compare's root signature, pipeline and buffers
 /// set, and the pieces lie in the buffer.
 unsafe fn card_pass(list: &ID3D12GraphicsCommandList, span: &crate::shadow::CardSpan, size: u32, at: u32, mode: u32) {
+    CARD_DISPATCH_PIECES[mode.min(2) as usize].fetch_add(u64::from(span.pieces),Ordering::Relaxed);
     const MOST: u32 = D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION;
     let mut done = 0;
     while done < span.pieces {
@@ -2799,6 +2801,68 @@ pub(crate) fn card_hash_source(source: &str, fast: bool, tree: bool) -> String {
         if tree { "#define VICTORY_TREE_HASH 1\n" } else { "" })
 }
 
+// Wider groups shorten the per-thread dependency chain from 64 to 16
+// Load4/mix operations on a 64 KiB piece. Keep the four-word hash and
+// ordered tree reduction, with a matching CPU implementation for torn fetches.
+pub(super) fn card_hash_lanes() -> u32 {
+    static LANES: OnceLock<u32> = OnceLock::new();
+    *LANES.get_or_init(|| match std::env::var("VICTORY_CARD_HASH_LANES").ok().as_deref() {
+        Some("128") => 128, Some("256") => 256, _ => 64,
+    })
+}
+
+pub(crate) fn card_hash_parallel_source(source: &str, lanes: u32) -> String {
+    assert!(matches!(lanes, 128 | 256));
+    let begin = source.find("    // Eight loads at once:").or_else(|| source.find("#ifdef VICTORY_FAST_HASH")).expect("hash loop");
+    let end = source.find("    if (compare != 0u) {").expect("hash output");
+    let stride = lanes * 16;
+    let body = format!(r#"
+    // Independent stripes, each lane covering its own 16-byte words.
+    // Four independent memory requests before the dependent mixes.
+    const uint stride = {stride}u;
+    [loop]
+    for (; at + 3u * stride < hi; at += 4u * stride) {{
+        uint4 a = now.Load4(at);
+        uint4 b = now.Load4(at + stride);
+        uint4 c = now.Load4(at + 2u * stride);
+        uint4 d = now.Load4(at + 3u * stride);
+        h = (h ^ a) * uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
+        h = h.yzwx ^ (h >> 15);
+        h = (h ^ b) * uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
+        h = h.yzwx ^ (h >> 15);
+        h = (h ^ c) * uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
+        h = h.yzwx ^ (h >> 15);
+        h = (h ^ d) * uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
+        h = h.yzwx ^ (h >> 15);
+    }}
+    [loop]
+    for (; at < hi; at += stride) {{
+        h = (h ^ now.Load4(at)) * uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
+        h = h.yzwx ^ (h >> 15);
+    }}
+    parts[thread] = h;
+    GroupMemoryBarrierWithGroupSync();
+    [unroll]
+    for (uint span = {lanes}u / 2u; span > 0u; span >>= 1u) {{
+        if (thread < span) {{
+            uint4 x = (parts[thread] ^ parts[thread + span]) * uint4(0x01000193u, 0x9E3779B1u, 0x85EBCA77u, 0xC2B2AE3Du);
+            parts[thread] = x.yzwx ^ (x >> 15);
+        }}
+        GroupMemoryBarrierWithGroupSync();
+    }}
+    if (thread != 0u) return;
+    h = parts[0];
+"#);
+    format!("{}{}{}", &source[..begin], body, &source[end..])
+        .replace("parts[64]", &format!("parts[{lanes}]"))
+        .replace("numthreads(64, 1, 1)", &format!("numthreads({lanes}, 1, 1)"))
+}
+
+#[cfg(test)]
+pub(crate) fn piece_hash_parallel(bytes: &[u8], lanes: u32) -> u32 {
+    torn::hash_parallel(bytes, lanes as usize)
+}
+
 pub(super) fn card_hash_tree() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| crate::switch::on("VICTORY_CARD_HASH_TREE"))
@@ -2831,6 +2895,7 @@ unsafe fn card_batch_pass(
     const MOST: u32 = D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION;
     let mut done = 0u32;
     let mut dispatches = 0u64;
+    CARD_DISPATCH_PIECES[mode.min(2) as usize].fetch_add(u64::from(count),Ordering::Relaxed);
     while done < count {
         let n = (count - done).min(MOST);
         let constants = [skew, size, (first_job + done) * 8, mode];
@@ -2878,6 +2943,10 @@ fn card_result_span(first: u32, end: u32, capacity: u64) -> Option<(u64, u64)> {
     let (first, end) = (u64::from(first) * 4, u64::from(end) * 4);
     (first < end && end <= capacity).then(|| (first, end - first))
 }
+// Count actual dispatched piece jobs, unlike the landing counter which
+// includes declared ranges and shared slots. Bytes are a logical upper
+// bound (edge pieces may contain less than 64 KiB), not measured bus traffic.
+static CARD_DISPATCH_PIECES: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 static CARD_PASSES: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
 /// Whether what shaders wrote to copies in the card's memory is merged
@@ -3158,7 +3227,7 @@ struct Deferred {
     // Native-list ordered writes: exact destinations and the live resources
     // they actually name. No address lookup may substitute another owner.
     ordered_placed: Vec<(usize, usize, std::sync::Arc<crate::shadow::Shadow>)>,
-    ordered_constants: Vec<(ID3D12Resource, u64)>,
+    ordered_constants: Vec<(ID3D12Resource, u64, bool)>,
     ordered_filled: std::collections::HashMap<(usize,usize),(usize,u64),std::hash::BuildHasherDefault<AddressHash>>,
     /// Ranges declared written by shaders since the list last wrote title
     /// memory (host copy, address, bytes): declaring them again would
@@ -3244,6 +3313,7 @@ impl Drop for Deferred {
         let count = self.uploads.len() + self.pooled_uploads.len();
         give_chunks(std::mem::take(&mut self.plane_uploads));
         give_list_uploads(std::mem::take(&mut self.pooled_uploads));
+        place::give_native(std::mem::take(&mut self.ordered_constants));
         ALIVE[6].fetch_sub(count as u64, Ordering::Relaxed);
         ALIVE[7].fetch_sub(self.upload_bytes, Ordering::Relaxed);
     }
@@ -5460,10 +5530,11 @@ impl Host {
         };
         let fast = crate::switch::on("VICTORY_CARD_HASH_FAST");
         let tree = card_hash_tree();
-        let source = |s: &str| card_hash_source(s, fast, tree);
+        let lanes = card_hash_lanes();
+        let source = |s: &str| if lanes == 64 { card_hash_source(s, fast, tree) } else { card_hash_parallel_source(s, lanes) };
         let code = compile(&source(CARD_COMPARE), windows::core::s!("card compare"))?;
         let batch_code = compile(&source(CARD_COMPARE_BATCH), windows::core::s!("card compare batch"))?;
-        tracing::info!(fast, tree, "card hash variant (VICTORY_CARD_HASH_FAST / VICTORY_CARD_HASH_TREE)");
+        tracing::info!(fast, tree, lanes, "card hash variant (VICTORY_CARD_HASH_FAST / VICTORY_CARD_HASH_TREE / VICTORY_CARD_HASH_LANES)");
         let list = || self.make_prelude().ok_or_else(windows::core::Error::empty);
         // A megabyte of results: 262,144 pieces, 16 GB of declared ranges
         // in one submission. Twice that for `[piece, out_at_bytes]` batch jobs.
@@ -11521,6 +11592,11 @@ impl Meter {
         split_line(frames);
         {
             let [passes, pieces, compares] = [0, 1, 2].map(|i| CARD_PASSES[i].swap(0, Ordering::Relaxed) as f64 / frames);
+            let [rehash_jobs, compare_jobs, compare_store_jobs] = CARD_DISPATCH_PIECES.each_ref().map(|n|n.swap(0,Ordering::Relaxed) as f64 / frames);
+            if rehash_jobs + compare_jobs + compare_store_jobs > 0.0 {
+                tracing::info!(lanes=card_hash_lanes(),rehash_jobs,compare_jobs,compare_store_jobs,
+                    logical_mib_per_frame=(rehash_jobs+compare_jobs+compare_store_jobs)/16.0,"stage15 actual GPU hash work");
+            }
             let wc_left = crate::shadow::WC_LEFT.swap(0, Ordering::Relaxed) as f64 / 1e6 / frames;
             let shared = CARD_SHARED_PIECES.swap(0, Ordering::Relaxed) as f64 / frames;
             if shared > 0.0 { tracing::info!("card compare shared {shared:.0} pieces per frame (VICTORY_CARD_SHARE_PIECES)"); }

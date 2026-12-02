@@ -3869,6 +3869,7 @@ pub(crate) fn window_use() -> [u64; 8] {
 pub(crate) fn let_go_idle() {
     const IDLE_FRAMES: u64 = 4;
     trim_exact_pool(crate::residency::pressured());
+    reclaim_registered();
     let gone: Vec<Arc<Shadow>> = {
         // Held from the look to the removal: `loose` hands a copy out
         // under the same lock, so none is handed out in between.
@@ -4022,8 +4023,22 @@ impl Shadow {
     /// Brings `len` bytes at `address` up to date when `list` is submitted,
     /// and keeps the copy alive until the list is reset.
     pub(crate) fn refresh(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
+        self.touch_registered();
         let len = len.min(self.start + self.len - address);
         list.defer_refresh(self, address as usize, len as usize);
+    }
+
+    // Only record additional touches for registered buffer copies while
+    // the new retirement policy is enabled. A per-frame timestamp is enough.
+    fn touch_registered(&self) {
+        if !self.window && registered_reclaim_on() {
+            let last = self.used.load(Ordering::Relaxed);
+            if last >> 32 == crate::frame::current() { return; }
+            let now = crate::host::moment();
+            if last < now {
+                self.used.fetch_max(now, Ordering::Relaxed);
+            }
+        }
     }
 
     /// The bytes of the host buffer.
@@ -6052,6 +6067,56 @@ fn buffers() -> std::sync::RwLockWriteGuard<'static, BTreeMap<(u64, usize), Entr
     map
 }
 
+fn registered_reclaim_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_REGISTERED_SHADOW_RECLAIM"))
+}
+
+// Free unused read-only copies, not the title's buffer registration. They
+// are lazily materialized on the next lookup. Written, GPU-authoritative,
+// mapped, in-place, and two-sided buffers must not lose their contents.
+// Only run under pressure; bound each sweep and continue from the last key.
+fn reclaim_registered() {
+    if !registered_reclaim_on() || !crate::residency::pressured() { return; }
+    const SCAN: usize = 4096;
+    const LIMIT: u64 = 128 << 20;
+    static CURSOR: Mutex<Option<(u64,usize)>> = Mutex::new(None);
+    let mut cursor = CURSOR.lock().unwrap_or_else(|e|e.into_inner());
+    let mut gone = Vec::new();
+    let mut bytes = 0u64;
+    let mut checked = 0usize;
+    let mut last = None;
+    {
+        // Invalidates the weak thread-local answers before checking the
+        // strong counts. An in-flight lookup either holds a reference or
+        // sees the new generation and discards its old answer.
+        let mut map = buffers();
+        use std::ops::Bound::{Excluded, Unbounded};
+        let first = cursor.map_or(Unbounded, Excluded);
+        for (&key, entry) in map.range_mut((first,Unbounded)).take(SCAN) {
+            checked += 1;
+            last = Some(key);
+            let Some(s) = entry.shadow.as_ref() else { continue; };
+            if s.window || s.place.is_some() || s.mapped || s.card.is_some()
+                || s.written() || s.changes_only.load(Ordering::Relaxed)
+                || s.has_pending.load(Ordering::Acquire) || Arc::strong_count(s) != 1
+                || !crate::host::long_ago(s.used.load(Ordering::Relaxed),10_000,8)
+                || crate::host::references(&s.buffer) != 1 { continue; }
+            let size = s.len.next_multiple_of(1 << 16);
+            if size > LIMIT.saturating_sub(bytes) { continue; }
+            bytes += size;
+            gone.push(entry.shadow.take().expect("checked"));
+            if bytes >= LIMIT { break; }
+        }
+    }
+    *cursor = if checked == SCAN || bytes >= LIMIT { last } else { None };
+    drop(cursor);
+    if checked != 0 {
+        tracing::info!(checked, reclaimed=gone.len(), logical_mib=bytes>>20, "stage15 idle registered shadows");
+    }
+    for s in gone { crate::host::retire(s); }
+}
+
 /// How often [`BUFFERS`] was taken to be changed.
 static BUFFERS_CHANGED: AtomicU64 = AtomicU64::new(1);
 
@@ -6215,7 +6280,9 @@ pub(crate) fn find_any(address: u64, len: u64) -> Option<Arc<Shadow>> {
 /// The copy [`find`] gives for a range inside a title buffer, if it was made.
 pub(crate) fn peek(address: u64, len: u64) -> Option<Arc<Shadow>> {
     let end = address.checked_add(len.max(1))?;
-    buffers_read().range(..=(address, usize::MAX)).rev().take(64).find(|(_, e)| e.end >= end).and_then(|(_, e)| e.shadow.clone())
+    let shadow = buffers_read().range(..=(address, usize::MAX)).rev().take(64).find(|(_, e)| e.end >= end).and_then(|(_, e)| e.shadow.clone())?;
+    shadow.touch_registered();
+    Some(shadow)
 }
 
 // The descriptor's declared resource extent is still the lookup anchor
@@ -6230,6 +6297,7 @@ pub(crate) fn find_bounded_view(base: u64, width: u64, start: u64, bytes: u64) -
 fn lookup(address: u64, len: u64, any: bool, bounded: Option<(u64, u64)>) -> Option<Arc<Shadow>> {
     let quick = quick_find();
     if quick && let Some(shadow) = found(address, len) {
+        shadow.touch_registered();
         return Some(shadow);
     }
     let end = address.checked_add(len.max(1))?;
@@ -6249,6 +6317,7 @@ fn lookup(address: u64, len: u64, any: bool, bounded: Option<(u64, u64)>) -> Opt
                     // (Nobody changes the map while this lock is held.)
                     remember(address, len, BUFFERS_CHANGED.load(Ordering::SeqCst), shadow);
                 }
+                shadow.touch_registered();
                 return Some(shadow.clone());
             }
             Some(_) => {}
@@ -6363,6 +6432,7 @@ fn lookup(address: u64, len: u64, any: bool, bounded: Option<(u64, u64)>) -> Opt
         }
         entry.shadow = Some(shadow);
     }
+    if let Some(shadow) = &entry.shadow { shadow.touch_registered(); }
     entry.shadow.clone()
 }
 

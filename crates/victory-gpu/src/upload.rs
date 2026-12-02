@@ -87,6 +87,14 @@ pub(crate) fn reserve(len: usize) -> Option<usize> {
     (at != 0).then_some(at)
 }
 
+/// Only for a fresh reservation that was never registered or published to
+/// the address directory. Published addresses must remain stable.
+pub(crate) fn release_unpublished(at: usize) {
+    use windows_sys::Win32::System::Memory::{VirtualFree, MEM_RELEASE};
+    // SAFETY: `at` is the base of our unregistered reservation.
+    unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE); }
+}
+
 impl Upload {
     pub(crate) fn new(len: usize) -> Option<Upload> {
         if !low() {

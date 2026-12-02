@@ -459,6 +459,7 @@ fn sweep() {
     crate::book::check();
     crate::residency::refresh();
     crate::shadow::trim_idle_snapshots();
+    send::trim_adaptive();
     if crate::residency::pressured() {
         trim_spare_chunks();
         if crate::residency::trim_speculative() { send::trim_spare(); card_steps::trim_idle(); }
@@ -3829,6 +3830,12 @@ fn flying() -> bool {
 /// runs steps of ours that may read or write it anywhere; what the
 /// flights' shaders write is not there yet.
 fn late_blocked(runs: &[&HostList]) -> Option<usize> {
+    late_blocked_counted(runs, true)
+}
+
+static CARD_STEPS_RETRY_STATS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+fn late_blocked_counted(runs: &[&HostList], count: bool) -> Option<usize> {
     let (written, copies) = {
         let line = line();
         if line.written.is_empty() {
@@ -3836,7 +3843,7 @@ fn late_blocked(runs: &[&HostList]) -> Option<usize> {
         }
         (line.written.clone(), card_steps::copies(&line))
     };
-    blocked_by(&written, runs, true).or_else(|| card_steps::copied_read(&copies, runs).then_some(WHY_READ))
+    blocked_by(&written, runs, count).or_else(|| card_steps::copied_read(&copies, runs).then_some(WHY_READ))
 }
 
 /// Whether a small fill of upload memory, or copy of a title buffer, goes on without waiting for
@@ -6591,6 +6598,7 @@ impl Host {
         } {
             match split(lists, order, cut) {
                 Ok([(lists, order), (more, behind)]) => {
+                    card_steps::partition_applied();
                     let first: Vec<usize> = parts.iter().copied().filter(|&p| p < cut).collect();
                     let second: Vec<usize> = parts.iter().filter(|&&p| p > cut).map(|p| p - cut).collect();
                     self.execute_parts(lists, order, &first);
@@ -7085,9 +7093,31 @@ impl Host {
             if relay_exact() && why == WHY_READ {
                 // Only until the flights that may write what is read have
                 // landed: their copy-back's end, not the card's other work.
-                relay_wait(why, |line| {
-                    blocked_by(&line.written, runs, false).is_none() && !card_steps::copied_read(&card_steps::copies(line), runs)
-                });
+                static RETRY: OnceLock<bool> = OnceLock::new();
+                if *RETRY.get_or_init(|| crate::switch::on("VICTORY_CARD_STEPS_RETRY")) {
+                    // The first plan may have been refused by a dependency
+                    // in an early flight. Replan after that flight lands,
+                    // rather than waiting for every reader to be CPU-ready.
+                    // Never relax the planner's own dependency checks.
+                    for _ in 0..2 {
+                        let count = line().lists;
+                        if count == 0 { break; }
+                        relay_wait(why, |l| l.lists < count ||
+                            (blocked_by(&l.written, runs, false).is_none() && !card_steps::copied_read(&card_steps::copies(l), runs)));
+                        if late_blocked_counted(runs, false) != Some(WHY_READ) { break; }
+                        CARD_STEPS_RETRY_STATS[0].fetch_add(1, Ordering::Relaxed);
+                        own = self.card_steps(runs, publish && off_line());
+                        if own.is_some() {
+                            CARD_STEPS_RETRY_STATS[1].fetch_add(1, Ordering::Relaxed);
+                            break;
+                        }
+                    }
+                }
+                if own.is_none() {
+                    relay_wait(why, |line| {
+                        blocked_by(&line.written, runs, false).is_none() && !card_steps::copied_read(&card_steps::copies(line), runs)
+                    });
+                }
             } else {
                 self.settle(&mut submitted, why);
             }
@@ -11191,6 +11221,10 @@ impl Meter {
                     "stage7 local compare readback");
             }
             send::log_sized(frames);
+            let [attempts, successes] = CARD_STEPS_RETRY_STATS.each_ref().map(|s| s.swap(0, Ordering::Relaxed));
+            if attempts != 0 {
+                tracing::info!(attempts, successes, "stage8 card steps retry");
+            }
             if passes + compares + wc_left > 0.0 {
                 tracing::info!(
                     "our passes over copies in the card's memory per frame: {passes:.0} hash passes over {pieces:.0} pieces after \

@@ -3574,6 +3574,7 @@ impl State {
             // from here on (the mirror, or the upload after it): to the end of
             // the slot's turn.
             let _in_pc = in_pc.then(crate::resource::InPc::new);
+            let _admission = crate::resource::TextureAdmission::new(!required && !baking && sync.is_none());
             // Gate new host texture creation / staging on commit reserve after
             // `mapped == 0` reclamation (`texture_slot_gone`) has run, and
             // before mirroring a slot to an unuploaded texture.
@@ -3610,6 +3611,13 @@ impl State {
                     (heap.handle(index).and_then(|handle| host.mirror(index, handle, true)), None)
                 }
             });
+            if crate::resource::texture_deferred() {
+                outcome(slot_outcome::HELD);
+                tells.tell(index, write, Told::Held(frame + most));
+                refused += 1;
+                if refused > 1024 { break; }
+                continue;
+            }
             // (`nothing`: the slot has nothing to bring up to date.)
             let at_once = |nothing: bool| {
                 if (late || bake_key.is_some()) && let Some(handle) = heap.handle(index) {
@@ -3635,6 +3643,13 @@ impl State {
                 }
             };
             let texture = timed(5, || crate::resource::host_resource(resource));
+            if crate::resource::texture_deferred() {
+                outcome(slot_outcome::HELD);
+                tells.tell(index, write, Told::Held(frame + most));
+                refused += 1;
+                if refused > 1024 { break; }
+                continue;
+            }
             if crate::residency::upload_refused() {
                 served = false;
                 break;
@@ -3731,6 +3746,13 @@ impl State {
             // A failed or deferred staging allocation leaves this slot due.
             // Publishing it or marking it served would lose the only retry for
             // some materials.
+            if crate::resource::texture_deferred() {
+                outcome(slot_outcome::HELD);
+                tells.tell(index, write, Told::Held(frame + most));
+                refused += 1;
+                if refused > 1024 { break; }
+                continue;
+            }
             if ahead.is_none()
                 && (crate::residency::take_staging_deferred() || crate::residency::upload_refused())
             {

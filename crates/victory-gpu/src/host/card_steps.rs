@@ -101,7 +101,23 @@ fn placed_order() -> bool {
         return on;
     }
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| crate::switch::on("VICTORY_PLACED_ORDER"))
+    *ON.get_or_init(|| crate::switch::on("VICTORY_PLACED_ORDER") || partition_on())
+}
+
+fn partition_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_CARD_STEPS_PARTITION"))
+}
+
+static PARTITIONS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+// A cross-list dependency may be separated behind the producing list.
+// A same-list hazard cannot be split internally; submit only an earlier
+// safe prefix, if any, and keep the original wait on the hazardous list.
+fn partition_boundary(producer: usize, reader: usize, lists: usize, prefix_safe: bool) -> Option<usize> {
+    if producer >= lists || reader >= lists || reader < producer { return None; }
+    if reader > producer { return Some(producer + 1); }
+    (producer != 0 && prefix_safe).then_some(producer)
 }
 
 /// Whether a fill behind a copy at its place in a list that reads only bytes the copy writes is
@@ -825,7 +841,7 @@ pub(super) fn cut_for(runs: &[&HostList]) -> Option<usize> {
     }
     // (Most submissions have none.)
     let first = runs.iter().position(|l| l.deferred().copies.iter().any(|s| matches!(s, Step::Placed(_))))?;
-    if first + 1 == runs.len() {
+    if first + 1 == runs.len() && !partition_on() {
         return None;
     }
     let written = line().written.clone();
@@ -837,8 +853,33 @@ pub(super) fn cut_for(runs: &[&HostList]) -> Option<usize> {
     }
     let (placed, reader) = behind?;
     let place = |i: usize| runs.iter().position(|l| std::ptr::from_ref::<HostList>(l) as usize == steps[i].0);
-    let cut = place(placed)? + 1;
-    (place(reader)? >= cut).then_some(cut)
+    let producer = place(placed)?;
+    let reader = place(reader)?;
+    if !partition_on() {
+        let cut = producer + 1;
+        return (reader >= cut).then_some(cut);
+    }
+    // Earlier independent lists need not be held up by a later list's CPU
+    // reads. Preflight only the prefix; submission still runs the complete
+    // coherence planner against current flight state, including copied_read.
+    let prefix_safe = if producer == reader && producer > 0 {
+        let prefix = &runs[..producer];
+        let (earlier, _) = does_of(&written, prefix);
+        let copies = copies(&line());
+        !copied_read(&copies, prefix) && (blocked_by(&written, prefix, false).is_none()
+            || plan(&earlier, stage(), true, &mut None).is_ok())
+    } else { false };
+    let cut = partition_boundary(producer, reader, runs.len(), prefix_safe);
+    PARTITIONS[match (producer == reader, cut.is_some()) {
+        (false, true) => 0,
+        (true, true) => 1,
+        _ => 2,
+    }].fetch_add(1, Ordering::Relaxed);
+    cut
+}
+
+pub(super) fn partition_applied() {
+    if partition_on() { PARTITIONS[3].fetch_add(1, Ordering::Relaxed); }
 }
 
 /// Whether every page of `[from, to)` can be read (through the kernel:
@@ -1012,21 +1053,45 @@ fn gather_ranges(reads: &[(u64, u64, u64)], capacity: u64) -> bool {
 /// Record the same bytes as `record(true, ..., reads, &[])`. No commands
 /// are recorded until all eligibility, allocation and compilation checks
 /// have succeeded. Only DEFAULT heap source buffers are used by this path.
+fn mixed_gather() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_CARD_STEPS_GATHER_MIXED"))
+}
+
 fn record_gather(host: &Host, own: &mut Own, reads: &[(&ID3D12Resource, u64, u64, u64)]) -> bool {
+    record_gather_with(host, own, reads, mixed_gather())
+}
+
+fn record_gather_with(host: &Host, own: &mut Own, reads: &[(&ID3D12Resource, u64, u64, u64)], mixed: bool) -> bool {
     GATHER_STATS[0].fetch_add(1, Ordering::Relaxed);
     if !(16..=GATHER_JOBS).contains(&reads.len()) { return false; }
-    if !gather_ranges(&reads.iter().map(|&(_, a, b, n)| (a, b, n)).collect::<Vec<_>>(), own.capacity) {
+    if !mixed && !gather_ranges(&reads.iter().map(|&(_, a, b, n)| (a, b, n)).collect::<Vec<_>>(), own.capacity) {
         return false;
+    }
+    // The two recorders can run in either order only for independent
+    // destinations. In particular, an unaligned fallback must not share
+    // a dword with a gathered range.
+    if mixed {
+        let mut spans = Vec::with_capacity(reads.len());
+        for &(_, _, dst, len) in reads {
+            let Some(end) = dst.checked_add(len) else { return false; };
+            if len == 0 || end > own.capacity { return false; }
+            spans.push((dst, end));
+        }
+        spans.sort_unstable();
+        if spans.windows(2).any(|w| w[0].1 > w[1].0) { return false; }
     }
     let mut groups: std::collections::BTreeMap<usize, (&ID3D12Resource, Vec<[u32; 4]>)> = std::collections::BTreeMap::new();
     for &(source, src, dst, len) in reads {
         if source.as_raw() == own.between.as_raw() { return false; }
+        if mixed && (len > 16 << 10 || (src | dst | len) & 3 != 0
+            || src.checked_add(len).is_none_or(|e| e > u64::from(u32::MAX))) { continue; }
         groups.entry(source.as_raw() as usize).or_insert_with(|| (source, Vec::new())).1
             .push([src as u32, dst as u32, len as u32, 0]);
     }
     // Avoid exchanging copies for a similar number of dispatches.
-    if groups.len() * 4 > reads.len() { return false; }
-    for (source, jobs) in groups.values() {
+    if !mixed && groups.len() * 4 > reads.len() { return false; }
+    let valid_group = |source: &ID3D12Resource, jobs: &Vec<[u32; 4]>| {
         let mut props = D3D12_HEAP_PROPERTIES::default();
         // SAFETY: plain queries on live buffers. Upload heaps cannot take
         // the explicit source state transitions below.
@@ -1038,8 +1103,21 @@ fn record_gather(host: &Host, own: &mut Own, reads: &[(&ID3D12Resource, u64, u64
                 && desc.Flags.0 & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE.0 == 0
                 && jobs.iter().all(|j| u64::from(j[0]) + u64::from(j[2]) <= desc.Width)
         };
-        if !valid { return false; }
-    }
+        valid
+    };
+    if mixed {
+        groups.retain(|_, (source, jobs)| jobs.len() >= 8 && valid_group(source, jobs));
+    } else if groups.values().any(|(source, jobs)| !valid_group(source, jobs)) { return false; }
+    let gathered_count: usize = groups.values().map(|(_, jobs)| jobs.len()).sum();
+    let gathered_bytes: u64 = groups.values().flat_map(|(_, jobs)| jobs).map(|j| u64::from(j[2])).sum();
+    if gathered_count < 16 || (mixed && gathered_bytes > 2 << 20) || groups.len() * 4 > gathered_count { return false; }
+    // Identify the exact ranges chosen for gather; the original command
+    // sequence is retained for every other range. Destination offsets are
+    // unique by the non-overlap check above.
+    let fallback: Vec<_> = if mixed {
+        let chosen: std::collections::BTreeSet<u64> = groups.values().flat_map(|(_, jobs)| jobs).map(|j| u64::from(j[1])).collect();
+        reads.iter().copied().filter(|r| !chosen.contains(&r.2)).collect()
+    } else { Vec::new() };
     let Some(pass) = gather_pass(host) else { return false; };
     // Job memory belongs to the same landed/reused list as the scratch
     // buffer. It is written once, before submission, not while in flight.
@@ -1087,10 +1165,16 @@ fn record_gather(host: &Host, own: &mut Own, reads: &[(&ID3D12Resource, u64, u64
         }
         list.ResourceBarrier(&after);
     }
+    if !fallback.is_empty() {
+        // Gather left scratch readable as constants and all source
+        // resources in COMMON. `record(false)` transitions scratch to
+        // COPY_DEST and back, then handles the remaining sources normally.
+        record(false, list, &own.between, &fallback, &[]);
+    }
     GATHER_STATS[1].fetch_add(1, Ordering::Relaxed);
-    GATHER_STATS[2].fetch_add(reads.len() as u64, Ordering::Relaxed);
+    GATHER_STATS[2].fetch_add(gathered_count as u64, Ordering::Relaxed);
     GATHER_STATS[3].fetch_add(groups.len() as u64, Ordering::Relaxed);
-    GATHER_STATS[4].fetch_add(reads.iter().map(|r| r.3).sum::<u64>(), Ordering::Relaxed);
+    GATHER_STATS[4].fetch_add(gathered_bytes, Ordering::Relaxed);
     true
 }
 
@@ -1598,6 +1682,10 @@ pub(super) fn log(frames: f64) {
     if stage() == 0 {
         return;
     }
+    if partition_on() {
+        let [cross_list, safe_prefix, unsplit, applied] = PARTITIONS.each_ref().map(|n| n.swap(0, Ordering::Relaxed));
+        tracing::info!(cross_list, safe_prefix, unsplit, applied, "stage9 dependency partitions");
+    }
     let refusals = std::mem::take(&mut *REFUSALS.lock().unwrap_or_else(|e| e.into_inner()));
     if !refusals.is_empty() {
         let all: Vec<String> = refusals.iter().map(|(why, n)| format!("{:.2} {why}", f64::from(*n) / frames)).collect();
@@ -1664,6 +1752,17 @@ pub(super) fn log(frames: f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stage9_partition_keeps_original_list_order() {
+        assert_eq!(partition_boundary(0, 2, 3, false), Some(1));
+        assert_eq!(partition_boundary(1, 2, 3, false), Some(2));
+        assert_eq!(partition_boundary(1, 1, 3, true), Some(1));
+        assert_eq!(partition_boundary(1, 1, 3, false), None);
+        assert_eq!(partition_boundary(0, 0, 3, true), None);
+        assert_eq!(partition_boundary(2, 1, 3, true), None);
+        assert_eq!(partition_boundary(2, 3, 3, true), None);
+    }
 
     fn place(from: usize, src: usize, len: usize, level: u32, slot: bool) -> Place {
         Place { from, src, len, level, slot, at: 0 }
@@ -2084,6 +2183,15 @@ mod tests {
 
     #[test]
     fn gather_matches_the_original_copy_commands() {
+        gather_and_copy_match(false);
+    }
+
+    #[test]
+    fn stage8_mixed_gather_matches_copy_commands() {
+        gather_and_copy_match(true);
+    }
+
+    fn gather_and_copy_match(mixed: bool) {
         let Some(host) = host() else { return; };
         let (upload, data) = host.shared_buffer(1 << 16).unwrap();
         // SAFETY: mapping of 64 KiB, no work uses it yet.
@@ -2098,10 +2206,11 @@ mod tests {
         }
         init.close();
         host.execute(&[&init]);
-        let reads: Vec<_> = (0..32u64).map(|i| (if i % 2 == 0 { &a } else { &b }, i * 64, i * 256, 64)).collect();
+        let mut reads: Vec<_> = (0..32u64).map(|i| (if i % 2 == 0 { &a } else { &b }, i * 64, i * 256, 64)).collect();
+        if mixed { reads.push((&a, 123, 8000, 7)); }
         let mut gather = host.own_list(8192).unwrap();
         let baseline = host.own_list(8192).unwrap();
-        assert!(record_gather(host, &mut gather, &reads));
+        assert!(record_gather_with(host, &mut gather, &reads, mixed));
         record(true, &baseline.list.list, &baseline.between, &reads, &[]);
         gather.list.close();
         baseline.list.close();

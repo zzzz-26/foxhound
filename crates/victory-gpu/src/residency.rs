@@ -134,7 +134,12 @@ pub(crate) fn refresh() {
             if let Some([budget, local, shared_budget, shared]) = crate::host::host().and_then(|h| h.video_memory()) {
                 let [windows_local, combined, mapped, refused] = crate::shadow::window_placement_stats();
                 let [refused_budget, refused_allowance, refused_driver] = crate::shadow::window_refusal_stats();
+                let [snapshot_reserved, snapshot_committed, snapshot_made, snapshot_peak] = crate::shadow::sparse_snapshot_stats();
                 tracing::info!(frame = crate::frame::current(),
+                    sparse_snapshot_reserved_mib = snapshot_reserved >> 20,
+                    sparse_snapshot_committed_mib = snapshot_committed >> 20,
+                    sparse_snapshot_made = snapshot_made,
+                    sparse_snapshot_peak_mib = snapshot_peak >> 20,
                     local_budget_mib = budget >> 20, local_used_mib = local >> 20,
                     shared_budget_mib = shared_budget >> 20, shared_used_mib = shared >> 20,
                     physical_free_mib = physical >> 20, commit_free_mib = commit >> 20,
@@ -188,6 +193,10 @@ pub(crate) fn trim_speculative() -> bool {
 
 /// True when OS commit headroom is critically low (< 1.5 GiB) or an allocation
 /// just failed with `E_OUTOFMEMORY`, requiring emergency throttling.
+pub(crate) fn commit_headroom() -> u64 {
+    sample_commit(crate::host::coarse_ms())
+}
+
 pub(crate) fn critical_commit() -> bool {
     let now = crate::host::coarse_ms();
     now < RETRY_UPLOAD_AT.load(Ordering::Relaxed) || sample_commit(now) < 1536 * MIB

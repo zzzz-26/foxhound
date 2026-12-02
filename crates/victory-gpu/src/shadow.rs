@@ -66,7 +66,7 @@ pub(crate) struct Shadow {
     /// shaders write (`pending`), each at its offset in the copy: what the
     /// GPU wrote differs. Room for the whole copy; only those ranges' bytes
     /// are set (and read).
-    before: Mutex<Option<Vec<u8>>>,
+    before: Mutex<Option<Snapshot>>,
     /// Held shared while pieces of the copy are landed (`crate::land`), each
     /// its own bytes of it on several threads, and alone while title bytes
     /// go in under shader writes ([`Shadow::merge_under_writes`]), which
@@ -1715,6 +1715,126 @@ mod relay_tests {
         merge_piece(&fetched, &mut wrong_cpu, &mut wrong_title);
         assert_eq!(wrong_title[30], base[30]);
     }
+}
+
+// A snapshot is indexed by the original buffer offsets. Reserve the virtual
+// span but commit only 64 KiB pieces containing declared writes. Pointers
+// passed to the wide copy and relay workers never move. No decommit while
+// any declared range is live, and no shader write is omitted.
+const SNAP_GRANULE: usize = 64 << 10;
+static SPARSE_RESERVED: AtomicU64 = AtomicU64::new(0);
+static SPARSE_COMMITTED: AtomicU64 = AtomicU64::new(0);
+static SPARSE_MADE: AtomicU64 = AtomicU64::new(0);
+static SPARSE_COMMIT_PEAK: AtomicU64 = AtomicU64::new(0);
+
+fn sparse_snapshots() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_SNAPSHOT_SPARSE")) && !keeps()
+}
+
+struct SparseSnapshot {
+    at: usize,
+    bytes: usize,
+    committed: Vec<bool>,
+}
+
+impl SparseSnapshot {
+    fn new(n: usize) -> Option<Self> {
+        use windows_sys::Win32::System::Memory::{VirtualAlloc, MEM_RESERVE, PAGE_READWRITE};
+        let bytes = n.checked_next_multiple_of(SNAP_GRANULE)?;
+        let at = unsafe { VirtualAlloc(std::ptr::null(), bytes, MEM_RESERVE, PAGE_READWRITE) } as usize;
+        if at == 0 { return None; }
+        SPARSE_RESERVED.fetch_add(bytes as u64, Ordering::Relaxed);
+        SPARSE_MADE.fetch_add(1, Ordering::Relaxed);
+        Some(Self { at, bytes, committed: vec![false; bytes / SNAP_GRANULE] })
+    }
+
+    // Called with the snapshot lock held, before a pointer to these bytes
+    // is published. No operation moves, frees or decommits existing pages.
+    fn commit(&mut self, from: usize, to: usize) -> bool {
+        use windows_sys::Win32::System::Memory::{VirtualAlloc, MEM_COMMIT, PAGE_READWRITE};
+        if from >= to { return true; }
+        assert!(to <= self.bytes);
+        let end = to.div_ceil(SNAP_GRANULE);
+        let mut i = from / SNAP_GRANULE;
+        while i < end {
+            if self.committed[i] { i += 1; continue; }
+            let first = i;
+            while i < end && !self.committed[i] { i += 1; }
+            let len = (i - first) * SNAP_GRANULE;
+            let at = self.at + first * SNAP_GRANULE;
+            if unsafe { VirtualAlloc(at as *const _, len, MEM_COMMIT, PAGE_READWRITE) } as usize != at {
+                return false;
+            }
+            self.committed[first..i].fill(true);
+            let live = SPARSE_COMMITTED.fetch_add(len as u64, Ordering::Relaxed) + len as u64;
+            SPARSE_COMMIT_PEAK.fetch_max(live, Ordering::Relaxed);
+        }
+        true
+    }
+}
+
+impl Drop for SparseSnapshot {
+    fn drop(&mut self) {
+        use windows_sys::Win32::System::Memory::{VirtualFree, MEM_RELEASE};
+        // The last declared range was retired, so no worker uses the span.
+        if unsafe { VirtualFree(self.at as *mut _, 0, MEM_RELEASE) } != 0 {
+            SPARSE_RESERVED.fetch_sub(self.bytes as u64, Ordering::Relaxed);
+            let bytes = self.committed.iter().filter(|&&v| v).count() * SNAP_GRANULE;
+            SPARSE_COMMITTED.fetch_sub(bytes as u64, Ordering::Relaxed);
+        }
+    }
+}
+
+enum Snapshot {
+    Heap(Vec<u8>),
+    Sparse(SparseSnapshot),
+}
+
+impl Snapshot {
+    fn new(n: usize) -> Self {
+        if sparse_snapshots() && n >= 8 << 20 && let Some(s) = SparseSnapshot::new(n) {
+            return Self::Sparse(s);
+        }
+        Self::Heap(pooled(n))
+    }
+    fn as_ptr(&self) -> *const u8 {
+        match self { Self::Heap(v) => v.as_ptr(), Self::Sparse(s) => s.at as *const u8 }
+    }
+    fn as_mut_ptr(&mut self) -> *mut u8 {
+        match self { Self::Heap(v) => v.as_mut_ptr(), Self::Sparse(s) => s.at as *mut u8 }
+    }
+    fn commit(&mut self, from: usize, to: usize) {
+        if let Self::Sparse(s) = self && !s.commit(from, to) {
+            // A snapshot is essential, not speculative. Match Vec's OOM
+            // behavior instead of silently skipping a required snapshot
+            // or moving pointers already published to another worker.
+            tracing::error!(from, to, "sparse snapshot commitment failed");
+            std::alloc::handle_alloc_error(std::alloc::Layout::from_size_align(to - from, 1).unwrap());
+        }
+    }
+    fn recycle(self) {
+        if let Self::Heap(v) = self { give_back(v); }
+    }
+}
+
+pub(crate) fn sparse_snapshot_stats() -> [u64; 4] {
+    [SPARSE_RESERVED.load(Ordering::Relaxed), SPARSE_COMMITTED.load(Ordering::Relaxed), SPARSE_MADE.load(Ordering::Relaxed), SPARSE_COMMIT_PEAK.load(Ordering::Relaxed)]
+}
+
+#[cfg(test)]
+#[test]
+fn stage8_sparse_snapshot_commits_only_requested_granules() {
+    let mut s = SparseSnapshot::new(8 << 20).expect("reserve address space");
+    assert!(s.commit(12, 200));
+    assert!(s.commit(128, 256));
+    assert!(s.commit(3 * SNAP_GRANULE + 8, 4 * SNAP_GRANULE + 1));
+    assert_eq!(s.committed.iter().filter(|&&v| v).count(), 3);
+    let at = s.at;
+    unsafe { (at as *mut u8).add(12).write(51); }
+    assert!(s.commit(SNAP_GRANULE, 2 * SNAP_GRANULE));
+    assert_eq!(s.at, at);
+    assert_eq!(unsafe { (s.at as *const u8).add(12).read() }, 51);
 }
 
 /// Snapshot memory kept for reuse (already touched, so no page faults).
@@ -3982,7 +4102,8 @@ impl Shadow {
         BACK_CLASS[usize::from(!self.window)].fetch_add(taken as u64, Ordering::Relaxed);
         let total = self.len as usize;
         let mut before = self.before.lock().unwrap_or_else(|e| e.into_inner());
-        let snapshot = before.get_or_insert_with(|| pooled(total));
+        let snapshot = before.get_or_insert_with(|| Snapshot::new(total));
+        for &(from, to) in &parts { snapshot.commit(from, to); }
         if keeps() {
             // Piece by piece, and only the pieces not known current. A
             // piece the part holds whole is current from now on; of a
@@ -4291,7 +4412,7 @@ impl Shadow {
             kept.0.clear();
         }
         if let Some(bytes) = self.before.lock().unwrap_or_else(|e| e.into_inner()).take() {
-            give_back(bytes);
+            bytes.recycle();
         }
     }
 
@@ -5189,6 +5310,7 @@ impl Shadow {
             // refresh writes; the lock keeps the landing out.
             unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), self.data.add(from), bytes.len()) };
         } else if let Some(snapshot) = self.before.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            snapshot.commit(from, to);
             // SAFETY: the snapshot's allocation holds the copy's length.
             unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), snapshot.as_mut_ptr().add(from), bytes.len()) };
         }
@@ -5585,7 +5707,7 @@ impl Shadow {
         crate::land::spent(crate::land::stat::LOCK, waiting);
         // The snapshot's memory stays where it is until the range is done
         // with (`copy_back_done`), which comes after this.
-        let Some(held) = self.before.lock().unwrap_or_else(|e| e.into_inner()).as_mut().map(Vec::as_mut_ptr) else {
+        let Some(held) = self.before.lock().unwrap_or_else(|e| e.into_inner()).as_mut().map(Snapshot::as_mut_ptr) else {
             return 0;
         };
         // SAFETY: inside the copy's mapping (checked above), which only the

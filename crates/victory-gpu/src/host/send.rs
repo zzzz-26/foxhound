@@ -111,6 +111,7 @@ pub(super) struct Memory {
     data: usize,
     gpu: u64,
     size: u64,
+    returned_ms: u64,
 }
 
 // SAFETY: a D3D12 object (free-threaded) and its mapping, with one owner.
@@ -205,7 +206,7 @@ fn memory(host: &Host, needed: u64) -> Option<Memory> {
         let live = SEND_LIVE.fetch_add(capacity, Ordering::Relaxed) + capacity;
         SEND_PEAK.fetch_max(live, Ordering::Relaxed);
     }
-    Some(note(Memory { buffer, data: data as usize, gpu, size: capacity }, false))
+    Some(note(Memory { buffer, data: data as usize, gpu, size: capacity, returned_ms: 0 }, false))
 }
 
 pub(super) fn log_sized(frames: f64) {
@@ -218,9 +219,65 @@ pub(super) fn log_sized(frames: f64) {
 }
 
 /// The submission has run.
-pub(super) fn give_back(memory: Memory) {
+pub(super) fn adaptive() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_SEND_ADAPTIVE"))
+}
+
+static ADAPT_RELEASED: AtomicU64 = AtomicU64::new(0);
+
+// Keep recently returned buffers available for the next burst. Only an
+// emergency commitment shortage overrides the idle-age protection.
+fn adaptive_policy(pressure: bool, commit: u64, normal: u64) -> (u64, u64, u64) {
+    if commit < 512 << 20 { (64 << 20, 0, 128 << 20) }
+    else if pressure { (normal.min(256 << 20), 15_000, 64 << 20) }
+    else { (normal.min(512 << 20), 60_000, 64 << 20) }
+}
+
+pub(super) fn trim_adaptive() {
+    if !adaptive() { return; }
+    let now = crate::host::coarse_ms();
+    let pressure = if on_card() {
+        host().and_then(|h| h.video_memory()).is_some_and(|[budget, used, ..]| budget != 0 && used >= budget.saturating_sub(512 << 20))
+    } else { crate::residency::pressured() };
+    let commit = if on_card() { u64::MAX } else { crate::residency::commit_headroom() };
+    let (target, age, batch) = adaptive_policy(pressure, commit, kept());
+    let (dead, remaining) = {
+        let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+        let mut total: u64 = spare.iter().map(|m| m.size).sum();
+        spare.sort_by_key(|m| (m.returned_ms, std::cmp::Reverse(m.size)));
+        let mut dead = Vec::new();
+        let mut bytes = 0u64;
+        while total > target && bytes < batch && spare.first().is_some_and(|m| now.saturating_sub(m.returned_ms) >= age) {
+            let m = spare.remove(0);
+            total -= m.size;
+            bytes += m.size;
+            dead.push(m);
+        }
+        (dead, total)
+    };
+    let bytes = dead.iter().map(|m| m.size).sum::<u64>();
+    if bytes != 0 {
+        let total = ADAPT_RELEASED.fetch_add(bytes, Ordering::Relaxed) + bytes;
+        tracing::info!(released_mib = bytes >> 20, remaining_mib = remaining >> 20,
+            released_total_mib = total >> 20, target_mib = target >> 20, "stage8 adaptive send cache");
+    }
+    drop(dead);
+}
+
+pub(super) fn give_back(mut memory: Memory) {
+    memory.returned_ms = crate::host::coarse_ms();
     let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
     spare.push(memory);
+    if adaptive() {
+        // Hard normal cache ceiling; pressure trimming is done only by the
+        // once-per-second sweep. Oldest entries leave first.
+        spare.sort_by_key(|m| (m.returned_ms, std::cmp::Reverse(m.size)));
+        let dead = trim_to(&mut spare, kept());
+        drop(spare);
+        drop(dead);
+        return;
+    }
     spare.sort_by_key(|m| std::cmp::Reverse(m.size));
     let limit = if crate::residency::trim_speculative() && crate::residency::pressured() { 64 << 20 } else { kept() };
     let dead = trim_to(&mut spare, limit);
@@ -241,6 +298,7 @@ fn trim_to(spare: &mut Vec<Memory>, limit: u64) -> Vec<Memory> {
 }
 
 pub(super) fn trim_spare() {
+    if adaptive() { return; }
     let dead = {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
         // swap_remove on checkout can disturb size order.
@@ -582,6 +640,14 @@ impl Own {
 #[cfg(test)]
 mod tests {
     use super::{COPY_TASK_BYTES, copy_upload, pack_copy_tasks, stream_fence};
+
+    #[test]
+    fn stage8_cache_policy_preserves_recent_buffers_except_emergency() {
+        use super::adaptive_policy;
+        assert_eq!(adaptive_policy(true, 1024 << 20, 768 << 20), (256 << 20, 15_000, 64 << 20));
+        assert_eq!(adaptive_policy(true, 400 << 20, 768 << 20), (64 << 20, 0, 128 << 20));
+        assert_eq!(adaptive_policy(false, u64::MAX, 256 << 20), (256 << 20, 60_000, 64 << 20));
+    }
 
     #[test]
     fn stream_copy_handles_unaligned_dst_src_and_tails() {

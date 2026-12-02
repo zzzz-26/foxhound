@@ -819,15 +819,17 @@ pub(crate) fn staging(host: &crate::host::Host, bytes: u64) -> Option<(StagingPi
     }
     // Copies from a buffer begin at multiples of 512.
     let bytes = bytes.next_multiple_of(512);
-    let (piece, memory, again) = lock(&STAGING).take(bytes, 512, now(), || {
-        // Only gate speculative bindless prefetch on staging-pool growth
-        // headroom; table-bound textures and decoration bakes are sampled
-        // immediately and would otherwise read uninitialized/reused VRAM.
-        let speculative = crate::texture::PICKING.get().is_some() && !crate::texture::BAKING.get();
-        if speculative && !crate::residency::allow_staging_growth(false) {
-            return None;
-        }
-        let (buffer, data) = host.upload_buffer(BLOCK)?;
+    let speculative = crate::texture::PICKING.get().is_some() && !crate::texture::BAKING.get();
+    let permit = std::cell::RefCell::new(None);
+    let (piece, memory, again) = lock(&STAGING).take_sized(bytes, 512, now(), Ripe::ALL, BLOCK, true, |capacity| {
+        if speculative && !crate::residency::allow_staging_growth(false) { return false; }
+        let next = crate::residency::reserve_growth(crate::memory_admission::GrowthKind::Nonlocal, capacity, speculative);
+        let allowed = next.is_some();
+        permit.replace(next);
+        allowed
+    }, |_| {
+        let _growth = permit.borrow_mut().take()?;
+        let (buffer, data) = _growth.make(|| host.upload_buffer(BLOCK))?;
         crate::host::name(&buffer, || "staging of textures (a block)".into());
         Some(Upload(buffer, data))
     })?;
@@ -1229,10 +1231,17 @@ unsafe fn texture_in_with(
     let capacity = if (!pc && sized_heaps()) || (pc && pc_sized_heaps()) {
         heap_capacity(max, info.SizeInBytes)
     } else { max };
+    let permit = std::cell::RefCell::new(None);
     #[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))]
     let (piece, heap, again) = if let Some(source) = relocate {
         lock(pool).take_relocation(info.SizeInBytes, info.Alignment.max(1), now(), ripe, source)
-    } else { lock(pool).take_sized(info.SizeInBytes, info.Alignment.max(1), now(), ripe, capacity, grow, |bytes| crate::resource::texture_growth_allowed(pc, bytes), |block_size| {
+    } else { lock(pool).take_sized(info.SizeInBytes, info.Alignment.max(1), now(), ripe, capacity, grow, |bytes| {
+        let next = crate::resource::texture_growth_permit(pc, bytes);
+        let allowed = next.is_some();
+        permit.replace(next);
+        allowed
+    }, |block_size| {
+        let _growth = permit.borrow_mut().take()?;
         if pc && crate::residency::upload_refused() {
             return None;
         }
@@ -1254,6 +1263,7 @@ unsafe fn texture_in_with(
             tracing::warn!(error = %e, pc, "a block of texture memory is not resident");
             return None;
         }
+        _growth.finish(heap.is_some());
         heap
     }) }?;
     let mut made: Option<ID3D12Resource> = None;

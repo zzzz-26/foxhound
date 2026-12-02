@@ -59,6 +59,9 @@ pub(super) struct Placed {
     pub(super) shadow: std::sync::Arc<Shadow>,
     /// Upload memory the list copies from, to be given the source's bytes.
     from: Option<usize>,
+    // The actual resource named by the placed GPU copy. Retain its identity
+    // for source-forwarding proofs, rather than resolving the address again.
+    pub(super) source: Option<std::sync::Arc<Shadow>>,
 }
 
 impl Placed {
@@ -255,6 +258,7 @@ impl HostList {
             len,
             shadow: to,
             from: scratch.map(|s| s.2 as usize),
+            source: if super::card_steps::forward_on() { own } else { None },
         }));
         deferred.title_written();
         self.changed_something();

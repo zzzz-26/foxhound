@@ -493,7 +493,10 @@ fn card_room_for(size: u64) -> Option<ID3D12Resource> {
     }
     // (one made ahead, if it is of that size and one is in store: `crate::ahead`)
     let ahead = if size == crate::ahead::SIZE { crate::ahead::card() } else { None };
-    let buffer = ahead.or_else(|| host.uav_buffer(size));
+    let buffer = ahead.or_else(|| {
+        crate::residency::reserve_growth(crate::memory_admission::GrowthKind::Local, size, true)?
+            .make(|| host.uav_buffer(size))
+    });
     if buffer.is_none() {
         CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
     }
@@ -645,11 +648,12 @@ fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
     {
         return None;
     }
+    let _growth = crate::residency::reserve_growth(crate::memory_admission::GrowthKind::Local, size, true)?;
     if WINDOW_MAPPED_BYTES.fetch_add(size, Ordering::Relaxed) + size > most {
         WINDOW_MAPPED_BYTES.fetch_sub(size, Ordering::Relaxed);
         return None;
     }
-    let made = host.mapped_card_buffer(size, true);
+    let made = _growth.make(|| host.mapped_card_buffer(size, true));
     if made.is_none() {
         WINDOW_MAPPED_BYTES.fetch_sub(size, Ordering::Relaxed);
     }
@@ -692,7 +696,12 @@ fn window_room_for(size: u64) -> Option<ID3D12Resource> {
         (&WINDOW_CARD_BYTES, &LOOSE_LOCAL_BYTES)
     };
     use crate::memory_admission::CardRefusal;
-    match crate::memory_admission::try_card_reason(limit, size, most, || host.uav_buffer(size)) {
+    let Some(_growth) = crate::residency::reserve_growth(crate::memory_admission::GrowthKind::Local, size, true) else {
+        LOOSE_LOCAL_REFUSED.fetch_add(size, Ordering::Relaxed);
+        LOOSE_REFUSED_BUDGET.fetch_add(size, Ordering::Relaxed);
+        return None;
+    };
+    match crate::memory_admission::try_card_reason(limit, size, most, || _growth.make(|| host.uav_buffer(size))) {
         Ok(buffer) => {
             other.fetch_add(size, Ordering::Relaxed);
             Some(buffer)
@@ -4061,6 +4070,7 @@ impl Shadow {
         // inside this one with a copy of its own, a texture in it) is not
         // told: the card's writes are not seen by write watching.
         if self.place.is_some() {
+            list.note_unbacked_gpu_write(address, len.min(self.left(address)));
             return;
         }
         // Write-combined title memory, which the title's CPU does not read
@@ -4071,12 +4081,19 @@ impl Shadow {
             && self.write_combined()
         {
             self.written.store(true, Ordering::Relaxed);
+            list.note_unbacked_gpu_write(address, len.min(self.left(address)));
             WC_LEFT.fetch_add(len.min(self.left(address)), Ordering::Relaxed);
             return;
         }
         self.written.store(true, Ordering::Relaxed);
         let len = len.min(self.left(address));
         list.defer_gpu_write(self, address as usize, len as usize);
+    }
+
+    /// A forwarded fill must have the same bytes as a normal CPU read after
+    /// its wait, not a GPU-only value intentionally absent from title RAM.
+    pub(crate) fn forward_source_ok(&self) -> bool {
+        !self.in_place() && !self.mapped && !self.write_combined()
     }
 
     /// Whether all of the copy's title memory was asked for write-combined
@@ -6513,7 +6530,8 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
     let room = host.video_memory().is_none_or(|[budget, used, ..]| used + len < budget / 100 * 97);
     let (staging, data) = host.shared_buffer(len)?;
     let on_card = if room {
-        crate::memory_admission::try_card(&ADDRESS_LOCAL_BYTES, len, most, || host.uav_buffer(len))
+        crate::residency::reserve_growth(crate::memory_admission::GrowthKind::Local, len, true)
+            .and_then(|growth| crate::memory_admission::try_card(&ADDRESS_LOCAL_BYTES, len, most, || growth.make(|| host.uav_buffer(len))))
     } else {
         None
     };

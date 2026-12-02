@@ -2276,7 +2276,11 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
                 crate::residency::note_staging_deferred();
                 return None;
             }
-            let (buffer, data) = host.upload_buffer(total)?;
+            let Some(_growth) = crate::residency::reserve_growth(crate::memory_admission::GrowthKind::Nonlocal, total, speculative) else {
+                crate::residency::note_staging_deferred();
+                return None;
+            };
+            let (buffer, data) = _growth.make(|| host.upload_buffer(total))?;
             crate::host::name(&buffer, || {
                 format!(
                     "staging of {resource:?} {}x{}x{} f{}",

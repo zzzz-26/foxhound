@@ -94,3 +94,43 @@ mod tests {
         assert_eq!(stock, (0..20).collect::<Vec<_>>());
     }
 }
+
+/// Segment placement for optional growth. Host uploads share the nonlocal
+/// commitment ledger with nonlocal texture heaps and ahead buffers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum GrowthKind { Local = 0, Nonlocal = 1 }
+
+pub(crate) fn growth_fits(kind: GrowthKind, bytes: u64, video: [u64; 4],
+    commit: u64, charged: [u64; 2]) -> bool {
+    let [budget, used, shared_budget, shared_used] = video;
+    if bytes == 0 { return false; }
+    let i = kind as usize;
+    let Some(total) = charged[i].checked_add(bytes) else { return false; };
+    match kind {
+        GrowthKind::Local => budget != 0 && used.checked_add(total).is_some_and(|n|
+            n <= budget.saturating_sub((512 << 20).max(budget / 20))),
+        GrowthKind::Nonlocal => shared_budget != 0
+            && shared_used.checked_add(total).is_some_and(|n| n <= shared_budget / 4 * 3)
+            && commit >= total.saturating_add(768 << 20),
+    }
+}
+
+#[cfg(test)]
+mod stage12_admission_tests {
+    use super::*;
+    const M: u64 = 1 << 20;
+    #[test]
+    fn local_and_nonlocal_have_separate_charges() {
+        let video = [10240*M, 9600*M, 16384*M, 8000*M];
+        assert!(growth_fits(GrowthKind::Local, 128*M, video, 2048*M, [0,0]));
+        assert!(!growth_fits(GrowthKind::Local, 128*M, video, 2048*M, [M,0]));
+        assert!(growth_fits(GrowthKind::Nonlocal, 128*M, video, 2048*M, [1000*M,0]));
+        assert!(!growth_fits(GrowthKind::Nonlocal, 128*M, video, 900*M, [0,16*M]));
+        assert!(!growth_fits(GrowthKind::Nonlocal, 1, video, u64::MAX, [0,u64::MAX]));
+    }
+    #[test]
+    fn missing_budget_and_overflow_never_authorize_growth() {
+        assert!(!growth_fits(GrowthKind::Local, 1, [0,0,0,0], u64::MAX, [0,0]));
+        assert!(!growth_fits(GrowthKind::Local, 1, [u64::MAX,u64::MAX,1,0], u64::MAX, [0,0]));
+    }
+}

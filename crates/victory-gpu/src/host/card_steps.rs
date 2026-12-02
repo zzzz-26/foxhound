@@ -196,6 +196,102 @@ fn read_behind_placed(does: &mut [Does], written: &[(usize, usize)]) -> usize {
     moved
 }
 
+pub(super) fn forward_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_CARD_STEPS_FORWARD"))
+}
+static FORWARD: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// A direct GPU copy can supply a subsequent constant fill from the original
+/// source, but only when the whole source range still denotes the same
+/// bytes at the prelude. No partial, chained, scratch-sourced or overlapping
+/// copies; no writes to that source by this submission, even WC-only writes.
+/// Leave the original Placed command and its landing record intact.
+fn forward_range(source: (usize,usize), dest: (usize,usize), read: usize, n: usize) -> Option<usize> {
+    let end = read.checked_add(n)?;
+    if n == 0 || source.1.checked_sub(source.0)? != dest.1.checked_sub(dest.0)?
+        || read < dest.0 || end > dest.1 || meet(source,dest) { return None; }
+    source.0.checked_add(read - dest.0)
+}
+
+fn forward_placed_fills(does: &mut [Does], steps: &[(usize,usize)],
+    dests: &[Option<FillTo>], written: &[(usize,usize)], runs: &[&HostList]) -> Vec<(usize, Arc<Shadow>)> {
+    // Avoid ambiguous repeated recordings and cap the expensive fallback.
+    if does.len() > 32768 || runs.iter().enumerate().any(|(i,l)| runs[..i].iter().any(|r| std::ptr::eq(*r,*l))) {
+        return Vec::new();
+    }
+    let mut gpu_writes = Vec::new();
+    let mut producers = Vec::new();
+    for list in runs {
+        let deferred = list.deferred();
+        if deferred.forward_unknown { return Vec::new(); }
+        gpu_writes.extend(deferred.forward_unbacked.iter().copied());
+        for (i,step) in deferred.copies.iter().enumerate() {
+            match step {
+                Step::GpuWrite(_, at, len) => {
+                    let Some(end) = at.checked_add(*len) else { return Vec::new(); };
+                    gpu_writes.push((*at,end));
+                }
+                Step::Placed(p) => {
+                    if matches!(p.waits(written), place::Waits::Yes) { return Vec::new(); }
+                    if let Some(source) = &p.source {
+                        producers.push(((std::ptr::from_ref(*list) as usize, i), source.clone(), Arc::as_ptr(&p.shadow) as usize));
+                    }
+                }
+                // Arbitrary CPU work is never forwarded across.
+                Step::Run(_) => return Vec::new(),
+                _ => {}
+            }
+        }
+    }
+    if producers.is_empty() || producers.len() > 16 { return Vec::new(); }
+    let writers = {
+        let line = line();
+        let mut all = writers(&line.line);
+        all.extend(line.landing.iter().map(|w| Writer { shadow: w.shadow.clone(), ..*w }));
+        all
+    };
+    let mut redirects = Vec::new();
+    for (key, source, dest_key) in producers {
+        let Some(p) = steps.iter().position(|&k| k == key) else { continue; };
+        let Does::Placed { dst, src, len } = does[p] else { continue; };
+        let Some(end) = src.checked_add(len) else { continue; };
+        if !read_blocked(written, src, len) || !source.forward_source_ok() { continue; }
+        // The holder must be exactly the resource used by the original copy.
+        if !holder(&writers, src, end).is_ok_and(|s| Arc::ptr_eq(&s, &source)) { continue; }
+        let Some(dest_end) = dst.checked_add(len) else { continue; };
+        if elsewhere(does, dest_key, dst, dest_end) { continue; }
+        // Do the costly proof once per producer, not once per fill.
+        let srange = (src,end);
+        let drange = (dst,dest_end);
+        if meet(srange,drange) || gpu_writes.iter().any(|&r| meet(r,srange)) { continue; }
+        if does.iter().enumerate().any(|(j,d)| j != p && match *d {
+            Does::Copy { dst,len,.. } | Does::Placed { dst,len,.. } =>
+                dst.checked_add(len).is_none_or(|end| meet((dst,end),srange) || meet((dst,end),drange)),
+            _ => false,
+        }) { continue; }
+        for i in p+1..does.len() {
+            // Slots are private volatile descriptors rewritten by the proven
+            // existing prelude path. Do not extend this to arbitrary upload
+            // buffers until their consumers are audited.
+            if !matches!(&dests[i], Some(FillTo::Slot(..))) { continue; }
+            let Does::Fill { src: read, len: n, to: true, .. } = does[i] else { continue; };
+            if fill_is_titles(read, n) { continue; }
+            if let Some(at) = forward_range(srange,drange,read,n) {
+                redirects.push((i, at, n, source.clone()));
+            }
+        }
+    }
+    redirects.sort_unstable_by_key(|r| r.0);
+    if redirects.windows(2).any(|w| w[0].0 == w[1].0) { return Vec::new(); }
+    let mut owners = Vec::with_capacity(redirects.len());
+    for (i,src,len,owner) in redirects {
+        does[i] = Does::Fill { src, len, asked: true, to: true };
+        owners.push((i,owner));
+    }
+    owners
+}
+
 /// The first remaining reader of a copy at its place whose source or destination
 /// flights may write: title memory does not hold that copy's bytes until they have landed
 /// (`place::Placed`), so a texture, expanded vertices, a buffer copy or a fill that reads them
@@ -1364,7 +1460,18 @@ impl Host {
         if by_source && let Some(reason) = placed_read_on_cpu(&does, written) {
             return Err(reason);
         }
-        let chosen = plan(&does, stage(), placed_order() || by_source, &mut None)?;
+        let mut forwarded = Vec::new();
+        let chosen = match plan(&does, stage(), placed_order() || by_source, &mut None) {
+            Err(BEHIND_PLACED) if forward_on() && !by_source => {
+                FORWARD[0].fetch_add(1, Ordering::Relaxed);
+                forwarded = forward_placed_fills(&mut does, &steps, &dests, written, runs);
+                if forwarded.is_empty() { return Err(BEHIND_PLACED); }
+                FORWARD[1].fetch_add(forwarded.len() as u64, Ordering::Relaxed);
+                if let Some(reason) = placed_read_on_cpu(&does, written) { return Err(reason); }
+                plan(&does, stage(), true, &mut None)?
+            }
+            other => other?,
+        };
         if chosen.is_empty() {
             return Ok(None);
         }
@@ -1409,6 +1516,11 @@ impl Host {
                     from
                 }
             };
+            // The earlier proof named an actual resource, not only an
+            // address. Landing progress may have changed holder()'s answer.
+            if let Ok(at) = forwarded.binary_search_by_key(&i, |r| r.0)
+                && !Arc::ptr_eq(&from, &forwarded[at].1)
+            { return Err("forwarded source owner changed"); }
             let place = (Arc::as_ptr(&from) as usize, src, len, level);
             let number = match places.get(&place) {
                 Some(&number) => number,
@@ -1590,6 +1702,10 @@ impl Host {
         #[cfg(feature = "diagnostics")]
         noted(&ops);
         spent.end();
+        if !forwarded.is_empty() {
+            FORWARD[2].fetch_add(1, Ordering::Relaxed);
+            FORWARD[3].fetch_add(forwarded.len() as u64, Ordering::Relaxed);
+        }
         Ok(Some(Taken {
             own,
             steps: chosen.iter().map(|&(i, _)| steps[i]).collect(),
@@ -1685,6 +1801,10 @@ pub(super) fn log(frames: f64) {
     if partition_on() {
         let [cross_list, safe_prefix, unsplit, applied] = PARTITIONS.each_ref().map(|n| n.swap(0, Ordering::Relaxed));
         tracing::info!(cross_list, safe_prefix, unsplit, applied, "stage9 dependency partitions");
+    }
+    if forward_on() {
+        let [attempts, candidates, accepted, fills] = FORWARD.each_ref().map(|s| s.swap(0, Ordering::Relaxed));
+        tracing::info!(attempts, candidates, accepted, fills, "stage12 forwarded constant fills");
     }
     let refusals = std::mem::take(&mut *REFUSALS.lock().unwrap_or_else(|e| e.into_inner()));
     if !refusals.is_empty() {
@@ -2413,4 +2533,40 @@ mod tests {
         eprintln!("settles for title memory under shader writes: {}", LATE_STATS[WHY_STALE].load(Ordering::Relaxed));
         assert!(done >= 20, "only {done} copies were done on the card");
     }
+}
+
+#[cfg(test)]
+mod stage12_forward_tests {
+    use super::*;
+    #[test]
+    fn full_containment_only() {
+        assert_eq!(forward_range((100,200),(300,400),310,40),Some(110));
+        assert_eq!(forward_range((100,200),(300,400),300,100),Some(100));
+        assert_eq!(forward_range((100,200),(300,400),390,11),None);
+        assert_eq!(forward_range((100,200),(300,400),299,20),None);
+        assert_eq!(forward_range((100,200),(150,250),170,20),None);
+        assert_eq!(forward_range((100,200),(300,450),310,20),None);
+        assert_eq!(forward_range((100,200),(300,400),310,0),None);
+        assert_eq!(forward_range((100,200),(300,400),usize::MAX,1),None);
+    }
+    #[test]
+    fn forwarding_preserves_relative_byte_offsets() {
+        for n in 1..=32 {
+            for offset in 0..32 {
+                let result = forward_range((100,132),(200,232),200+offset,n);
+                assert_eq!(result, (offset+n <= 32).then_some(100+offset));
+            }
+        }
+    }
+    #[test]
+    fn direct_source_can_remove_a_placed_dependency() {
+        let mut steps = [Does::Placed { dst: 1000, src: 2000, len: 256 },
+            Does::Fill { src: 1064, len: 32, asked: true, to: true }];
+        assert_eq!(plan(&steps, 2, true, &mut None), Err(BEHIND_PLACED));
+        let at = forward_range((2000,2256),(1000,1256),1064,32).unwrap();
+        steps[1] = Does::Fill { src: at, len: 32, asked: true, to: true };
+        assert_eq!(plan(&steps,2,true,&mut None), Ok(vec![(1,0)]));
+        assert!(placed_read_on_cpu(&steps,&[(2000,2256)]).is_none());
+    }
+
 }

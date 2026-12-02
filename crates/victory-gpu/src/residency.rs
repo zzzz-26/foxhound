@@ -131,6 +131,7 @@ pub(crate) fn refresh() {
         let now = crate::host::now_ms();
         if now.saturating_sub(LAST_LOG.load(Ordering::Relaxed)) >= 5_000 {
             LAST_LOG.store(now, Ordering::Relaxed);
+            log_growth();
             if let Some([budget, local, shared_budget, shared]) = crate::host::host().and_then(|h| h.video_memory()) {
                 let [windows_local, combined, mapped, refused] = crate::shadow::window_placement_stats();
                 let [refused_budget, refused_allowance, refused_driver] = crate::shadow::window_refusal_stats();
@@ -254,4 +255,99 @@ mod tests {
         assert_eq!(prefetch_limit(512 << 20, true, true, false, 0), 16 << 20);
         assert_eq!(prefetch_limit(192 << 20, false, false, false, 0), 192 << 20);
     }
+}
+
+
+use crate::memory_admission::{GrowthKind, growth_fits};
+
+pub(crate) fn unified_growth() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_GROWTH_COORDINATED"))
+}
+
+/// One snapshot and reservation ledger for optional *new* allocations. No
+/// resource-pool locks are acquired here. Never hold this mutex over driver
+/// creation or residency calls. Completed permits remain charged until the
+/// next snapshot; outstanding ones survive a snapshot conservatively.
+struct GrowthLedger {
+    sampled: Option<u64>,
+    video: Option<[u64; 4]>,
+    commit: u64,
+    pending: [u64; 2],
+    recent: [u64; 2],
+    allowed: [u64; 2],
+    denied: [u64; 2],
+    made: [u64; 2],
+    refunded: [u64; 2],
+}
+static GROWTH: std::sync::Mutex<GrowthLedger> = std::sync::Mutex::new(GrowthLedger {
+    sampled: None, video: None, commit: 0, pending: [0; 2], recent: [0; 2],
+    allowed: [0; 2], denied: [0; 2], made: [0; 2], refunded: [0; 2],
+});
+
+pub(crate) struct GrowthPermit(Option<(usize, u64)>, bool);
+impl GrowthPermit {
+    pub(crate) fn finish(mut self, made: bool) { self.1 = made; }
+    pub(crate) fn make<T>(self, create: impl FnOnce() -> Option<T>) -> Option<T> {
+        let result = create();
+        self.finish(result.is_some());
+        result
+    }
+}
+impl Drop for GrowthPermit {
+    fn drop(&mut self) {
+        if let Some((i, bytes)) = self.0.take() {
+            let mut state = GROWTH.lock().unwrap_or_else(|e| e.into_inner());
+            state.pending[i] -= bytes;
+            if self.1 {
+                // Do not rely on driver accounting immediately reflecting
+                // a successful creation. Failed and unused permits refund.
+                state.recent[i] = state.recent[i].saturating_add(bytes);
+                state.made[i] = state.made[i].saturating_add(bytes);
+            } else {
+                state.refunded[i] = state.refunded[i].saturating_add(bytes);
+            }
+        }
+    }
+}
+
+pub(crate) fn reserve_growth(kind: GrowthKind, size: u64, optional: bool) -> Option<GrowthPermit> {
+    if !optional || !unified_growth() { return Some(GrowthPermit(None, false)); }
+    let bytes = size.max(1).checked_add(65535)? & !65535;
+    let now = crate::host::coarse_ms();
+    let mut state = GROWTH.lock().unwrap_or_else(|e| e.into_inner());
+    if state.sampled.is_none_or(|t| now.saturating_sub(t) >= 32) {
+        state.video = crate::host::host_made().and_then(|h| h.video_memory());
+        state.commit = memory_status().map_or(0, |m| m.ullAvailPageFile);
+        state.sampled = Some(now);
+        state.recent = [0; 2];
+    }
+    let i = kind as usize;
+    let charged = [0,1].map(|i| state.pending[i].saturating_add(state.recent[i]));
+    // Unknown budgets do not justify a new hard refusal on unsupported hosts;
+    // the callers' original admission and allocation paths remain in force.
+    let allowed = state.video.is_none_or(|v| growth_fits(kind, bytes, v, state.commit, charged));
+    if !allowed || state.pending[i].checked_add(bytes).is_none() {
+        state.denied[i] += 1;
+        return None;
+    }
+    state.allowed[i] += 1;
+    state.pending[i] += bytes;
+    Some(GrowthPermit(Some((i, bytes)), false))
+}
+
+fn log_growth() {
+    if !unified_growth() { return; }
+    let (allowed, denied, pending, recent, made, refunded) = {
+        let mut s = GROWTH.lock().unwrap_or_else(|e| e.into_inner());
+        (std::mem::take(&mut s.allowed), std::mem::take(&mut s.denied), s.pending, s.recent,
+            std::mem::take(&mut s.made), std::mem::take(&mut s.refunded))
+    };
+    tracing::info!(local_allowed = allowed[0], local_denied = denied[0],
+        nonlocal_allowed = allowed[1], nonlocal_denied = denied[1],
+        pending_local_kib = pending[0] >> 10, pending_nonlocal_kib = pending[1] >> 10,
+        recent_local_kib = recent[0] >> 10, recent_nonlocal_kib = recent[1] >> 10,
+        made_local_kib = made[0] >> 10, made_nonlocal_kib = made[1] >> 10,
+        refunded_local_kib = refunded[0] >> 10, refunded_nonlocal_kib = refunded[1] >> 10,
+        "stage12 coordinated growth");
 }

@@ -125,7 +125,8 @@ fn fill() {
     let mut said = false;
     let mut recovering = false;
     loop {
-        if crate::residency::trim_speculative() && (crate::residency::pressured() || crate::residency::critical_commit()) {
+        let coordinated_critical = crate::residency::unified_growth() && crate::residency::commit_headroom() < (768 << 20);
+        if coordinated_critical || (crate::residency::trim_speculative() && (crate::residency::pressured() || crate::residency::critical_commit())) {
             recovering = true;
             let shared = trim_stock(&SHARED, 0);
             let card = trim_stock(&CARD, 0);
@@ -152,7 +153,7 @@ fn fill() {
             && video.is_none_or(|[budget, used, ..]| used + SIZE <= budget / 100 * 70);
         // Hysteresis: fill below 70%, discard only above 80%. Stock has never
         // been published to a list, so it can be released without GPU retirement.
-        if crate::residency::trim_speculative() && card > 0 && video.is_some_and(|[budget, used, ..]| used >= budget / 100 * 80) {
+        if (crate::residency::trim_speculative() || crate::residency::unified_growth()) && card > 0 && video.is_some_and(|[budget, used, ..]| used >= budget / 100 * 80) {
             trim_stock(&CARD, 0);
         }
         let (more_shared, more_card) = (shared < want, card < want && card_room);
@@ -177,12 +178,14 @@ fn fill() {
         }
         let mut failed = false;
         if more_shared {
-            if let Some((buffer, data)) = host.shared_buffer_now(SIZE) {
+            if let Some((buffer, data)) = crate::residency::reserve_growth(crate::memory_admission::GrowthKind::Nonlocal, SIZE, true)
+                .and_then(|growth| growth.make(|| host.shared_buffer_now(SIZE))) {
                 SHARED.lock().unwrap_or_else(|e| e.into_inner()).push(Shared(buffer, data as usize));
             } else { failed = true; }
         }
         if more_card {
-            if let Some(buffer) = host.uav_buffer(SIZE) {
+            if let Some(buffer) = crate::residency::reserve_growth(crate::memory_admission::GrowthKind::Local, SIZE, true)
+                .and_then(|growth| growth.make(|| host.uav_buffer(SIZE))) {
                 CARD.lock().unwrap_or_else(|e| e.into_inner()).push(Card(buffer));
             } else { failed = true; }
         }

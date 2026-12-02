@@ -3135,6 +3135,10 @@ struct Deferred {
     // refresh run. No proof survives another kind of deferred step.
     refresh_coverage: ByCopy<RefreshCoverage>,
     refresh_coverage_stats: [u64; 2],
+    // GPU writes omitted from the ordinary landing steps (e.g. WC_NO_BACK).
+    // Forwarding cannot assume that missing landing records mean no writes.
+    forward_unbacked: Vec<(usize, usize)>,
+    forward_unknown: bool,
     /// Ranges declared written by shaders since the list last wrote title
     /// memory (host copy, address, bytes): declaring them again would
     /// change nothing.
@@ -8921,6 +8925,19 @@ impl HostList {
             let (start, len) = shadow.span();
             Self::note_refresh(deferred, shadow, start as usize, len as usize);
         });
+    }
+
+    pub(crate) fn note_unbacked_gpu_write(&self, address: u64, len: u64) {
+        if !card_steps::forward_on() || len == 0 { return; }
+        let mut deferred = self.deferred();
+        if deferred.forward_unknown { return; }
+        let Some(end) = address.checked_add(len).and_then(|v| usize::try_from(v).ok()) else {
+            deferred.forward_unknown = true; return;
+        };
+        let Ok(start) = usize::try_from(address) else { deferred.forward_unknown = true; return; };
+        if deferred.forward_unbacked.iter().any(|&(a,b)| a <= start && end <= b) { return; }
+        if deferred.forward_unbacked.len() >= 64 { deferred.forward_unknown = true; return; }
+        deferred.forward_unbacked.push((start, end));
     }
 
     /// Shaders of the list write `[address, address + len)` of a buffer's

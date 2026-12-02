@@ -3085,6 +3085,12 @@ pub(crate) fn texture_growth_allowed(pc: bool, bytes: u64) -> bool {
     allowed
 }
 #[cfg(windows)]
+pub(crate) fn texture_growth_permit(pc: bool, bytes: u64) -> Option<crate::residency::GrowthPermit> {
+    if !texture_growth_allowed(pc, bytes) { return None; }
+    use crate::memory_admission::GrowthKind;
+    crate::residency::reserve_growth(if pc { GrowthKind::Nonlocal } else { GrowthKind::Local }, bytes, BUDGET_TEXTURE.get())
+}
+#[cfg(windows)]
 pub(crate) fn log_texture_admission() {
     use std::sync::atomic::Ordering::Relaxed;
     let [local_allowed, local_denied, pc_allowed, pc_denied] = TEXTURE_ADMISSION_STATS.each_ref().map(|s| s.swap(0, Relaxed));
@@ -3253,6 +3259,7 @@ fn host_texture_as(
         });
         return Some(t);
     }
+    let mut growth = None;
     if budgeted {
         // Pool miss: separately decide whether the exact committed size fits.
         // A heap-growth denial does not imply the smaller committed resource
@@ -3261,7 +3268,8 @@ fn host_texture_as(
         let host_desc = unsafe { *(&raw const d).cast::<D3D12_RESOURCE_DESC>() };
         let bytes = unsafe { host.device.GetResourceAllocationInfo(0, &[host_desc]) }.SizeInBytes;
         if bytes == u64::MAX { return None; }
-        if !pc && !texture_growth_allowed(false, bytes) {
+        if !pc { growth = texture_growth_permit(false, bytes); }
+        if !pc && growth.is_none() {
             if !textures_in_pc() { BUDGET_DEFERRED.set(true); return None; }
             pc = true;
             if crate::pool::on() && d.sample_count <= 1
@@ -3274,9 +3282,9 @@ fn host_texture_as(
                 }
             }
         }
-        if pc && !texture_growth_allowed(true, bytes) {
-            BUDGET_DEFERRED.set(true);
-            return None;
+        if pc {
+            growth = texture_growth_permit(true, bytes);
+            if growth.is_none() { BUDGET_DEFERRED.set(true); return None; }
         }
     }
     let heap = if pc {
@@ -3331,6 +3339,7 @@ fn host_texture_as(
         tracing::warn!(error = %e, desc = ?d, "a host texture is not resident");
         texture = None;
     }
+    if let Some(growth) = growth { growth.finish(texture.is_some()); }
     if let Some(t) = &texture {
         if pc {
             note_in_pc(&host.device, t);

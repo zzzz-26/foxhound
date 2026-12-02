@@ -68,6 +68,11 @@ pub const MEMORY_PAGES: u32 = 1 << 21;
 pub const MEMORY_READ_ONLY: u32 = 1 << 31;
 /// Dwords of the [`SLOT_FAULTS`] buffer.
 pub const MEMORY_FAULTS: u32 = 4096;
+/// Extra dwords appended to the fault UAV only with dirty-address auditing.
+/// One bit per 64 KiB title page, monotonically set for the process lifetime.
+pub const MEMORY_DIRTY_WORDS: u32 = MEMORY_PAGES / 32;
+/// Three sets of 64 sharded counters for clean candidates, mismatches, skips.
+pub const MEMORY_DIRTY_COUNTERS: u32 = 192;
 /// `RootType::Other` code of a user-data dword the host computes: the view
 /// heap slot of the memory copies' views ([`SLOT_MEMORY`]).
 pub const USER_MEMORY_BASE: u32 = 0x100;

@@ -2629,6 +2629,71 @@ void main(uint3 id : SV_GroupID, uint thread : SV_GroupIndex) {
 }
 "#;
 
+// Monotonic address bitmap: audit remains authoritative via the ordinary
+// hash. The opt-in skip is experimental; descriptor writes and aliases
+// are not fully instrumented. Never use a clean bit as a general proof.
+fn card_dirty_shader(source: &str, batch: bool) -> String {
+    use victory_shader::emit::{MEMORY_FAULTS, MEMORY_DIRTY_WORDS};
+    let old = if batch { 4 } else { 6 };
+    let counter = MEMORY_FAULTS + MEMORY_DIRTY_WORDS;
+    let output = if batch { "out_at" } else { "out_at + id.x * 4u" };
+    let source = source.replace(&format!("num32BitConstants={old},"), &format!("num32BitConstants={},", old + 2))
+        .replace("UAV(u1)\"", "UAV(u1), UAV(u2)\"")
+        .replace("};\nByteAddressBuffer now", "    uint dirty_base;\n    uint dirty_mode;\n};\nByteAddressBuffer now")
+        .replace("RWByteAddressBuffer differs : register(u1);", "RWByteAddressBuffer differs : register(u1);\nRWByteAddressBuffer dirty : register(u2);\ngroupshared uint dirty_clean;");
+    let pre = format!(r#"    if (dirty_mode != 0u && compare != 0u) {{
+        uint page = dirty_base + piece;
+        if (thread == 0u) {{
+            uint ignored;
+            dirty_clean = (dirty.Load(({MEMORY_FAULTS}u + (page >> 5u)) * 4u) & (1u << (page & 31u))) == 0u ? 1u : 0u;
+            if (dirty_clean != 0u) dirty.InterlockedAdd(({counter}u + (page & 63u)) * 4u, 1u, ignored);
+        }}
+        GroupMemoryBarrierWithGroupSync();
+        if (dirty_mode == 2u && dirty_clean != 0u) {{
+            if (thread == 0u) {{
+                uint4 h = hashes.Load4(piece * 16u);
+                uint folded = h.x ^ (h.y * 3u) ^ (h.z * 5u) ^ (h.w * 7u);
+                differs.Store({output}, folded << 1u);
+                uint ignored;
+                dirty.InterlockedAdd(({skip}u + (page & 63u)) * 4u, 1u, ignored);
+            }}
+            return;
+        }}
+    }}
+    uint lo = piece * 65536u;"#, skip=counter+128);
+    let post = format!(r#"    if (dirty_mode == 1u && compare != 0u) {{
+        if (dirty_clean != 0u && any(h != hashes.Load4(piece * 16u))) {{
+            uint ignored;
+            dirty.InterlockedAdd(({mismatch}u + ((dirty_base + piece) & 63u)) * 4u, 1u, ignored);
+        }}
+    }}
+    if (compare != 0u) {{"#, mismatch=counter+64);
+    source.replace("    uint lo = piece * 65536u;", &pre).replace("    if (compare != 0u) {", &post)
+}
+
+fn card_dirty_gate(r: &CardRange, gpu: u64) -> (u32, u32) {
+    if gpu == 0 || r.picked || !victory_shader::emit::dirty_address_audit() { return (0,0); }
+    let Some(base) = r.shadow.addressed_dirty_base() else { return (0,0); };
+    static SKIP: OnceLock<bool> = OnceLock::new();
+    (base, if *SKIP.get_or_init(|| crate::switch::on("VICTORY_DIRTY_ADDRESS_SKIP")) { 2 } else { 1 })
+}
+
+#[cfg(test)]
+#[test]
+fn stage16_dirty_compare_source() {
+    for lanes in [64,128,256] {
+        for (batch, raw) in [(false,CARD_COMPARE),(true,CARD_COMPARE_BATCH)] {
+            let raw = if lanes == 64 { raw.to_string() } else { card_hash_parallel_source(raw,lanes) };
+            let s = card_dirty_shader(&raw,batch);
+            assert!(s.contains(if batch { "num32BitConstants=6," } else { "num32BitConstants=8," }));
+            assert!(s.contains("UAV(u2)"));
+            assert!(s.contains("dirty_mode == 2u"));
+            assert!(s.contains("dirty_mode == 1u"));
+            assert!(s.contains(if batch { "differs.Store(out_at, folded << 1u)" } else { "differs.Store(out_at + id.x * 4u, folded << 1u)" }));
+        }
+    }
+}
+
 /// The hash [`CARD_COMPARE`] gives of a piece with its flag.
 #[cfg(test)]
 pub(crate) fn piece_hash(bytes: &[u8]) -> u32 {
@@ -2647,16 +2712,16 @@ pub(crate) fn piece_hash_tree(bytes: &[u8]) -> u32 {
 /// # Safety
 /// The list is open with the compare's root signature, pipeline and buffers
 /// set, and the pieces lie in the buffer.
-unsafe fn card_pass(list: &ID3D12GraphicsCommandList, span: &crate::shadow::CardSpan, size: u32, at: u32, mode: u32) {
+unsafe fn card_pass(list: &ID3D12GraphicsCommandList, span: &crate::shadow::CardSpan, size: u32, at: u32, mode: u32, gate: (u32,u32)) {
     CARD_DISPATCH_PIECES[mode.min(2) as usize].fetch_add(u64::from(span.pieces),Ordering::Relaxed);
     const MOST: u32 = D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION;
     let mut done = 0;
     while done < span.pieces {
         let n = (span.pieces - done).min(MOST);
-        let constants = [span.first + done, span.skew, size, n, (at + done) * 4, mode];
+        let constants = [span.first + done, span.skew, size, n, (at + done) * 4, mode, gate.0, gate.1];
         // SAFETY: the caller's.
         unsafe {
-            list.SetComputeRoot32BitConstants(0, 6, constants.as_ptr().cast(), 0);
+            list.SetComputeRoot32BitConstants(0, if victory_shader::emit::dirty_address_audit() { 8 } else { 6 }, constants.as_ptr().cast(), 0);
             list.Dispatch(n, 1, 1);
         }
         done += n;
@@ -2891,6 +2956,7 @@ unsafe fn card_batch_pass(
     first_job: u32,
     count: u32,
     mode: u32,
+    gate: (u32,u32),
 ) -> u64 {
     const MOST: u32 = D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION;
     let mut done = 0u32;
@@ -2898,10 +2964,10 @@ unsafe fn card_batch_pass(
     CARD_DISPATCH_PIECES[mode.min(2) as usize].fetch_add(u64::from(count),Ordering::Relaxed);
     while done < count {
         let n = (count - done).min(MOST);
-        let constants = [skew, size, (first_job + done) * 8, mode];
+        let constants = [skew, size, (first_job + done) * 8, mode, gate.0, gate.1];
         // SAFETY: the caller's.
         unsafe {
-            list.SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
+            list.SetComputeRoot32BitConstants(0, if victory_shader::emit::dirty_address_audit() { 6 } else { 4 }, constants.as_ptr().cast(), 0);
             list.Dispatch(n, 1, 1);
         }
         done += n;
@@ -2920,6 +2986,36 @@ unsafe fn card_batch_pass(
 /// Run 102 sent up 514 ranges a frame: 514 such passes. The same pieces are hashed either way;
 /// a piece hashed when it need not be, or not hashed when it should, costs
 /// a fetch that finds nothing and loses no shader write.
+fn lazy_card_hashes() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_CARD_HASH_LAZY")) && !crate::picked::on()
+}
+static LAZY_HASH: [AtomicU64;2] = [const {AtomicU64::new(0)};2];
+fn hash_census_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_CARD_HASH_CENSUS"))
+}
+static HASH_CENSUS: Mutex<std::collections::BTreeMap<(u64,u64),u64>> = Mutex::new(std::collections::BTreeMap::new());
+fn hash_census(ranges: &[CardRange]) {
+    if !hash_census_on() { return; }
+    let mut census = HASH_CENSUS.lock().unwrap_or_else(|e|e.into_inner());
+    for r in ranges {
+        if let Some((span,_)) = r.job() {
+            let key = r.shadow.span();
+            if census.len() < 4096 || census.contains_key(&key) {
+                *census.entry(key).or_default() += u64::from(span.pieces);
+            }
+        }
+    }
+}
+fn log_hash_census(frames:f64) {
+    if !hash_census_on() { return; }
+    let mut entries: Vec<_> = std::mem::take(&mut *HASH_CENSUS.lock().unwrap_or_else(|e|e.into_inner())).into_iter().collect();
+    entries.sort_unstable_by_key(|e|std::cmp::Reverse(e.1));
+    for ((address,len),jobs) in entries.into_iter().take(8) {
+        tracing::info!(address=format_args!("{address:#x}"),length_mib=len as f64/1048576.0,jobs_per_frame=jobs as f64/frames,logical_mib_per_frame=jobs as f64/16.0/frames,"stage16 hot hash backing");
+    }
+}
 fn rehash_runs() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_CARD_REHASH_RUNS").is_some_and(|v| v == "1"))
@@ -5531,9 +5627,12 @@ impl Host {
         let fast = crate::switch::on("VICTORY_CARD_HASH_FAST");
         let tree = card_hash_tree();
         let lanes = card_hash_lanes();
-        let source = |s: &str| if lanes == 64 { card_hash_source(s, fast, tree) } else { card_hash_parallel_source(s, lanes) };
-        let code = compile(&source(CARD_COMPARE), windows::core::s!("card compare"))?;
-        let batch_code = compile(&source(CARD_COMPARE_BATCH), windows::core::s!("card compare batch"))?;
+        let source = |s: &str, batch: bool| {
+            let raw = if lanes == 64 { card_hash_source(s, fast, tree) } else { card_hash_parallel_source(s, lanes) };
+            if victory_shader::emit::dirty_address_audit() { card_dirty_shader(&raw, batch) } else { raw }
+        };
+        let code = compile(&source(CARD_COMPARE,false), windows::core::s!("card compare"))?;
+        let batch_code = compile(&source(CARD_COMPARE_BATCH,true), windows::core::s!("card compare batch"))?;
         tracing::info!(fast, tree, lanes, "card hash variant (VICTORY_CARD_HASH_FAST / VICTORY_CARD_HASH_TREE / VICTORY_CARD_HASH_LANES)");
         let list = || self.make_prelude().ok_or_else(windows::core::Error::empty);
         // A megabyte of results: 262,144 pieces, 16 GB of declared ranges
@@ -5664,6 +5763,15 @@ impl Host {
                 }
             }
         }
+        if lazy_card_hashes() {
+            // Extra entries have no upload bytes. They provide a place in
+            // the ordered sync list for newly requested hash baselines.
+            for (shadow, ranges) in &declared {
+                if shadow.card_hash_needs_baseline(ranges) && !dirty.iter().any(|(s,_)| Arc::ptr_eq(s,shadow)) {
+                    dirty.push((shadow.clone(),Vec::new()));
+                }
+            }
+        }
         // The bytes as they are now, whatever later submissions put there.
         let taking = crate::timeline::span("copies in the card's memory: taken");
         let own = if send::own() { send::take(self, &dirty) } else { None };
@@ -5695,6 +5803,8 @@ impl Host {
         let work = work.as_mut()?;
         let mut used: Vec<(bool, Prelude)> = Vec::new();
         let mut looks = None;
+        let dirty_gpu = crate::memory::dirty_gpu();
+        let audit = victory_shader::emit::dirty_address_audit();
         if !dirty.is_empty() {
             let Some(sync) = work.sync.pop().or_else(|| self.make_prelude()) else {
                 fail(format_args!("no host list to bring host copies in the card's memory up to date"));
@@ -5755,7 +5865,7 @@ impl Host {
                     let jobs_cap = (work.jobs.2 / 8) as u32;
                     for (shadow, ranges) in &dirty {
                         let is_whole = whole.iter().any(|s| Arc::ptr_eq(s, shadow));
-                        if !is_whole && ranges.is_empty() {
+                        if !lazy_card_hashes() && !is_whole && ranges.is_empty() {
                             continue;
                         }
                         let (Some(before_gpu), size) = (shadow.card_before_gpu(), shadow.card_hash_size()) else {
@@ -5768,7 +5878,16 @@ impl Host {
                         // compare after the lists hashes the declared
                         // pieces and flags those whose hash is another.
                         let joins = rehash_runs() || own.is_some();
-                        let (runs, sorted) = if is_whole {
+                        let (runs, sorted) = if lazy_card_hashes() {
+                            let requested = declared.iter().find(|(s,_)| Arc::ptr_eq(s,shadow)).map_or(&[][..],|(_,r)|r.as_slice());
+                            let runs = shadow.lazy_hash_runs(requested,ranges);
+                            let original = if is_whole { u64::from(shadow.card_run(0,usize::MAX).pieces) }
+                                else { crate::shadow::joined_piece_runs(ranges.iter().map(|&(a,b)|shadow.card_run(a,b)).collect()).iter().map(|r|u64::from(r.pieces)).sum() };
+                            let actual:u64 = runs.iter().map(|r|u64::from(r.pieces)).sum();
+                            LAZY_HASH[0].fetch_add(original.saturating_sub(actual),Ordering::Relaxed);
+                            LAZY_HASH[1].fetch_add(actual.saturating_sub(original),Ordering::Relaxed);
+                            (runs,true)
+                        } else if is_whole {
                             (vec![shadow.card_run(0, usize::MAX)], true)
                         } else {
                             // (In order: the next of the same piece, of the
@@ -5816,6 +5935,7 @@ impl Host {
                                 list.SetPipelineState(&work.batch_pso);
                                 list.SetComputeRootShaderResourceView(2, jobs_gpu);
                                 list.SetComputeRootUnorderedAccessView(4, differs_gpu);
+                                if audit { list.SetComputeRootUnorderedAccessView(5, if dirty_gpu != 0 { dirty_gpu } else { differs_gpu }); }
                                 bound_batch = Some(true);
                             }
                             list.SetComputeRootShaderResourceView(1, shadow.buffer_gpu());
@@ -5829,20 +5949,21 @@ impl Host {
                                 }
                             }
                             work.jobs_taken = first_job + total_pieces;
-                            let dispatches = card_batch_pass(list, runs[0].skew, size as u32, first_job, total_pieces, 0);
+                            let dispatches = card_batch_pass(list, runs[0].skew, size as u32, first_job, total_pieces, 0, (0,0));
                             CARD_PASSES[0].fetch_add(dispatches, Ordering::Relaxed);
                         } else {
                             if bound_batch != Some(false) {
                                 list.SetComputeRootSignature(&work.root);
                                 list.SetPipelineState(&work.pso);
                                 list.SetComputeRootUnorderedAccessView(3, differs_gpu);
+                                if audit { list.SetComputeRootUnorderedAccessView(4, if dirty_gpu != 0 { dirty_gpu } else { differs_gpu }); }
                                 bound_batch = Some(false);
                             }
                             list.SetComputeRootShaderResourceView(1, shadow.buffer_gpu());
                             list.SetComputeRootUnorderedAccessView(2, before_gpu);
                             CARD_PASSES[0].fetch_add(runs.len() as u64, Ordering::Relaxed);
                             for run in runs {
-                                card_pass(list, &run, size as u32, 0, 0);
+                                card_pass(list, &run, size as u32, 0, 0, (0,0));
                             }
                         }
                     }
@@ -5927,6 +6048,7 @@ impl Host {
         }
         work.taken = at;
         if saved != 0 { CARD_SHARED_PIECES.fetch_add(saved, Ordering::Relaxed); }
+        hash_census(&plan.ranges);
         if plan.ranges.iter().any(|r| r.job().is_some()) {
             let Some(check) = work.check.pop().or_else(|| self.make_prelude()) else {
                 fail(format_args!("no host list for the compare of host copies in the card's memory"));
@@ -5966,6 +6088,7 @@ impl Host {
                             skew: u32,
                             size: u32,
                             mode: u32,
+                            gate: (u32,u32),
                         }
                         let mut groups: Vec<(BatchKey, u64, Vec<usize>)> = Vec::new();
                         for (idx, r) in plan.ranges.iter().enumerate() {
@@ -5982,6 +6105,7 @@ impl Host {
                                 skew: span.skew,
                                 size: size as u32,
                                 mode,
+                                gate: card_dirty_gate(r,dirty_gpu),
                             };
                             if let Some((_, pieces, indices)) = groups.iter_mut().find(|(k, _, _)| *k == key) {
                                 *pieces += u64::from(span.pieces);
@@ -6005,6 +6129,7 @@ impl Host {
                                     list.SetPipelineState(&work.batch_pso);
                                     list.SetComputeRootShaderResourceView(2, jobs_gpu);
                                     list.SetComputeRootUnorderedAccessView(4, differs_gpu);
+                                    if audit { list.SetComputeRootUnorderedAccessView(5, if dirty_gpu != 0 { dirty_gpu } else { differs_gpu }); }
                                     bound_batch = Some(true);
                                     last_bound = (0, 0);
                                 }
@@ -6024,13 +6149,14 @@ impl Host {
                                 }
                                 work.jobs_taken = first_job + total_pieces;
                                 let dispatches =
-                                    card_batch_pass(list, key.skew, key.size, first_job, total_pieces, key.mode);
+                                    card_batch_pass(list, key.skew, key.size, first_job, total_pieces, key.mode, key.gate);
                                 CARD_PASSES[2].fetch_add(dispatches, Ordering::Relaxed);
                             } else {
                                 if bound_batch != Some(false) {
                                     list.SetComputeRootSignature(&work.root);
                                     list.SetPipelineState(&work.pso);
                                     list.SetComputeRootUnorderedAccessView(3, differs_gpu);
+                                    if audit { list.SetComputeRootUnorderedAccessView(4, if dirty_gpu != 0 { dirty_gpu } else { differs_gpu }); }
                                     bound_batch = Some(false);
                                     last_bound = (0, 0);
                                 }
@@ -6041,7 +6167,7 @@ impl Host {
                                 }
                                 for idx in indices {
                                     let (span, at) = plan.ranges[idx].job().expect("compare job");
-                                    card_pass(list, &span, key.size, at, key.mode);
+                                    card_pass(list, &span, key.size, at, key.mode, key.gate);
                                     CARD_PASSES[2].fetch_add(1, Ordering::Relaxed);
                                 }
                             }
@@ -6050,6 +6176,7 @@ impl Host {
                         list.SetComputeRootSignature(&work.root);
                         list.SetPipelineState(&work.pso);
                         list.SetComputeRootUnorderedAccessView(3, differs_gpu);
+                        if audit { list.SetComputeRootUnorderedAccessView(4, if dirty_gpu != 0 { dirty_gpu } else { differs_gpu }); }
                         let mut last_bound = (0u64, 0u64);
                         for r in &plan.ranges {
                             let Some((span, at)) = r.job() else { continue; };
@@ -6062,7 +6189,7 @@ impl Host {
                                 list.SetComputeRootUnorderedAccessView(2, before_gpu);
                                 last_bound = (buf_gpu, before_gpu);
                             }
-                            card_pass(list, &span, size as u32, at, if flown && !r.picked { 2 } else { 1 });
+                            card_pass(list, &span, size as u32, at, if flown && !r.picked { 2 } else { 1 }, card_dirty_gate(r,dirty_gpu));
                             CARD_PASSES[2].fetch_add(1, Ordering::Relaxed);
                         }
                     }
@@ -11597,6 +11724,11 @@ impl Meter {
                 tracing::info!(lanes=card_hash_lanes(),rehash_jobs,compare_jobs,compare_store_jobs,
                     logical_mib_per_frame=(rehash_jobs+compare_jobs+compare_store_jobs)/16.0,"stage15 actual GPU hash work");
             }
+            if lazy_card_hashes() {
+                let [avoided,added] = LAZY_HASH.each_ref().map(|n|n.swap(0,Ordering::Relaxed));
+                tracing::info!(avoided,added, "stage16 lazy baseline hash jobs");
+            }
+            log_hash_census(frames);
             let wc_left = crate::shadow::WC_LEFT.swap(0, Ordering::Relaxed) as f64 / 1e6 / frames;
             let shared = CARD_SHARED_PIECES.swap(0, Ordering::Relaxed) as f64 / frames;
             if shared > 0.0 { tracing::info!("card compare shared {shared:.0} pieces per frame (VICTORY_CARD_SHARE_PIECES)"); }

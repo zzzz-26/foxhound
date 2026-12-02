@@ -992,6 +992,9 @@ extern "system" fn present(
                 let [integer_chains, comparisons_reused, linear_reads_reused] = victory_shader::emit::stage15_opt_stats();
                 tracing::info!(integer_chains,comparisons_reused,linear_reads_reused,"stage15 translated shader optimization totals");
             }
+            if victory_shader::emit::shader_opt() & 512 != 0 {
+                tracing::info!(strength_reduced=victory_shader::emit::stage16_opt_stats(),"stage16 shader strength reduction");
+            }
             // `VICTORY_EARLY_DEPTH`: what became of the console's early depth
             // test in the pixel programs translated so far.
             let [given, off, exports] = victory_shader::emit::early_depth_counts();

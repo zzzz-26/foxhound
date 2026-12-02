@@ -91,6 +91,9 @@ pub(crate) struct Shadow {
     unsized_asks: AtomicU64,
     /// Whether shaders were ever declared to write it.
     written: std::sync::atomic::AtomicBool,
+    // Lifetime write provenance for the addressed-store bitmap. 0 none,
+    // 1 addressed only, 2 ordinary/unknown; never goes backwards.
+    addressed_writes: AtomicU8,
     /// A number no other copy has had. Its address is no name for a copy:
     /// one let go and another made may share it.
     id: u64,
@@ -134,6 +137,8 @@ struct Card {
     before: std::sync::OnceLock<(ID3D12Resource, u64)>,
     /// Serializes one-time creation of `before` in [`Shadow::card_make_before`].
     before_lock: Mutex<()>,
+    // Queue-ordered hashes whose baseline has actually been requested.
+    hash_known: Mutex<Vec<bool>>,
     /// Offsets of the copy whose bytes changed on the CPU's side and have
     /// not gone to the card's side yet.
     dirty: Mutex<Vec<(usize, usize)>>,
@@ -1008,6 +1013,38 @@ pub(crate) fn joined_piece_runs(mut runs: Vec<CardSpan>) -> Vec<CardSpan> {
         }
     }
     out
+}
+
+// Every newly declared piece gets its pre-submission baseline, and every
+// upload into an already-initialized piece updates it. Never compare an
+// uninitialized hash. Merge overlapping work even if it came from both.
+fn lazy_hash_selection(known: &mut [bool], requested: &[CardSpan], uploads: &[CardSpan]) -> Vec<CardSpan> {
+    let mut runs = Vec::new();
+    for (wanted, spans) in [(true,requested),(false,uploads)] {
+        for span in spans {
+            let mut first = None;
+            let end = (span.first + span.pieces).min(known.len() as u32);
+            for p in span.first..end {
+                let k = &mut known[p as usize];
+                let hash = if wanted { let new = !*k; *k = true; new } else { *k };
+                if hash { first.get_or_insert(p); }
+                else if let Some(a) = first.take() { runs.push(CardSpan { first:a,pieces:p-a,..*span }); }
+            }
+            if let Some(a) = first { runs.push(CardSpan { first:a,pieces:end-a,..*span }); }
+        }
+    }
+    joined_piece_runs(runs)
+}
+
+#[test]
+fn stage16_lazy_baselines() {
+    let span = |first,pieces| CardSpan { first,pieces,from:first*65536,to:(first+pieces)*65536,skew:0 };
+    let mut known = [false,true,false,false,false];
+    let runs = lazy_hash_selection(&mut known,&[span(2,2)],&[span(0,3)]);
+    let pieces: Vec<_> = runs.iter().flat_map(|r| r.first..r.first+r.pieces).collect();
+    assert_eq!(pieces,vec![1,2,3]);
+    assert_eq!(known,[false,true,true,true,false]);
+    assert!(lazy_hash_selection(&mut known,&[span(2,2)],&[]).is_empty());
 }
 
 /// A declared range of a copy in the card's memory, as the compare on the
@@ -4072,6 +4109,7 @@ impl Shadow {
             asked: [AtomicU64::new(u64::MAX), AtomicU64::new(0)],
             unsized_asks: AtomicU64::new(0),
             written: Default::default(),
+            addressed_writes: AtomicU8::new(0),
             id: {
                 static NEXT: AtomicU64 = AtomicU64::new(1);
                 NEXT.fetch_add(1, Ordering::Relaxed)
@@ -4104,6 +4142,19 @@ impl Shadow {
     /// before the submission (a copy per declared range and submission);
     /// a GPU-side dirty mask would save that if big ranges make it slow.
     pub(crate) fn gpu_writes(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
+        self.addressed_writes.store(2,Ordering::Relaxed);
+        self.gpu_writes_inner(list,address,len);
+    }
+    pub(crate) fn gpu_writes_addressed(self:&Arc<Self>,list:&HostList,address:u64,len:u64) {
+        self.addressed_writes.fetch_max(1,Ordering::Relaxed);
+        self.gpu_writes_inner(list,address,len);
+    }
+    pub(crate) fn addressed_dirty_base(&self) -> Option<u32> {
+        if self.addressed_writes.load(Ordering::Acquire)!=1 || self.changes_only.load(Ordering::Relaxed)
+            || crate::picked::on() || self.start.checked_add(self.len)? > (1u64<<37) { return None; }
+        Some((self.start>>16) as u32)
+    }
+    fn gpu_writes_inner(self:&Arc<Self>,list:&HostList,address:u64,len:u64) {
         // In place the shaders write title memory itself: no snapshot, no
         // compare, nothing to copy back, and no wait on its account.
         // shortcut: another host copy of the same bytes (a title buffer
@@ -5477,6 +5528,29 @@ impl Shadow {
         self.card.as_ref()?.before.get().map(|&(_, gpu)| gpu)
     }
 
+    /// Queue-ordered selective initialization and update of hash baselines.
+    /// A page's first declared write needs a baseline, but pages that never
+    /// have declared writes need none. Subsequent uploads update only known
+    /// baselines. No picked-write discovery may use this policy.
+    pub(crate) fn card_hash_needs_baseline(&self, ranges:&[(usize,usize)]) -> bool {
+        let Some(card) = &self.card else { return false; };
+        if card.before.get().is_none() { return false; }
+        let known = card.hash_known.lock().unwrap_or_else(|e|e.into_inner());
+        ranges.iter().filter_map(|&(a,b)|self.card_span(a,b)).any(|r|
+            known.get(r.first as usize..(r.first+r.pieces) as usize).is_none_or(|p|p.iter().any(|b| !*b)))
+    }
+    pub(crate) fn lazy_hash_runs(&self, requested: &[(usize,usize)], uploads: &[(usize,usize)]) -> Vec<CardSpan> {
+        let Some(card) = &self.card else { return Vec::new(); };
+        if card.before.get().is_none() { return Vec::new(); }
+        let whole = self.card_run(0, usize::MAX);
+        let mut known = card.hash_known.lock().unwrap_or_else(|e|e.into_inner());
+        known.resize(whole.pieces as usize,false);
+        let requested = joined_piece_runs(requested.iter().filter_map(|&(a,b)|self.card_span(a,b)).collect());
+        let uploads = joined_piece_runs(uploads.iter().filter(|&&(a,b)| a<b).map(|&(a,b)|self.card_run(a,b)).collect());
+        let runs = lazy_hash_selection(&mut known, &requested, &uploads);
+        runs
+    }
+
     /// Shader writes are declared for a copy in the card's memory: makes
     /// its "before" twin with `make` (bytes to buffer) if it has none.
     /// Whether one was made now: the caller fills it, whole, from the
@@ -5715,6 +5789,7 @@ impl Shadow {
                 staging: none(),
                 before: std::sync::OnceLock::new(),
                 before_lock: Mutex::new(()),
+                hash_known: Mutex::default(),
                 dirty: Mutex::default(),
                 sent: Mutex::default(),
                 touched: Default::default(),
@@ -5880,6 +5955,7 @@ mod land_tests {
             staging: buffer,
             before: std::sync::OnceLock::new(),
             before_lock: Mutex::new(()),
+            hash_known: Mutex::default(),
             dirty: Mutex::default(),
             sent: Mutex::default(),
                 touched: Default::default(),
@@ -6074,7 +6150,8 @@ fn registered_reclaim_on() -> bool {
 
 // Free unused read-only copies, not the title's buffer registration. They
 // are lazily materialized on the next lookup. Written, GPU-authoritative,
-// mapped, in-place, and two-sided buffers must not lose their contents.
+// mapped and in-place buffers must not lose their contents. With the
+// expanded policy, never-written two-sided copies may also be retired.
 // Only run under pressure; bound each sweep and continue from the last key.
 fn reclaim_registered() {
     if !registered_reclaim_on() || !crate::residency::pressured() { return; }
@@ -6086,6 +6163,10 @@ fn reclaim_registered() {
     let mut bytes = 0u64;
     let mut checked = 0usize;
     let mut last = None;
+    let mut refused = [0usize; 7];
+    let mut two_sided = 0usize;
+    static EXPANDED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let expanded = *EXPANDED.get_or_init(|| crate::switch::on("VICTORY_REGISTERED_RECLAIM_EXPANDED"));
     {
         // Invalidates the weak thread-local answers before checking the
         // strong counts. An in-flight lookup either holds a reference or
@@ -6096,15 +6177,30 @@ fn reclaim_registered() {
         for (&key, entry) in map.range_mut((first,Unbounded)).take(SCAN) {
             checked += 1;
             last = Some(key);
-            let Some(s) = entry.shadow.as_ref() else { continue; };
-            if s.window || s.place.is_some() || s.mapped || s.card.is_some()
-                || s.written() || s.changes_only.load(Ordering::Relaxed)
-                || s.has_pending.load(Ordering::Acquire) || Arc::strong_count(s) != 1
-                || !crate::host::long_ago(s.used.load(Ordering::Relaxed),10_000,8)
-                || crate::host::references(&s.buffer) != 1 { continue; }
-            let size = s.len.next_multiple_of(1 << 16);
+            let Some(s) = entry.shadow.as_ref() else { refused[0]+=1; continue; };
+            if s.window || s.place.is_some() || s.mapped || s.changes_only.load(Ordering::Relaxed) {
+                refused[1]+=1; continue;
+            }
+            if s.written() || s.has_pending.load(Ordering::Acquire) { refused[2]+=1; continue; }
+            if !crate::host::long_ago(s.used.load(Ordering::Relaxed),if expanded { 4000 } else { 10_000 },8) {
+                refused[3]+=1; continue;
+            }
+            if Arc::strong_count(s) != 1 { refused[4]+=1; continue; }
+            if crate::host::references(&s.buffer) != 1 { refused[5]+=1; continue; }
+            if let Some(card) = &s.card {
+                // Two-sided backing can be remade only if there are no
+                // known writes, no hash history, no queued sends, and no
+                // other references. Do not interfere with picked writes.
+                if !expanded || crate::picked::on() || card.before.get().is_some()
+                    || card.touched.load(Ordering::Acquire)
+                    || !card.dirty.lock().unwrap_or_else(|e|e.into_inner()).is_empty()
+                    || !card.sent.lock().unwrap_or_else(|e|e.into_inner()).0.is_empty()
+                    || crate::host::references(&card.staging) != 1 { refused[6]+=1; continue; }
+            }
+            let size = s.len.next_multiple_of(1 << 16).saturating_mul(if s.card.is_some() {2} else {1});
             if size > LIMIT.saturating_sub(bytes) { continue; }
             bytes += size;
+            two_sided += usize::from(s.card.is_some());
             gone.push(entry.shadow.take().expect("checked"));
             if bytes >= LIMIT { break; }
         }
@@ -6113,6 +6209,7 @@ fn reclaim_registered() {
     drop(cursor);
     if checked != 0 {
         tracing::info!(checked, reclaimed=gone.len(), logical_mib=bytes>>20, "stage15 idle registered shadows");
+        if expanded { tracing::info!(two_sided, empty=refused[0],kind=refused[1],written_or_pending=refused[2],recent=refused[3],arc_held=refused[4],com_held=refused[5],card_held=refused[6],"stage16 registered shadow census"); }
     }
     for s in gone { crate::host::retire(s); }
 }
@@ -6399,6 +6496,7 @@ fn lookup(address: u64, len: u64, any: bool, bounded: Option<(u64, u64)>) -> Opt
                     staging: buffer,
                     before: std::sync::OnceLock::new(),
                     before_lock: Mutex::new(()),
+                    hash_known: Mutex::default(),
                     dirty: Mutex::default(),
                     sent: Mutex::default(),
                 touched: Default::default(),
@@ -6659,6 +6757,7 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
         staging,
         before: std::sync::OnceLock::new(),
         before_lock: Mutex::new(()),
+        hash_known: Mutex::default(),
         dirty: Mutex::default(),
         sent: Mutex::default(),
         touched: Default::default(),
@@ -6919,6 +7018,7 @@ fn loose_named(address: u64, end: u64, unsized_ask: bool, any: bool, root_grid: 
                 staging: buffer,
                 before: std::sync::OnceLock::new(),
                 before_lock: Mutex::new(()),
+                hash_known: Mutex::default(),
                 dirty: Mutex::default(),
                 sent: Mutex::default(),
                 touched: Default::default(),

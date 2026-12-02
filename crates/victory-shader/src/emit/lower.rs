@@ -3547,6 +3547,40 @@ impl<'a> Lower<'a> {
             &[faults, place, iu, page, iu, iu, iu, mask, align],
         );
         self.end_guarded(noting, &[]);
+        if store && super::dirty_address_audit() {
+            // All addressed stores/atomics pass here before the actual
+            // operation. Only mapped writable pages count. Atomic OR makes
+            // the bitmap monotonic even when many lanes write one page.
+            let c = self.cur;
+            let mut valid = self.s.m.cmp(c,pred::SGT,number,zero);
+            if let Some(g)=guard { valid=self.s.m.bin(c,Bin::And,valid,g); }
+            let scope=self.begin_guarded(Some(valid));
+            let mark=|l:&mut Self,p:V| {
+                let c=l.cur;
+                let (five,mask31,base,two,one,or)=(l.s.m.i32(5),l.s.m.i32(31),l.s.m.i32(MEMORY_FAULTS),l.s.m.i32(2),l.s.m.i32(1),l.s.m.i32(2));
+                let word=l.s.m.bin(c,Bin::LShr,p,five);
+                let word=l.s.m.bin(c,Bin::Add,word,base);
+                let byte=l.s.m.bin(c,Bin::Shl,word,two);
+                let bit=l.s.m.bin(c,Bin::And,p,mask31);
+                let bit=l.s.m.bin(c,Bin::Shl,one,bit);
+                l.s.op(c,"atomicBinOp.i32",Attr::NoUnwind,i32t,78,&[faults,or,byte,iu,iu,bit]);
+            };
+            mark(self,page);
+            // At most 16 bytes in the supported addressed store forms;
+            // conservatively mark the next page at the boundary. The last
+            // directory slot is a sentinel and cannot go out of the UAV.
+            let c=self.cur;
+            let (within,edge,one,last)=(self.s.m.i32(65535),self.s.m.i32(65520),self.s.m.i32(1),self.s.m.i32(MEMORY_PAGES-1));
+            let within=self.s.m.bin(c,Bin::And,lo,within);
+            let edge=self.s.m.cmp(c,pred::IUGE,within,edge);
+            let room=self.s.m.cmp(c,pred::IULT,page,last);
+            let edge=self.s.m.bin(c,Bin::And,edge,room);
+            let next=self.s.m.bin(c,Bin::Add,page,one);
+            let cross=self.begin_guarded(Some(edge));
+            mark(self,next);
+            self.end_guarded(cross,&[]);
+            self.end_guarded(scope,&[]);
+        }
         let c = self.cur;
         self.page_there = Some(self.s.m.cmp(c, pred::NE, copy, zero));
         let copy = if store {

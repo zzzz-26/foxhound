@@ -3874,6 +3874,9 @@ impl HostHeap {
         }
         let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
         let mut total_given = 0u32;
+        static RELEASE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let release = *RELEASE.get_or_init(|| crate::switch::on("VICTORY_DYNAMIC_SLOT_RETIRE"));
+        let mut retired = Vec::new();
         for &(first, n) in ranges {
             let Some(at) = first.checked_sub(self.count) else {
                 continue;
@@ -3881,6 +3884,18 @@ impl HostHeap {
             let end = (at + n).min(self.dynamic) as usize;
             if let Some(slots) = guard.1.get_mut(at as usize..end) {
                 total_given += slots.iter().filter(|taken| **taken).count() as u32;
+                if release {
+                    // Clear only ownership of actually leased slots, before
+                    // publishing them free. Their descriptor bytes will be
+                    // replaced by the next owner. Keep the normal fence lag.
+                    for (i, taken) in slots.iter().enumerate() {
+                        if *taken {
+                            if let Some(old) = self.replace_kept(first + i as u32, None) {
+                                retired.push(old);
+                            }
+                        }
+                    }
+                }
                 slots.fill(false);
             }
         }
@@ -3888,6 +3903,8 @@ impl HostHeap {
             self.free.fetch_add(total_given, std::sync::atomic::Ordering::Relaxed);
             self.too_long.store(u32::MAX, std::sync::atomic::Ordering::Relaxed);
         }
+        drop(guard);
+        crate::host::retire_resources(retired);
     }
 
     /// As [`HostHeap::make_at`], deferring any replaced COM resource retirement

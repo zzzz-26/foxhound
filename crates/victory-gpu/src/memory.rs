@@ -69,7 +69,9 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use victory_shader::emit::{MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY};
+use victory_shader::emit::{MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, MEMORY_DIRTY_WORDS, MEMORY_DIRTY_COUNTERS};
+static DIRTY_GPU: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub(crate) fn dirty_gpu() -> u64 { DIRTY_GPU.load(std::sync::atomic::Ordering::Acquire) }
 use windows::Win32::Graphics::Direct3D12::*;
 
 use crate::descriptor::host::HostHeap;
@@ -237,7 +239,9 @@ impl Memory {
         let host = host()?;
         let bytes = u64::from(MEMORY_PAGES) * 8;
         // Allocate faults first so a failure cannot strand the directory.
-        let (faults, data) = host.shared_buffer(u64::from(MEMORY_FAULTS) * 4)?;
+        let audit = victory_shader::emit::dirty_address_audit();
+        let words = MEMORY_FAULTS + if audit {MEMORY_DIRTY_WORDS + MEMORY_DIRTY_COUNTERS} else {0};
+        let (faults, data) = host.shared_buffer(u64::from(words) * 4)?;
         // Zeroed, and watched for writes as the title's memory is.
         let entries = crate::upload::reserve(bytes as usize)?;
         let Some(directory) = crate::shadow::by_address(entries as u64, bytes) else {
@@ -247,9 +251,13 @@ impl Memory {
         crate::host::name(&directory.buffer, || "title memory by address: directory".into());
         crate::host::name(&faults, || "title memory by address: faults".into());
         // SAFETY: a fresh mapping of at least that many bytes.
-        unsafe { std::ptr::write_bytes(data, 0, MEMORY_FAULTS as usize * 4) };
+        unsafe { std::ptr::write_bytes(data, 0, words as usize * 4) };
         // SAFETY: a live buffer.
         let gpu = unsafe { faults.GetGPUVirtualAddress() };
+        if audit {
+            DIRTY_GPU.store(gpu,std::sync::atomic::Ordering::Release);
+            tracing::info!(bitmap_kib=MEMORY_DIRTY_WORDS*4/1024,"stage16 addressed dirty bitmap enabled");
+        }
         tracing::info!("title memory by address: a shader reads or writes through raw addresses");
         Some(Memory {
             directory: (entries as *mut u32, directory),
@@ -762,7 +770,7 @@ impl Memory {
                 && !self.pages.contains_key(&page)
             {
                 self.copies[k].refresh(list, at, n);
-                self.copies[k].gpu_writes(list, at, n);
+                self.copies[k].gpu_writes_addressed(list, at, n);
                 self.stats.back += 1;
             }
             at += n;
@@ -790,6 +798,21 @@ impl Memory {
         }
         let frames = self.frame.wrapping_sub(frame).max(1) as f64;
         let s = std::mem::take(&mut self.stats);
+        if victory_shader::emit::dirty_address_audit() {
+            // Monotonic diagnostics only: CPU samples may lag the GPU, and
+            // are never used to decide whether a hash or landing is needed.
+            let mut pages=0u64;
+            let mut counters=[0u64;3];
+            unsafe {
+                let base=self.faults.1.add(MEMORY_FAULTS as usize);
+                for i in 0..MEMORY_DIRTY_WORDS as usize { pages+=u64::from(base.add(i).read_volatile().count_ones()); }
+                for (i,n) in counters.iter_mut().enumerate() {
+                    for j in 0..64 { *n+=u64::from(base.add(MEMORY_DIRTY_WORDS as usize+i*64+j).read_volatile()); }
+                }
+            }
+            let [clean,mismatched,skipped]=counters;
+            tracing::info!(pages_ever_written=pages,clean,mismatched,skipped,"stage16 addressed dirty audit (cumulative, asynchronous)");
+        }
         tracing::info!(
             "title memory by address: {} pages ({} MB) in {} arenas, {} copies in all; per frame {:.0} dispatches that read, {:.0} that build, \
              {:.1} pages that had no copy, {:.1} pages turned down, {:.1} results brought back; {:.0} pages looked at, {:.1} KB changed, \

@@ -60,6 +60,11 @@ pub(super) fn log_ordered() {
         let [pool_hits, returned, not_reusable, trimmed, barriers_omitted] = NATIVE_STATS.each_ref().map(|n| n.swap(0,Ordering::Relaxed));
         let idle = NATIVE_POOL.lock().unwrap_or_else(|e|e.into_inner()).len();
         tracing::info!(pool_hits,returned,not_reusable,trimmed,barriers_omitted,idle,"stage15 native constant arenas");
+        if quarantine_on() {
+            let [queued,recovered,discarded] = NATIVE_RETRY.each_ref().map(|n|n.swap(0,Ordering::Relaxed));
+            let pending = NATIVE_PENDING.lock().unwrap_or_else(|e|e.into_inner()).len();
+            tracing::info!(queued,recovered,discarded,pending,"stage16 native arena quarantine");
+        }
     }
 }
 
@@ -73,6 +78,28 @@ const CONSTANT_ARENAS: usize = 4;
 // and end an executed list in COMMON. Never recycle a live descriptor.
 static NATIVE_POOL: Mutex<Vec<(ID3D12Resource,bool)>> = Mutex::new(Vec::new());
 static NATIVE_STATS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+// A released list may still have descriptor references in the normal
+// retirement queue. Never reuse until those references disappear.
+static NATIVE_PENDING: Mutex<std::collections::VecDeque<(ID3D12Resource,bool)>> = Mutex::new(std::collections::VecDeque::new());
+static NATIVE_RETRY: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+fn quarantine_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_NATIVE_ARENA_QUARANTINE"))
+}
+fn retry_native() -> Option<(ID3D12Resource,bool)> {
+    if !quarantine_on() { return None; }
+    let mut pending = NATIVE_PENDING.lock().unwrap_or_else(|e|e.into_inner());
+    for _ in 0..pending.len().min(32) {
+        let item = pending.pop_front()?;
+        if references(&item.0) == 1 {
+            NATIVE_RETRY[1].fetch_add(1,Ordering::Relaxed);
+            NATIVE_STATS[0].fetch_add(1,Ordering::Relaxed);
+            return Some(item);
+        }
+        pending.push_back(item);
+    }
+    None
+}
 fn pool_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| crate::switch::on("VICTORY_NATIVE_ARENA_POOL"))
@@ -84,9 +111,12 @@ fn barriers_on() -> bool {
 fn take_native() -> Option<(ID3D12Resource,bool)> {
     if !pool_on() { return None; }
     let mut pool = NATIVE_POOL.lock().unwrap_or_else(|e|e.into_inner());
-    let at = pool.iter().rposition(|(_,local)| *local).or_else(|| pool.len().checked_sub(1))?;
-    NATIVE_STATS[0].fetch_add(1,Ordering::Relaxed);
-    Some(pool.swap_remove(at))
+    if let Some(at) = pool.iter().rposition(|(_,local)| *local).or_else(|| pool.len().checked_sub(1)) {
+        NATIVE_STATS[0].fetch_add(1,Ordering::Relaxed);
+        return Some(pool.swap_remove(at));
+    }
+    drop(pool);
+    retry_native()
 }
 pub(super) fn give_native(arenas: Vec<(ID3D12Resource,u64,bool)>) {
     if !pool_on() || arenas.is_empty() || crate::residency::commit_headroom() < 384 << 20 { return; }
@@ -99,8 +129,21 @@ pub(super) fn give_native(arenas: Vec<(ID3D12Resource,u64,bool)>) {
                 pool.push((buffer,local));
                 NATIVE_STATS[1].fetch_add(1,Ordering::Relaxed);
             } else {
-                dropped.push(buffer);
+                dropped.push((buffer,local));
                 NATIVE_STATS[2].fetch_add(1,Ordering::Relaxed);
+            }
+        }
+    }
+    if quarantine_on() {
+        let limit = if crate::residency::pressured() { 256 } else { 512 };
+        let mut pending = NATIVE_PENDING.lock().unwrap_or_else(|e|e.into_inner());
+        for buffer in dropped.drain(..) {
+            // `dropped` retains the location bit below. No extra COM refs.
+            if pending.len() < limit {
+                pending.push_back(buffer);
+                NATIVE_RETRY[0].fetch_add(1,Ordering::Relaxed);
+            } else {
+                NATIVE_RETRY[2].fetch_add(1,Ordering::Relaxed);
             }
         }
     }
@@ -114,6 +157,15 @@ pub(super) fn trim_native() {
     };
     NATIVE_STATS[3].fetch_add(gone.len() as u64,Ordering::Relaxed);
     drop(gone);
+    if quarantine_on() {
+        let cap = if crate::residency::commit_headroom() < 384 << 20 { 0 } else { 256 };
+        let mut pending = NATIVE_PENDING.lock().unwrap_or_else(|e|e.into_inner());
+        let n = pending.len().saturating_sub(cap);
+        let gone: Vec<_> = pending.drain(..n).collect();
+        drop(pending);
+        NATIVE_RETRY[2].fetch_add(n as u64,Ordering::Relaxed);
+        drop(gone);
+    }
 }
 fn constant_read_state() -> D3D12_RESOURCE_STATES {
     D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE

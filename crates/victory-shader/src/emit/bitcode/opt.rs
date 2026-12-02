@@ -65,12 +65,15 @@ pub const WIDE: u32 = 64;
 pub const LINEAR_LOADS: u32 = 128;
 /// Canonical comparisons and repeated integer masks/shifts.
 pub const INTEGER_CHAINS: u32 = 256;
-pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | LINEAR_LOADS | INTEGER_CHAINS;
+pub const STRENGTH: u32 = 512;
+pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | LINEAR_LOADS | INTEGER_CHAINS | STRENGTH;
 /// Every pass.
 pub const ALL: u32 = MODULE | FIRST | WIDE;
 /// Default stays at the prior 63 bits. The wider loads and new Stage 15
-/// passes are opt-in (`VICTORY_SHADER_OPT=511` enables all).
-pub const DEFAULT: u32 = ALL & !(WIDE | LINEAR_LOADS | INTEGER_CHAINS);
+/// passes are opt-in (`VICTORY_SHADER_OPT=1023` enables all).
+pub const DEFAULT: u32 = ALL & !(WIDE | LINEAR_LOADS | INTEGER_CHAINS | STRENGTH);
+static STAGE16: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub(crate) fn stage16_stats() -> u64 { STAGE16.load(std::sync::atomic::Ordering::Relaxed) }
 static STAGE15: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 pub(crate) fn stage15_stats() -> [u64; 3] {
     STAGE15.each_ref().map(|n| n.load(std::sync::atomic::Ordering::Relaxed))
@@ -237,7 +240,7 @@ pub(super) fn effect(f: &Func) -> Effect {
 impl Module {
     /// Runs the clean-up passes named in `passes` ([`ALL`]: every one).
     pub(crate) fn optimise(&mut self, passes: u32) {
-        if passes & (FOLD | REUSE | FACTS | LOADS | LINEAR_LOADS | INTEGER_CHAINS) != 0 {
+        if passes & (FOLD | REUSE | FACTS | LOADS | LINEAR_LOADS | INTEGER_CHAINS | STRENGTH) != 0 {
             // Values merged in one round can make two joins the same in
             // the next (a loop's registers that only go round), and a
             // branch that goes one way leaves blocks with one way in.
@@ -743,6 +746,50 @@ impl Module {
         None
     }
 
+    // Integer-only strength reduction and absorption. Reuse existing SSA
+    // values or replace the instruction in place, preserving dominance.
+    fn strength(&mut self, i:u32, changed:&mut bool) -> Option<V> {
+        let ty = self.insts[i as usize].ty;
+        let bits = self.int_bits(ty)?;
+        let Op::Bin(op,a,b) = self.insts[i as usize].op else { return None; };
+        let count = || { STAGE16.fetch_add(1,std::sync::atomic::Ordering::Relaxed); };
+        if let Some((_,k)) = self.int_k(b) {
+            if k.is_power_of_two() && k > 1 && matches!(op,Bin::UDiv|Bin::URem|Bin::Mul) {
+                let (new,imm) = match op {
+                    Bin::UDiv => (Bin::LShr,u64::from(k.trailing_zeros())),
+                    Bin::URem => (Bin::And,k-1),
+                    _ => (Bin::Shl,u64::from(k.trailing_zeros())),
+                };
+                let v = self.k(ty,bits,imm);
+                self.insts[i as usize].op = Op::Bin(new,a,v);
+                *changed = true; count(); return None;
+            }
+        }
+        let inner = |v:V| match v { V::Inst(j) => match self.insts[j as usize].op {
+            Op::Bin(op,x,y) => Some((op,x,y)), _=>None,
+        }, _=>None };
+        let absorb = |outer:V, expr:V| -> Option<V> {
+            let (prior,x,y) = inner(expr)?;
+            match (op,prior) {
+                (Bin::And,Bin::Or)|(Bin::Or,Bin::And) if outer==x || outer==y => Some(outer),
+                (Bin::Xor,Bin::Xor) if outer==x => Some(y),
+                (Bin::Xor,Bin::Xor) if outer==y => Some(x),
+                (Bin::Add,Bin::Sub) if outer==y => Some(x),
+                _=>None,
+            }
+        };
+        let result = absorb(a,b).or_else(||absorb(b,a)).or_else(|| {
+            let (prior,x,y)=inner(a)?;
+            if op==Bin::Sub && prior==Bin::Add {
+                if b==x { return Some(y); }
+                if b==y { return Some(x); }
+            }
+            None
+        });
+        if result.is_some() { count(); }
+        result
+    }
+
     /// What kind of instruction `i` is for merging.
     fn class(&self, effects: &[Effect], i: u32) -> Effect {
         match &self.insts[i as usize].op {
@@ -972,6 +1019,9 @@ impl Module {
                     repl[i as usize] = Some(v);
                     changed = true;
                     continue;
+                }
+                if passes & STRENGTH != 0 && let Some(v) = self.strength(i,&mut changed) {
+                    repl[i as usize] = Some(v); changed = true; continue;
                 }
                 let class = self.class(&effects, i);
                 if passes & REUSE != 0
@@ -1401,6 +1451,24 @@ mod tests {
         let V::Inst(i) = args[0][0] else { panic!() };
         assert!(matches!(m.insts[i as usize].op, Op::Bin(Bin::And,v,k) if v==x && m.int_k(k)==Some((32,0x0f0f))));
         assert_eq!(m.int_k(args[0][1]),Some((32,0)));
+        m.write();
+    }
+
+    #[test]
+    fn stage16_strength_integer_division_and_absorption() {
+        let Kit {mut m,b,reads,writes,..}=kit();
+        let one=m.i32(1); let eight=m.i32(8);
+        let x=m.call(b,reads,vec![one,one]);
+        let y=m.call(b,reads,vec![eight,eight]);
+        let d=m.bin(b,Bin::UDiv,x,eight);
+        let inner=m.bin(b,Bin::Or,x,y);
+        let a=m.bin(b,Bin::And,x,inner);
+        m.call(b,writes,vec![d,a]); m.terminate(b,Term::Ret);
+        m.optimise(DEAD|FOLD|STRENGTH);
+        let args=stores(&m,b);
+        let V::Inst(i)=args[0][0] else {panic!()};
+        assert!(matches!(m.insts[i as usize].op,Op::Bin(Bin::LShr,v,k) if v==x && m.int_k(k)==Some((32,3))));
+        assert_eq!(args[0][1],x);
         m.write();
     }
 

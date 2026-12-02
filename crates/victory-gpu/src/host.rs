@@ -1445,6 +1445,7 @@ pub(crate) struct HostList {
     pub(crate) list6: Option<ID3D12GraphicsCommandList6>,
     /// Work for submission time, in recorded order.
     deferred: Mutex<Deferred>,
+    descriptor_dirty_proof: std::sync::atomic::AtomicU8,
     /// Upload memory for data the list's draws make (expanded vertices),
     /// reused after a reset.
     scratch: Mutex<Scratch>,
@@ -2671,7 +2672,102 @@ fn card_dirty_shader(source: &str, batch: bool) -> String {
     source.replace("    uint lo = piece * 65536u;", &pre).replace("    if (compare != 0u) {", &post)
 }
 
-fn card_dirty_gate(r: &CardRange, gpu: u64) -> (u32, u32) {
+// The descriptor audit is deliberately independent of the by-address
+// memory directory (the 174 MiB heap uses ordinary UAV bindings).
+// Only the GPU writes the local tracker after creation; the CPU reads a
+// separate cumulative counter copy. Queue-ordered clears delimit plans.
+const DESCRIPTOR_BITMAP_BYTES:u64 = (victory_shader::emit::MEMORY_FAULTS as u64 + victory_shader::emit::MEMORY_DIRTY_WORDS as u64)*4;
+const DESCRIPTOR_COUNTER_BYTES:u64 = (victory_shader::emit::MEMORY_DIRTY_COUNTERS as u64+128)*4;
+struct DescriptorDirty {
+    buffer: ID3D12Resource,
+    zero: ID3D12Resource,
+    stats: ID3D12Resource,
+    data: usize,
+    gpu: u64,
+    initialized: std::sync::atomic::AtomicBool,
+}
+static DESCRIPTOR_DIRTY: OnceLock<Option<DescriptorDirty>> = OnceLock::new();
+static DESCRIPTOR_DIRTY_PLANS:[AtomicU64;4]=[const {AtomicU64::new(0)};4];
+fn descriptor_dirty() -> Option<&'static DescriptorDirty> {
+    DESCRIPTOR_DIRTY.get().and_then(Option::as_ref)
+}
+pub(crate) fn descriptor_dirty_gpu() -> Option<u64> {
+    if !victory_shader::emit::dirty_descriptor_audit() {return None;}
+    DESCRIPTOR_DIRTY.get_or_init(|| {
+        let host=host()?;
+        let total=DESCRIPTOR_BITMAP_BYTES+DESCRIPTOR_COUNTER_BYTES;
+        let buffer=host.uav_buffer(total)?;
+        let (zero,z)=host.upload_buffer(total)?;
+        let (stats,data)=host.shared_buffer_now(DESCRIPTOR_COUNTER_BYTES)?;
+        // SAFETY: fresh mapped allocations of the stated sizes. The zero
+        // source is immutable for its entire GPU lifetime.
+        unsafe {std::ptr::write_bytes(z,0,total as usize); std::ptr::write_bytes(data,0,DESCRIPTOR_COUNTER_BYTES as usize);}
+        let gpu=unsafe {buffer.GetGPUVirtualAddress()};
+        name(&buffer,||"stage17 local shader write bitmap".into());
+        tracing::info!(bytes=total,"stage17 descriptor dirty tracker allocated");
+        Some(DescriptorDirty{buffer,zero,stats,data:data as usize,gpu,initialized:std::sync::atomic::AtomicBool::new(false)})
+    }).as_ref().map(|d|d.gpu)
+}
+fn card_any_dirty_audit()->bool {
+    victory_shader::emit::dirty_address_audit() || victory_shader::emit::dirty_descriptor_audit()
+}
+fn descriptor_dirty_proof(runs:&[&HostList])->bool {
+    if !victory_shader::emit::dirty_descriptor_audit() || crate::picked::on() || two_queues::on() {return false;}
+    let mut writer=false;
+    for l in runs {
+        let state=l.descriptor_dirty_proof.load(Ordering::Relaxed);
+        if state==2 {return false;}
+        let d=l.deferred();
+        if d.forward_unknown || !d.forward_unbacked.is_empty() || !d.backs.is_empty() || !d.texture_backs.is_empty()
+            || d.copies.iter().any(|s|matches!(s,Step::Placed(..)|Step::Copy(..)|Step::Run(..)|Step::Host(..))) {return false;}
+        if d.copies.iter().any(|s|matches!(s,Step::GpuWrite(..))) {
+            if state!=1 {return false;}
+            writer=true;
+        }
+    }
+    writer
+}
+fn card_descriptor_dirty_source(source:&str,batch:bool)->String {
+    use victory_shader::emit::{MEMORY_FAULTS,MEMORY_DIRTY_WORDS,MEMORY_DIRTY_COUNTERS};
+    let proof=MEMORY_FAULTS+MEMORY_DIRTY_WORDS+MEMORY_DIRTY_COUNTERS;
+    card_dirty_shader(source,batch)
+        .replace("if (dirty_clean != 0u) dirty.InterlockedAdd",&format!("if (dirty_clean != 0u && dirty_mode >= 2u) dirty.InterlockedAdd(({proof}u + (page & 63u)) * 4u, 1u, ignored);\n            if (dirty_clean != 0u) dirty.InterlockedAdd"))
+        .replace("if (dirty_mode == 1u && compare != 0u)","if ((dirty_mode == 1u || dirty_mode == 3u) && compare != 0u)")
+        .replace("uint ignored;\n            dirty.InterlockedAdd",&format!("uint ignored;\n            if (dirty_mode == 3u) dirty.InterlockedAdd(({}u + ((dirty_base + piece) & 63u)) * 4u, 1u, ignored);\n            dirty.InterlockedAdd",proof+64))
+}
+fn log_descriptor_dirty() {
+    if !victory_shader::emit::dirty_descriptor_audit() {return;}
+    let [plans,proof_plans,jobs,proof_jobs]=DESCRIPTOR_DIRTY_PLANS.each_ref().map(|n|n.swap(0,Ordering::Relaxed));
+    if let Some(d)=descriptor_dirty() {
+        let mut counts=[0u64;5];
+        // These are cumulative asynchronous observations of a GPU copy;
+        // not a synchronization primitive or a coverage proof.
+        for (i,n) in counts.iter_mut().enumerate() {for j in 0..64 {
+            *n+=u64::from(unsafe {(d.data as *const u32).add(i*64+j).read_volatile()});
+        }}
+        let [clean,mismatched,skipped,proof_clean,proof_mismatched]=counts;
+        tracing::info!(plans,proof_plans,jobs,proof_jobs,clean,mismatched,skipped,proof_clean,proof_mismatched,"stage17 descriptor dirty audit (cumulative GPU counters)");
+    }
+}
+fn card_dirty_gate(r: &CardRange, gpu: u64, descriptor:bool, proof:bool) -> (u32, u32) {
+    if descriptor {
+        let (start,len)=r.shadow.span();
+        if gpu==0 || r.picked || start.checked_add(len).is_none_or(|end|end>(1u64<<37)) {return (0,0);}
+        let pieces=r.job().map_or(0,|(s,_)|u64::from(s.pieces));
+        // Certify only large aligned backings and root-only writers, never
+        // a descriptor selected dynamically or another known copy writer.
+        let eligible=proof && start.is_multiple_of(65536) && len>=64<<20 && r.shadow.forward_source_ok();
+        DESCRIPTOR_DIRTY_PLANS[2].fetch_add(pieces,Ordering::Relaxed);
+        if eligible {DESCRIPTOR_DIRTY_PLANS[3].fetch_add(pieces,Ordering::Relaxed);}
+        static SKIP:OnceLock<bool>=OnceLock::new();
+        let skip=*SKIP.get_or_init(|| {
+            if crate::switch::on("VICTORY_DIRTY_DESCRIPTOR_SKIP") {
+                tracing::warn!("descriptor dirty skipping is not certified; audit only");
+            }
+            false
+        });
+        return ((start>>16) as u32,if eligible {if skip {2}else{3}} else {1});
+    }
     if gpu == 0 || r.picked || !victory_shader::emit::dirty_address_audit() { return (0,0); }
     let Some(base) = r.shadow.addressed_dirty_base() else { return (0,0); };
     static SKIP: OnceLock<bool> = OnceLock::new();
@@ -2721,7 +2817,7 @@ unsafe fn card_pass(list: &ID3D12GraphicsCommandList, span: &crate::shadow::Card
         let constants = [span.first + done, span.skew, size, n, (at + done) * 4, mode, gate.0, gate.1];
         // SAFETY: the caller's.
         unsafe {
-            list.SetComputeRoot32BitConstants(0, if victory_shader::emit::dirty_address_audit() { 8 } else { 6 }, constants.as_ptr().cast(), 0);
+            list.SetComputeRoot32BitConstants(0, if card_any_dirty_audit() { 8 } else { 6 }, constants.as_ptr().cast(), 0);
             list.Dispatch(n, 1, 1);
         }
         done += n;
@@ -2967,7 +3063,7 @@ unsafe fn card_batch_pass(
         let constants = [skew, size, (first_job + done) * 8, mode, gate.0, gate.1];
         // SAFETY: the caller's.
         unsafe {
-            list.SetComputeRoot32BitConstants(0, if victory_shader::emit::dirty_address_audit() { 6 } else { 4 }, constants.as_ptr().cast(), 0);
+            list.SetComputeRoot32BitConstants(0, if card_any_dirty_audit() { 6 } else { 4 }, constants.as_ptr().cast(), 0);
             list.Dispatch(n, 1, 1);
         }
         done += n;
@@ -3860,6 +3956,7 @@ struct CardTake {
     dirty: Vec<(std::sync::Arc<crate::shadow::Shadow>, Vec<(usize, usize)>)>,
     whole: Vec<std::sync::Arc<crate::shadow::Shadow>>,
     own: Option<send::Own>,
+    descriptor_proof: bool,
 }
 
 /// A published submission ([`split_send`]), for [`sender`].
@@ -4440,7 +4537,37 @@ fn joins_asked() -> (usize, usize) {
     if let Some(on) = crate::ab::pick("VICTORY_JOIN_PARTS") {
         return (if on { 8 } else { 1 }, lists);
     }
+    if hash_join_on() && parts > 1 {
+        return (parts.max(16).min(32), lists.max(96).min(128));
+    }
     (parts, lists)
+}
+
+fn hash_join_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_HASH_JOIN"))
+}
+static HASH_JOIN_COUNTS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+static HASH_PRODUCER_COUNTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+fn hash_producers_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_HASH_PRODUCERS"))
+}
+pub(crate) fn hash_producer(len: u64, root: bool) {
+    if len < 64 << 20 || !hash_producers_on() { return; }
+    let i = if root {0} else {2};
+    HASH_PRODUCER_COUNTS[i].fetch_add(1, Ordering::Relaxed);
+    HASH_PRODUCER_COUNTS[i+1].fetch_add(len, Ordering::Relaxed);
+}
+fn log_hash_join(frames: f64) {
+    if hash_join_on() {
+        let [checks, accepted] = HASH_JOIN_COUNTS.each_ref().map(|n| n.swap(0,Ordering::Relaxed));
+        tracing::info!(checks,accepted,"stage17 hash join checks");
+    }
+    if hash_producers_on() {
+        let [root, root_bytes, table, table_bytes] = HASH_PRODUCER_COUNTS.each_ref().map(|n|n.swap(0,Ordering::Relaxed));
+        tracing::info!(root,table,root_mib_per_frame=root_bytes as f64/1048576.0/frames,table_mib_per_frame=table_bytes as f64/1048576.0/frames,"stage17 large UAV declarations");
+    }
 }
 
 /// Whether the part `next` can be prepared together with `ahead`, which goes
@@ -4450,6 +4577,27 @@ fn joins_asked() -> (usize, usize) {
 pub(crate) fn joinable<'a>(ahead: impl Iterator<Item = &'a HostList>, next: &[&HostList]) -> bool {
     if next.iter().any(|l| l.deferred().copies.iter().any(|s| matches!(s, Step::Copy(..) | Step::Run(_)))) {
         return false;
+    }
+    if hash_join_on() {
+        // Join safety only needs the union of title address intervals, not
+        // the shadow identity or retained Arc for each declaration.
+        let mut seen = std::collections::HashSet::<(usize,usize)>::new();
+        for list in ahead {
+            let d = list.deferred();
+            for step in &d.copies {
+                if let Step::GpuWrite(_, at, len) = step {
+                    seen.insert((*at, at.saturating_add(*len)));
+                }
+            }
+            seen.extend(d.writes.iter().map(|&(at, _, n)| (at, at.saturating_add(n))));
+            seen.extend(d.backs.iter().map(|&(_, at, [row, rows, pitch])| (at, at.saturating_add(rows.saturating_sub(1).saturating_mul(pitch)).saturating_add(row))));
+        }
+        let mut joined = Vec::new();
+        join_ranges(&mut joined, seen);
+        let ok = blocked_by(&joined, next, false).is_none();
+        HASH_JOIN_COUNTS[0].fetch_add(1, Ordering::Relaxed);
+        if ok { HASH_JOIN_COUNTS[1].fetch_add(1, Ordering::Relaxed); }
+        return ok;
     }
     let ahead: Vec<&HostList> = ahead.collect();
     let mut written: Vec<(usize, usize)> = declared_writes(&ahead).into_iter().flat_map(|(_, ranges)| ranges).collect();
@@ -5512,6 +5660,7 @@ impl Host {
                 list,
                 list6,
                 deferred: Mutex::default(),
+                descriptor_dirty_proof: std::sync::atomic::AtomicU8::new(0),
                 scratch: Mutex::default(),
                 states: Mutex::default(),
                 twins: Mutex::default(),
@@ -5629,7 +5778,8 @@ impl Host {
         let lanes = card_hash_lanes();
         let source = |s: &str, batch: bool| {
             let raw = if lanes == 64 { card_hash_source(s, fast, tree) } else { card_hash_parallel_source(s, lanes) };
-            if victory_shader::emit::dirty_address_audit() { card_dirty_shader(&raw, batch) } else { raw }
+            if victory_shader::emit::dirty_descriptor_audit() {card_descriptor_dirty_source(&raw,batch)}
+            else if victory_shader::emit::dirty_address_audit() { card_dirty_shader(&raw, batch) } else { raw }
         };
         let code = compile(&source(CARD_COMPARE,false), windows::core::s!("card compare"))?;
         let batch_code = compile(&source(CARD_COMPARE_BATCH,true), windows::core::s!("card compare batch"))?;
@@ -5707,11 +5857,11 @@ impl Host {
     /// `relay`).
     /// `picked`: ranges that may be written too, and ranges to look at
     /// (`crate::picked`).
-    fn card_before(&self, declared: &[Declared], picked: &crate::picked::Ranges, flown: bool) -> Option<CardPlan> {
+    fn card_before(&self, declared: &[Declared], picked: &crate::picked::Ranges, flown: bool, descriptor_proof:bool) -> Option<CardPlan> {
         // With the relay: the order of the queue is held from here until
         // what is taken is on the queue, and the taking is numbered.
         let mut order = relay().then(|| QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner()));
-        let take = self.card_take(declared, picked, order.as_deref_mut())?;
+        let take = self.card_take(declared, picked, order.as_deref_mut(), descriptor_proof)?;
         self.card_record(take, order, flown)
     }
 
@@ -5719,7 +5869,7 @@ impl Host {
     /// sides is taken, numbered with `order` (the order of the queue, which
     /// the caller holds), with its bytes as they are now ([`send`]); copies
     /// declared for the first time get the buffers of their hashes.
-    fn card_take(&self, declared: &[Declared], picked: &crate::picked::Ranges, order: Option<&mut u64>) -> Option<CardTake> {
+    fn card_take(&self, declared: &[Declared], picked: &crate::picked::Ranges, order: Option<&mut u64>, descriptor_proof:bool) -> Option<CardTake> {
         use std::sync::Arc;
         if !crate::shadow::cards() {
             return None;
@@ -5783,6 +5933,7 @@ impl Host {
             dirty,
             whole,
             own,
+            descriptor_proof,
         })
     }
 
@@ -5798,14 +5949,19 @@ impl Host {
             dirty,
             whole,
             own,
+            descriptor_proof,
         } = take;
         let mut work = CARD_WORK.lock().unwrap_or_else(|e| e.into_inner());
         let work = work.as_mut()?;
         let mut used: Vec<(bool, Prelude)> = Vec::new();
         let mut looks = None;
-        let dirty_gpu = crate::memory::dirty_gpu();
-        let audit = victory_shader::emit::dirty_address_audit();
-        if !dirty.is_empty() {
+        let tracker=descriptor_dirty();
+        let descriptor=tracker.is_some();
+        let dirty_gpu=tracker.map_or_else(|| if victory_shader::emit::dirty_descriptor_audit() {0}else{crate::memory::dirty_gpu()},|d|d.gpu);
+        let audit=card_any_dirty_audit();
+        // All ordinary title commands follow this prelude on the same
+        // native queue. Reset before any writes of this plan, not from CPU.
+        if !dirty.is_empty() || descriptor {
             let Some(sync) = work.sync.pop().or_else(|| self.make_prelude()) else {
                 fail(format_args!("no host list to bring host copies in the card's memory up to date"));
             };
@@ -5818,7 +5974,13 @@ impl Host {
                 (|| -> windows::core::Result<()> {
                     allocator.Reset()?;
                     list.Reset(allocator, None)?;
-                    if upcheck::on() {
+                    if let Some(d)=tracker {
+                        let bytes=if d.initialized.swap(true,Ordering::Relaxed) {DESCRIPTOR_BITMAP_BYTES} else {DESCRIPTOR_BITMAP_BYTES+DESCRIPTOR_COUNTER_BYTES};
+                        list.ResourceBarrier(&[transition(&d.buffer,D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_STATE_COPY_DEST)]);
+                        list.CopyBufferRegion(&d.buffer,0,&d.zero,0,bytes);
+                        list.ResourceBarrier(&[transition(&d.buffer,D3D12_RESOURCE_STATE_COPY_DEST,D3D12_RESOURCE_STATE_COMMON)]);
+                    }
+                    if !dirty.is_empty() && upcheck::on() {
                         looks = upcheck::record(self, list, &dirty);
                     }
                     // Every copy first, then one barrier call, then every
@@ -6050,6 +6212,10 @@ impl Host {
         if saved != 0 { CARD_SHARED_PIECES.fetch_add(saved, Ordering::Relaxed); }
         hash_census(&plan.ranges);
         if plan.ranges.iter().any(|r| r.job().is_some()) {
+            if descriptor {
+                DESCRIPTOR_DIRTY_PLANS[0].fetch_add(1,Ordering::Relaxed);
+                if descriptor_proof {DESCRIPTOR_DIRTY_PLANS[1].fetch_add(1,Ordering::Relaxed);}
+            }
             let Some(check) = work.check.pop().or_else(|| self.make_prelude()) else {
                 fail(format_args!("no host list for the compare of host copies in the card's memory"));
             };
@@ -6105,7 +6271,7 @@ impl Host {
                                 skew: span.skew,
                                 size: size as u32,
                                 mode,
-                                gate: card_dirty_gate(r,dirty_gpu),
+                                gate: card_dirty_gate(r,dirty_gpu,descriptor,descriptor_proof && flown),
                             };
                             if let Some((_, pieces, indices)) = groups.iter_mut().find(|(k, _, _)| *k == key) {
                                 *pieces += u64::from(span.pieces);
@@ -6189,9 +6355,20 @@ impl Host {
                                 list.SetComputeRootUnorderedAccessView(2, before_gpu);
                                 last_bound = (buf_gpu, before_gpu);
                             }
-                            card_pass(list, &span, size as u32, at, if flown && !r.picked { 2 } else { 1 }, card_dirty_gate(r,dirty_gpu));
+                            card_pass(list, &span, size as u32, at, if flown && !r.picked { 2 } else { 1 }, card_dirty_gate(r,dirty_gpu,descriptor,descriptor_proof && flown));
                             CARD_PASSES[2].fetch_add(1, Ordering::Relaxed);
                         }
+                    }
+                    if let Some(d)=tracker && plan.ranges.iter().any(|r|r.job().is_some() && !r.picked
+                        && r.shadow.span().0.checked_add(r.shadow.span().1).is_some_and(|end|end<=(1u64<<37))) {
+                        // A compare group used the UAV. Publish just the
+                        // counter tail, not the 256 KiB bitmap, then decay
+                        // both buffers for the next queue-ordered plan.
+                        list.ResourceBarrier(&[transition(&d.buffer,D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_COPY_SOURCE),
+                            transition(&d.stats,D3D12_RESOURCE_STATE_COMMON,D3D12_RESOURCE_STATE_COPY_DEST)]);
+                        list.CopyBufferRegion(&d.stats,0,&d.buffer,DESCRIPTOR_BITMAP_BYTES,DESCRIPTOR_COUNTER_BYTES);
+                        list.ResourceBarrier(&[transition(&d.buffer,D3D12_RESOURCE_STATE_COPY_SOURCE,D3D12_RESOURCE_STATE_COMMON),
+                            transition(&d.stats,D3D12_RESOURCE_STATE_COPY_DEST,D3D12_RESOURCE_STATE_COMMON)]);
                     }
                     if let Some((local, (offset, bytes))) = local_results {
                         list.ResourceBarrier(&[
@@ -7632,13 +7809,14 @@ impl Host {
             shadow.writing(*at, *len);
         }
         let declared = declared_writes(runs);
+        let descriptor_proof=descriptor_dirty_proof(runs);
         // Published: what goes up is taken here, before the next
         // submission's steps and refreshes write the CPU sides ([`send`]);
         // the list that sends it is recorded by the thread that sends.
         let (card, take) = if publish {
-            (None, self.card_take(&declared, &picked, Some(&mut *QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner()))))
+            (None, self.card_take(&declared, &picked, Some(&mut *QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner())),descriptor_proof))
         } else {
-            (self.card_before(&declared, &picked, flown), None)
+            (self.card_before(&declared, &picked, flown,descriptor_proof), None)
         };
         if let Some(probe) = probe {
             let finished = FINISHED.load(Ordering::Acquire);
@@ -8444,6 +8622,7 @@ impl HostList {
         self.hudless.store(0, Ordering::Relaxed);
         *self.coming.lock().unwrap_or_else(|e| e.into_inner()) = None;
         *self.deferred() = Deferred::default();
+        self.descriptor_dirty_proof.store(0,Ordering::Relaxed);
         self.states.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.has_prelude_uploads.store(false, Ordering::Relaxed);
@@ -9174,6 +9353,12 @@ impl HostList {
             let (start, len) = shadow.span();
             Self::note_refresh(deferred, shadow, start as usize, len as usize);
         });
+    }
+
+    // 0 no translated stage bound, 1 only certified stages, 2 at least
+    // one unproven stage. Recording never turns a 2 back into a proof.
+    pub(crate) fn note_descriptor_dirty(&self, proof:bool) {
+        self.descriptor_dirty_proof.fetch_max(if proof {1} else {2},Ordering::Relaxed);
     }
 
     pub(crate) fn note_unbacked_gpu_write(&self, address: u64, len: u64) {
@@ -11729,6 +11914,8 @@ impl Meter {
                 tracing::info!(avoided,added, "stage16 lazy baseline hash jobs");
             }
             log_hash_census(frames);
+            log_descriptor_dirty();
+            log_hash_join(frames);
             let wc_left = crate::shadow::WC_LEFT.swap(0, Ordering::Relaxed) as f64 / 1e6 / frames;
             let shared = CARD_SHARED_PIECES.swap(0, Ordering::Relaxed) as f64 / frames;
             if shared > 0.0 { tracing::info!("card compare shared {shared:.0} pieces per frame (VICTORY_CARD_SHARE_PIECES)"); }

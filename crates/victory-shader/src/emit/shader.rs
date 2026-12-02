@@ -61,6 +61,13 @@ pub const SLOT_STRIDES_COUNT: u32 = 1 << 21;
 pub const SLOT_MEMORY: u8 = 254;
 /// See [`SLOT_MEMORY`].
 pub const SLOT_FAULTS: u8 = 253;
+/// GPU-local per-submission write bitmap, independent of raw-address faults.
+pub const SLOT_DIRTY: u8 = 251;
+/// Host-provided address of a fixed descriptor (audit only), low/high.
+pub const USER_DIRTY_VIEW_ADDRESS: u32 = 0x107;
+/// Metadata marker: this shader has a store we cannot certify as a root write.
+pub const USER_DIRTY_UNPROVEN: u32 = 0x109;
+
 /// Entries of the [`SLOT_MEMORY`] directory: title addresses below 128 GiB.
 pub const MEMORY_PAGES: u32 = 1 << 21;
 /// In a directory entry's first dword: shaders do not store there by address

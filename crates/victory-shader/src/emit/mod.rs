@@ -123,7 +123,7 @@ pub use sampler::StaticSampler;
 pub use lower::{host_settings, set_host_max_wave, set_host_nvidia, set_host_rdna};
 pub use rect::rect_list_gs;
 pub use shader::{
-    MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, MEMORY_DIRTY_WORDS, MEMORY_DIRTY_COUNTERS, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_STRIDES,
+    MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, MEMORY_DIRTY_WORDS, MEMORY_DIRTY_COUNTERS, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_STRIDES, SLOT_DIRTY, USER_DIRTY_VIEW_ADDRESS, USER_DIRTY_UNPROVEN,
     SLOT_STRIDES_COUNT, SLOT_TABLE_STRIDES, USER_DATA_SPACE, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
     raw_views, set_raw_views, set_view_heap_limit, view_heap_limit,
 };
@@ -311,6 +311,10 @@ pub fn shader_opt() -> u32 {
 pub fn stage15_opt_stats() -> [u64;3] { bitcode::opt::stage15_stats() }
 pub fn stage16_opt_stats() -> u64 { bitcode::opt::stage16_stats() }
 /// Store-side instrumentation shares the already-bound by-address fault UAV.
+pub fn dirty_descriptor_audit() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_DIRTY_DESCRIPTOR_AUDIT").is_some_and(|v|v=="1"))
+}
 pub fn dirty_address_audit() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_DIRTY_ADDRESS_AUDIT").is_some_and(|v|v=="1"))

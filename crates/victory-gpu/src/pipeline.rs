@@ -136,6 +136,7 @@ pub(crate) struct Translated {
     pub(crate) stores: bool,
     /// Whether it can store through raw addresses ([`stores_by_address`]).
     pub(crate) stores_by_address: bool,
+    pub(crate) dirty_root_proof: bool,
     /// Whether it stores through a view it picks from the heap by an index,
     /// once asked (`crate::picked`).
     pub(crate) picks: std::sync::atomic::AtomicU8,
@@ -213,6 +214,24 @@ fn translate(container: &[u8]) -> Result<Translated, String> {
         _ => None,
     });
     let stores_by_address = programs.is_empty() || programs.iter().any(stores_by_address);
+    let dirty_root_proof = if victory_shader::emit::dirty_descriptor_audit() && programs.len()==1 {
+        use victory_shader::gfx10::{Encoding,decode};
+        decode(&programs[0].code).ok().is_some_and(|code| {
+            let mut writes=false;
+            for i in code {
+                let Some(n)=i.name() else {return false;};
+                if matches!(n,"s_setpc_b64"|"s_swappc_b64") {return false;}
+                if (n.contains("store") || n.contains("atomic")) && !n.contains("scratch") {
+                    // Local LDS writes are harmless, but unknown kinds must
+                    // not certify a skip. The audit still measures them.
+                    if !matches!(i.encoding,Encoding::Mubuf|Encoding::Mtbuf) {return false;}
+                    writes=true;
+                }
+            }
+            !writes || (host.root_uavs.contains(&victory_shader::emit::SLOT_DIRTY)
+                && !host.user_data.iter().any(|u|u.root==victory_shader::RootType::Other(victory_shader::emit::USER_DIRTY_UNPROVEN)))
+        })
+    } else {false};
     let used = programs
         .into_iter()
         .find(|p| {
@@ -231,6 +250,7 @@ fn translate(container: &[u8]) -> Result<Translated, String> {
         tables,
         stores,
         stores_by_address,
+        dirty_root_proof,
         picks: Default::default(),
     })
 }

@@ -1829,6 +1829,11 @@ impl State {
         if kind == victory_shader::emit::USER_DISPATCH_THREADS_X {
             return 0;
         }
+        if kind == victory_shader::emit::USER_DIRTY_UNPROVEN { return 0; }
+        if kind == victory_shader::emit::USER_DIRTY_VIEW_ADDRESS || kind == victory_shader::emit::USER_DIRTY_VIEW_ADDRESS + 1 {
+            let address=self.view_address(compute,slot,dword);
+            return if kind==victory_shader::emit::USER_DIRTY_VIEW_ADDRESS {address as u32} else {(address>>32) as u32};
+        }
         if kind == USER_ROOT_ADDRESS || kind == USER_ROOT_ADDRESS + 1 {
             return match self.roots_ref(compute).get(usize::from(slot)) {
                 Some(&Root::View(address)) if kind == USER_ROOT_ADDRESS => address as u32,
@@ -2128,6 +2133,9 @@ impl State {
         }
         for stage in &p.stages {
             let t = stage.translated();
+            if victory_shader::emit::dirty_descriptor_audit() {
+                list.note_descriptor_dirty(t.dirty_root_proof);
+            }
             STORES.set(t.stores);
             if t.stores && crate::picked::on() && crate::picked::picks(&stage.shader, &t.picks) {
                 crate::picked::runs_in(list);
@@ -2300,6 +2308,17 @@ impl State {
                 }
             }
             for &(slot, param) in &stage.root_uavs {
+                if slot == victory_shader::emit::SLOT_DIRTY {
+                    let Some(gpu)=crate::host::descriptor_dirty_gpu() else {
+                        once!("descriptor dirty audit buffer allocation failed: draw dropped");
+                        return false;
+                    };
+                    unsafe {
+                        if compute {l.SetComputeRootUnorderedAccessView(param,gpu);}
+                        else {l.SetGraphicsRootUnorderedAccessView(param,gpu);}
+                    }
+                    continue;
+                }
                 if slot == victory_shader::emit::SLOT_FAULTS {
                     // Ours: where shaders note the pages they found empty.
                     if let Some(m) = &memory {
@@ -2378,6 +2397,7 @@ impl State {
             if writes {
                 #[cfg(feature = "diagnostics")]
                 crate::host::wide_write(a, len, pipeline);
+                crate::host::hash_producer(len, true);
                 s.gpu_writes(list, a, len);
             }
         };
@@ -6030,6 +6050,7 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
             if STORES.get() || !write_skip() {
                 #[cfg(feature = "diagnostics")]
                 crate::host::wide_write(address, len, 0);
+                crate::host::hash_producer(len, false);
                 shadow.gpu_writes(list, address, len);
             } else {
                 #[cfg(feature = "diagnostics")]

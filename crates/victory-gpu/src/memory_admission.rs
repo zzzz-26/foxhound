@@ -134,3 +134,37 @@ mod stage12_admission_tests {
         assert!(!growth_fits(GrowthKind::Local, 1, [u64::MAX,u64::MAX,1,0], u64::MAX, [0,0]));
     }
 }
+
+/// Optional nonlocal growth must leave room in both the commit budget and
+/// physical memory. Pending and recently created allocations are charged
+/// against the physical sample as well. Unknown physical samples retain the
+/// old admission policy instead of starving unsupported hosts.
+pub(crate) fn physical_growth_fits(bytes: u64, available: Option<u64>, charged: u64) -> bool {
+    available.is_none_or(|free| charged.checked_add(bytes)
+        .and_then(|n| n.checked_add(256 << 20)).is_some_and(|needed| needed <= free))
+}
+
+/// Hysteresis for speculative stock, not a gate on required title resources.
+pub(crate) fn physical_stock_pause(was: bool, free: u64) -> bool {
+    if was { free < 512 << 20 } else { free < 256 << 20 }
+}
+
+#[cfg(test)]
+mod stage13_physical_tests {
+    use super::*;
+    const M: u64 = 1 << 20;
+    #[test]
+    fn physical_reservations_preserve_floor_and_charge_pending() {
+        assert!(physical_growth_fits(64*M, Some(352*M), 32*M));
+        assert!(!physical_growth_fits(64*M, Some(352*M-1), 32*M));
+        assert!(!physical_growth_fits(1, Some(u64::MAX), u64::MAX));
+        assert!(physical_growth_fits(64*M, None, 0));
+    }
+    #[test]
+    fn speculative_stock_has_recovery_hysteresis() {
+        assert!(physical_stock_pause(false, 255*M));
+        assert!(!physical_stock_pause(false, 256*M));
+        assert!(physical_stock_pause(true, 511*M));
+        assert!(!physical_stock_pause(true, 512*M));
+    }
+}

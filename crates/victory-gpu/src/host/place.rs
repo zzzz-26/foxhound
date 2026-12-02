@@ -65,6 +65,9 @@ pub(super) struct Placed {
 }
 
 impl Placed {
+    /// The placed GPU copy uses an upload snapshot of CPU title memory.
+    pub(super) fn cpu_source(&self) -> bool { self.from.is_some() }
+
     /// Whether flights that write `written` are waited for.
     pub(super) fn waits(&self, written: &[(usize, usize)]) -> Waits {
         let source = touches(written, self.src, self.src + self.len);
@@ -80,10 +83,10 @@ impl Placed {
     /// At submission, in the order of the steps: the list's upload memory
     /// takes the source's bytes and, if `free` (no flight in the air may write
     /// source or destination), title memory at the destination does. Gives
-    /// the bytes if it took them.
-    pub(super) fn prepare(&self, free: bool) -> Option<Vec<u8>> {
+    /// (published title bytes, retained private snapshot), if requested.
+    pub(super) fn prepare(&self, free: bool, capture: bool) -> (Option<Vec<u8>>, Option<Vec<u8>>) {
         if !free && self.from.is_none() {
-            return None;
+            return (None, None);
         }
         let mut bytes = vec![0u8; self.len];
         // (What is not there reads as zeros, as any copy's source.)
@@ -93,13 +96,19 @@ impl Placed {
             unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), to as *mut u8, self.len) };
         }
         if !free {
-            return None;
+            // The exact CPU bytes just written to this copy's private upload
+            // source. A later constant fill may consume this snapshot at
+            // its original deferred position, without reading VRAM or WC.
+            return (None, capture.then_some(bytes));
         }
         copy_mapped(self.dst as *mut u8, bytes.as_ptr(), self.len, true);
         crate::watch::wrote(self.dst, self.len);
         // Title memory that is not all there was left alone.
         let mut there = vec![0u8; self.len];
-        (read_into(self.dst as *const u8, &mut there) && there == bytes).then_some(bytes)
+        // If the flight has landed by preparation time, the original
+        // CPU path is valid again. Do not redirect a fill in that case,
+        // even if the destination mapping failed or changed.
+        ((read_into(self.dst as *const u8, &mut there) && there == bytes).then_some(bytes), None)
     }
 }
 

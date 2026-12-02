@@ -240,7 +240,8 @@ pub(super) fn trim_adaptive() {
     let pressure = if on_card() {
         host().and_then(|h| h.video_memory()).is_some_and(|[budget, used, ..]| budget != 0 && used >= budget.saturating_sub(512 << 20))
     } else { crate::residency::pressured() };
-    let commit = if on_card() { u64::MAX } else { crate::residency::commit_headroom() };
+    let commit = if on_card() { u64::MAX } else if crate::residency::physical_critical() { 0 }
+        else { crate::residency::commit_headroom() };
     let (target, age, batch) = adaptive_policy(pressure, commit, kept());
     let (dead, remaining) = {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());

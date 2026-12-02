@@ -6658,22 +6658,32 @@ impl Host {
     /// [`Host::execute_late`] of parts of submissions in one: another begins
     /// at each place of `order` in `parts` ([`joins`]).
     pub(crate) fn execute_parts(&self, lists: Vec<crate::list::Detached>, order: Vec<usize>, parts: &[usize]) {
+        let mut island_budget = 4;
+        self.execute_islands(lists, order, parts, &mut island_budget);
+    }
+
+    fn execute_islands(&self, lists: Vec<crate::list::Detached>, order: Vec<usize>, parts: &[usize], island_budget: &mut usize) {
         if order.is_empty() {
             crate::list::recycle(lists, &order);
             return;
         }
         late_threads();
-        if let Some(cut) = {
+        if let Some((cut, island)) = {
             let runs: Vec<&HostList> = order.iter().map(|&i| lists[i].host()).collect();
-            card_steps::cut_for(&runs)
+            card_steps::cut_for(&runs).map(|cut| (cut, false)).or_else(|| {
+                if *island_budget == 0 { None } else { card_steps::island_cut(&runs).map(|cut| (cut, true)) }
+            })
         } {
             match split(lists, order, cut) {
                 Ok([(lists, order), (more, behind)]) => {
-                    card_steps::partition_applied();
+                    if island {
+                        *island_budget -= 1;
+                        card_steps::island_applied(cut);
+                    } else { card_steps::partition_applied(); }
                     let first: Vec<usize> = parts.iter().copied().filter(|&p| p < cut).collect();
                     let second: Vec<usize> = parts.iter().filter(|&&p| p > cut).map(|p| p - cut).collect();
-                    self.execute_parts(lists, order, &first);
-                    self.execute_parts(more, behind, &second);
+                    self.execute_islands(lists, order, &first, island_budget);
+                    self.execute_islands(more, behind, &second, island_budget);
                 }
                 Err((lists, order)) => self.send_late(lists, order, parts),
             }
@@ -7219,14 +7229,15 @@ impl Host {
         };
         // That list runs first, and is one of the submission's from here on.
         let with: Vec<&HostList>;
-        let runs = match &own {
-            Some(own) => {
-                with = std::iter::once(own.list()).chain(runs.iter().copied()).collect();
+        let has_prelude = own.as_ref().and_then(card_steps::Taken::list).is_some();
+        let runs = match own.as_ref().and_then(card_steps::Taken::list) {
+            Some(prelude) => {
+                with = std::iter::once(prelude).chain(runs.iter().copied()).collect();
                 &with[..]
             }
             None => runs,
         };
-        let parts: Vec<usize> = parts.iter().map(|&n| n + usize::from(own.is_some())).collect();
+        let parts: Vec<usize> = parts.iter().map(|&n| n + usize::from(has_prelude)).collect();
         // The plan for two queues: the textures' states before the preludes
         // move them.
         let probe = two_queues::on().then(|| two_queues::probe(runs));
@@ -7341,7 +7352,7 @@ impl Host {
         }
         stage.next("submit: the lists' steps");
         for list in runs {
-            list.run_deferred(&mut batch, &air, |i| own.as_ref().is_some_and(|own| own.takes(list, i)));
+            list.run_deferred(&mut batch, &air, own.as_ref());
             firsts.push(lists.len());
             // (None unless `VICTORY_PRELUDE_UPLOADS=1`.)
             let uploads = list.prelude_uploads(&mut batch);
@@ -7396,7 +7407,7 @@ impl Host {
         if let Some(probe) = probe {
             let finished = FINISHED.load(Ordering::Acquire);
             let carded = card.is_some() || take.is_some();
-            two_queues::place(probe, this_submission, carded, own.is_some(), runs.len(), finished);
+            two_queues::place(probe, this_submission, carded, has_prelude, runs.len(), finished);
         }
         // The sends are taken: from here on the references hold what the
         // copies in the lists put.
@@ -9404,7 +9415,9 @@ impl HostList {
     /// lists of a submission, through many ranges). Copies and fills that
     /// `taken` names (by their place) are left out: they are done on the
     /// card ([`card_steps`]).
-    fn run_deferred(&self, batch: &mut Batch, air: &[(usize, usize)], taken: impl Fn(usize) -> bool) {
+    fn run_deferred(&self, batch: &mut Batch, air: &[(usize, usize)], taken: Option<&card_steps::Taken>) {
+        // Only populated for accepted snapshot redirects within this list.
+        let mut snapshots: ByCopy<Vec<u8>> = ByCopy::default();
         #[cfg(feature = "diagnostics")]
         use crate::copystat::{C, add};
         // The time and the bytes of the copies and fills, some 13,000 a
@@ -9419,7 +9432,7 @@ impl HostList {
             }
         }
         for (i, step) in deferred.copies.iter().enumerate() {
-            if matches!(step, Step::Copy(..) | Step::Fill(..)) && taken(i) {
+            if matches!(step, Step::Copy(..) | Step::Fill(..)) && taken.is_some_and(|t| t.takes(self, i)) {
                 continue;
             }
             let (started, copied) = match step {
@@ -9453,6 +9466,20 @@ impl HostList {
                         copies += 1;
                     }
                     crate::port::filled(src, len);
+                    if let Some(t) = taken
+                        && let Some((producer, offset)) = t.scratch_source(self, i)
+                        && let Some(snapshot) = snapshots.get(&producer) {
+                        // Exact slice proved before submission. Keep this
+                        // CPU fill at its original place, after the producer.
+                        let started = std::time::Instant::now();
+                        batch.fill();
+                        let slice = &snapshot[offset..offset + len];
+                        copy_mapped(dst as *mut u8, slice.as_ptr(), len, false);
+                        t.note_snapshot_fill();
+                        us += started.elapsed();
+                        bytes += len as u64;
+                        continue;
+                    }
                     if wide_fills() {
                         batch.fills.push((dst, src, len));
                         bytes += len as u64;
@@ -9472,9 +9499,12 @@ impl HostList {
                     if free {
                         batch.title_written();
                     }
-                    if let Some(bytes) = p.prepare(free) {
+                    let capture = taken.is_some_and(|t| t.capture_scratch(self, i));
+                    let (published, snapshot) = p.prepare(free, capture);
+                    if let Some(bytes) = published {
                         batch.placed.push((p.shadow.clone(), p.dst, bytes));
                     }
+                    if let Some(bytes) = snapshot { snapshots.insert(i, bytes); }
                     (started, p.len)
                 }
                 Step::Refresh(shadow, address, len) => {

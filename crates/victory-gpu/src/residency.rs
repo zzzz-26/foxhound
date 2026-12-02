@@ -18,6 +18,33 @@ fn memory_status() -> Option<MEMORYSTATUSEX> {
 // The texture sweep may run for seconds inside a single submitted frame.
 static NEXT_COMMIT_SAMPLE: AtomicU64 = AtomicU64::new(0);
 static AVAILABLE_COMMIT: AtomicU64 = AtomicU64::new(u64::MAX);
+static AVAILABLE_PHYSICAL: AtomicU64 = AtomicU64::new(u64::MAX);
+static STOCK_PAUSED: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn physical_growth_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_GROWTH_PHYSICAL"))
+}
+
+fn note_physical(free: u64) {
+    if !physical_growth_on() { return; }
+    AVAILABLE_PHYSICAL.store(free, Ordering::Relaxed);
+    let _ = STOCK_PAUSED.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |was|
+        Some(crate::memory_admission::physical_stock_pause(was, free)));
+}
+
+/// Only controls unused speculation. The regular commit floor remains active.
+pub(crate) fn physical_stock_paused() -> bool {
+    if !physical_growth_on() { return false; }
+    sample_commit(crate::host::coarse_ms());
+    STOCK_PAUSED.load(Ordering::Relaxed)
+}
+
+pub(crate) fn physical_critical() -> bool {
+    if !physical_growth_on() { return false; }
+    sample_commit(crate::host::coarse_ms());
+    AVAILABLE_PHYSICAL.load(Ordering::Relaxed) < 256 << 20
+}
 static RETRY_UPLOAD_AT: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) fn allocation_error(error: &windows::core::Error) {
@@ -51,6 +78,7 @@ fn sample_commit(now: u64) -> u64 {
         && let Some(status) = memory_status()
     {
         AVAILABLE_COMMIT.store(status.ullAvailPageFile, Ordering::Relaxed);
+        note_physical(status.ullAvailPhys);
     }
     AVAILABLE_COMMIT.load(Ordering::Relaxed)
 }
@@ -123,6 +151,7 @@ pub(crate) fn refresh() {
     let Some(status) = memory_status() else { return };
     let (physical, commit) = (status.ullAvailPhys, status.ullAvailPageFile);
     HEADROOM.store(physical.min(commit), Ordering::Relaxed);
+    note_physical(physical);
     // Opt-in release telemetry, at most once per five seconds. No GPU waits,
     // timestamp queries, or per-draw instrumentation.
     static LOG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -273,6 +302,8 @@ struct GrowthLedger {
     sampled: Option<u64>,
     video: Option<[u64; 4]>,
     commit: u64,
+    physical: Option<u64>,
+    physical_denied: u64,
     pending: [u64; 2],
     recent: [u64; 2],
     allowed: [u64; 2],
@@ -281,7 +312,7 @@ struct GrowthLedger {
     refunded: [u64; 2],
 }
 static GROWTH: std::sync::Mutex<GrowthLedger> = std::sync::Mutex::new(GrowthLedger {
-    sampled: None, video: None, commit: 0, pending: [0; 2], recent: [0; 2],
+    sampled: None, video: None, commit: 0, physical: None, physical_denied: 0, pending: [0; 2], recent: [0; 2],
     allowed: [0; 2], denied: [0; 2], made: [0; 2], refunded: [0; 2],
 });
 
@@ -318,7 +349,10 @@ pub(crate) fn reserve_growth(kind: GrowthKind, size: u64, optional: bool) -> Opt
     let mut state = GROWTH.lock().unwrap_or_else(|e| e.into_inner());
     if state.sampled.is_none_or(|t| now.saturating_sub(t) >= 32) {
         state.video = crate::host::host_made().and_then(|h| h.video_memory());
-        state.commit = memory_status().map_or(0, |m| m.ullAvailPageFile);
+        let status = memory_status();
+        state.commit = status.as_ref().map_or(0, |m| m.ullAvailPageFile);
+        state.physical = status.as_ref().map(|m| m.ullAvailPhys);
+        if let Some(free) = state.physical { note_physical(free); }
         state.sampled = Some(now);
         state.recent = [0; 2];
     }
@@ -327,7 +361,10 @@ pub(crate) fn reserve_growth(kind: GrowthKind, size: u64, optional: bool) -> Opt
     // Unknown budgets do not justify a new hard refusal on unsupported hosts;
     // the callers' original admission and allocation paths remain in force.
     let allowed = state.video.is_none_or(|v| growth_fits(kind, bytes, v, state.commit, charged));
-    if !allowed || state.pending[i].checked_add(bytes).is_none() {
+    let physical_ok = !physical_growth_on() || kind != GrowthKind::Nonlocal
+        || crate::memory_admission::physical_growth_fits(bytes, state.physical, charged[i]);
+    if !physical_ok { state.physical_denied += 1; }
+    if !allowed || !physical_ok || state.pending[i].checked_add(bytes).is_none() {
         state.denied[i] += 1;
         return None;
     }
@@ -338,10 +375,10 @@ pub(crate) fn reserve_growth(kind: GrowthKind, size: u64, optional: bool) -> Opt
 
 fn log_growth() {
     if !unified_growth() { return; }
-    let (allowed, denied, pending, recent, made, refunded) = {
+    let (allowed, denied, pending, recent, made, refunded, physical_denied) = {
         let mut s = GROWTH.lock().unwrap_or_else(|e| e.into_inner());
         (std::mem::take(&mut s.allowed), std::mem::take(&mut s.denied), s.pending, s.recent,
-            std::mem::take(&mut s.made), std::mem::take(&mut s.refunded))
+            std::mem::take(&mut s.made), std::mem::take(&mut s.refunded), std::mem::take(&mut s.physical_denied))
     };
     tracing::info!(local_allowed = allowed[0], local_denied = denied[0],
         nonlocal_allowed = allowed[1], nonlocal_denied = denied[1],
@@ -350,4 +387,8 @@ fn log_growth() {
         made_local_kib = made[0] >> 10, made_nonlocal_kib = made[1] >> 10,
         refunded_local_kib = refunded[0] >> 10, refunded_nonlocal_kib = refunded[1] >> 10,
         "stage12 coordinated growth");
+    if physical_growth_on() {
+        tracing::info!(physical_denied, physical_free_mib = AVAILABLE_PHYSICAL.load(Ordering::Relaxed) >> 20,
+            stock_paused = STOCK_PAUSED.load(Ordering::Relaxed), "stage13 physical admission");
+    }
 }

@@ -202,6 +202,20 @@ pub(super) fn forward_on() -> bool {
 }
 static FORWARD: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
+fn range_forward_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_CARD_STEPS_RANGE_FORWARD"))
+}
+static RANGE_FORWARD: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+// Conflict sets are indexed once per producer. A fill needs only its own
+// slice, not a proof that the whole possibly much larger copy is unchanged.
+fn slice_conflict(source: (usize, usize), dest: (usize, usize),
+    source_writes: &[(usize, usize)], other_copies: &[(usize, usize)]) -> bool {
+    touched(source_writes, source) || touched(other_copies, source) || touched(other_copies, dest)
+}
+
+
 /// A direct GPU copy can supply a subsequent constant fill from the original
 /// source, but only when the whole source range still denotes the same
 /// bytes at the prelude. No partial, chained, scratch-sourced or overlapping
@@ -256,20 +270,42 @@ fn forward_placed_fills(does: &mut [Does], steps: &[(usize,usize)],
         let Some(p) = steps.iter().position(|&k| k == key) else { continue; };
         let Does::Placed { dst, src, len } = does[p] else { continue; };
         let Some(end) = src.checked_add(len) else { continue; };
-        if !read_blocked(written, src, len) || !source.forward_source_ok() { continue; }
-        // The holder must be exactly the resource used by the original copy.
-        if !holder(&writers, src, end).is_ok_and(|s| Arc::ptr_eq(&s, &source)) { continue; }
+        let ranged = range_forward_on();
         let Some(dest_end) = dst.checked_add(len) else { continue; };
-        if elsewhere(does, dest_key, dst, dest_end) { continue; }
-        // Do the costly proof once per producer, not once per fill.
+        if (!ranged && !read_blocked(written, src, len)) || !source.forward_source_ok() || elsewhere(does, dest_key, dst, dest_end) { continue; }
         let srange = (src,end);
         let drange = (dst,dest_end);
-        if meet(srange,drange) || gpu_writes.iter().any(|&r| meet(r,srange)) { continue; }
-        if does.iter().enumerate().any(|(j,d)| j != p && match *d {
-            Does::Copy { dst,len,.. } | Does::Placed { dst,len,.. } =>
-                dst.checked_add(len).is_none_or(|end| meet((dst,end),srange) || meet((dst,end),drange)),
-            _ => false,
-        }) { continue; }
+        if meet(srange,drange) { continue; }
+        // The original placed GPU copy still reads the *entire* source.
+        // A slice-only owner proof cannot authorize that copy when another
+        // in-flight resource owns some of its other bytes.
+        if !holder(&writers, src, end).is_ok_and(|s| Arc::ptr_eq(&s, &source)) { continue; }
+        let mut copy_writes = Vec::new();
+        let mut shader_writes = Vec::new();
+        if ranged {
+            if !touched(written,srange) && !touched(written,drange) { continue; }
+            // These conflict sets deliberately include writes anywhere in
+            // the submission, not only the commands immediately before the
+            // consumer. The prelude still runs before the entire batch.
+            for (j,d) in does.iter().enumerate() {
+                if j == p { continue; }
+                if let Does::Copy { dst,len,.. } | Does::Placed { dst,len,.. } = *d {
+                    let Some(end) = dst.checked_add(len) else { return Vec::new(); };
+                    copy_writes.push((dst,end));
+                }
+            }
+            join_ranges(&mut copy_writes, []);
+            join_ranges(&mut shader_writes, gpu_writes.iter().copied());
+        } else {
+            if gpu_writes.iter().any(|&r| meet(r,srange)) { continue; }
+            if does.iter().enumerate().any(|(j,d)| j != p && match *d {
+                Does::Copy { dst,len,.. } | Does::Placed { dst,len,.. } =>
+                    dst.checked_add(len).is_none_or(|end| meet((dst,end),srange) || meet((dst,end),drange)),
+                _ => false,
+            }) { continue; }
+        }
+        let mut proven: HashMap<(usize, usize), bool> = HashMap::default();
+        let mut mapped_dest = None;
         for i in p+1..does.len() {
             // Slots are private volatile descriptors rewritten by the proven
             // existing prelude path. Do not extend this to arbitrary upload
@@ -278,6 +314,24 @@ fn forward_placed_fills(does: &mut [Does], steps: &[(usize,usize)],
             let Does::Fill { src: read, len: n, to: true, .. } = does[i] else { continue; };
             if fill_is_titles(read, n) { continue; }
             if let Some(at) = forward_range(srange,drange,read,n) {
+                if ranged {
+                    RANGE_FORWARD[0].fetch_add(1, Ordering::Relaxed);
+                    let (Some(last), Some(read_end)) = (at.checked_add(n), read.checked_add(n)) else { continue; };
+                    if !read_blocked(written, at, n) || slice_conflict((at,last), (read,read_end), &shader_writes, &copy_writes) {
+                        RANGE_FORWARD[1].fetch_add(1, Ordering::Relaxed);
+                        continue;
+                    }
+                    // An unmapped destination would not receive these
+                    // bytes in the original CPU preparation path.
+                    if !*mapped_dest.get_or_insert_with(|| mapped(dst, dest_end, &mut HashMap::default())) { continue; }
+                    // Verify the actual owning Shadow of this exact range.
+                    // Recheck again during Op construction as in Stage 12.
+                    if !*proven.entry((at,n)).or_insert_with(|| holder(&writers, at, last).is_ok_and(|s| Arc::ptr_eq(&s, &source))) {
+                        RANGE_FORWARD[2].fetch_add(1, Ordering::Relaxed);
+                        continue;
+                    }
+                    RANGE_FORWARD[3].fetch_add(1, Ordering::Relaxed);
+                }
                 redirects.push((i, at, n, source.clone()));
             }
         }
@@ -290,6 +344,100 @@ fn forward_placed_fills(does: &mut [Does], steps: &[(usize,usize)],
         owners.push((i,owner));
     }
     owners
+}
+
+// A second kind of dependency: the producer already has the exact bytes
+// on the CPU, in its private upload snapshot, but its destination cannot
+// be updated in title memory until earlier GPU writes have landed. Keep
+// the fill at its original CPU position rather than issuing a GPU prelude.
+fn scratch_forward_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_CARD_STEPS_SCRATCH_FORWARD"))
+}
+static SCRATCH_FORWARD: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+
+#[derive(Clone, Copy)]
+struct ScratchRedirect {
+    fill: (usize, usize),
+    producer: (usize, usize),
+    offset: usize,
+}
+
+fn scratch_slice(dst: usize, len: usize, src: usize, n: usize) -> Option<usize> {
+    let end = dst.checked_add(len)?;
+    (n != 0 && src >= dst && src.checked_add(n)? <= end).then(|| src - dst)
+}
+
+/// Resolve independent contained reads from their exact CPU snapshot. All
+/// other reads (including CPU-only fills, other copies and partial spans)
+/// remain subject to the ordinary all-blockers proof. Limit to one recording
+/// and reject repeated lists, unknown CPU steps and intersecting producers.
+fn scratch_redirects(does: &mut [Does], steps: &[(usize, usize)],
+    dests: &[Option<FillTo>], written: &[(usize, usize)], runs: &[&HostList]) -> Vec<ScratchRedirect> {
+    if does.len() > 32768 || runs.iter().enumerate().any(|(i,l)| runs[..i].iter().any(|r| std::ptr::eq(*r,*l))) {
+        return Vec::new();
+    }
+    let mut producers = Vec::new();
+    for list in runs {
+        for (i, step) in list.deferred().copies.iter().enumerate() {
+            match step {
+                Step::Run(_) => return Vec::new(),
+                Step::Placed(p) => {
+                    if matches!(p.waits(written), place::Waits::Yes) { return Vec::new(); }
+                    if p.cpu_source() && p.shadow.forward_source_ok() && touches(written, p.dst, p.dst + p.len) {
+                        producers.push(((std::ptr::from_ref(*list) as usize, i), Arc::as_ptr(&p.shadow) as usize));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    if producers.is_empty() || producers.len() > 32 { return Vec::new(); }
+    let mut redirects = Vec::new();
+    let mut room = HashMap::default();
+    let mut captured = 0usize;
+    for (key, owner) in producers {
+        let Some(p) = steps.iter().position(|&k| k == key) else { continue; };
+        let Does::Placed { dst, src, len } = does[p] else { continue; };
+        let (Some(dst_end), Some(src_end)) = (dst.checked_add(len), src.checked_add(len)) else { continue; };
+        if len == 0 || len > 256 << 10 || captured.saturating_add(len) > 2 << 20 { continue; }
+        let (d, r) = ((dst, dst_end), (src, src_end));
+        if meet(d, r) || touches(written, src, src_end) || elsewhere(does, owner, dst, dst_end) { continue; }
+        // Neither CPU preparation nor the prelude may overwrite any part
+        // of the producer's source or destination. This also excludes
+        // ambiguous copy chains and aliases until their ownership is known.
+        if does.iter().enumerate().any(|(j, step)| j != p && match *step {
+            Does::Copy { dst, len, .. } | Does::Placed { dst, len, .. } =>
+                dst.checked_add(len).is_none_or(|end| meet((dst,end),d) || meet((dst,end),r)),
+            _ => false,
+        }) { continue; }
+        let first = redirects.len();
+        for i in p+1..does.len() {
+            if steps[i].0 != key.0 { break; }
+            if !matches!(&dests[i], Some(FillTo::Slot(..))) { continue; }
+            let Does::Fill { src: read, len: n, to: true, .. } = does[i] else { continue; };
+            if let Some(offset) = scratch_slice(dst, len, read, n) {
+                if fill_is_titles(read, n) { continue; }
+                redirects.push((i, ScratchRedirect { fill: steps[i], producer: key, offset }));
+            }
+        }
+        // The ordinary CPU copy would not write an unmapped destination.
+        // Check its complete extent, not merely the slices being forwarded.
+        if redirects.len() != first {
+            if !mapped(dst, dst_end, &mut room) { redirects.truncate(first); }
+            else { captured += len; }
+        }
+    }
+    redirects.sort_unstable_by_key(|r| r.0);
+    if redirects.windows(2).any(|w| w[0].0 == w[1].0) { return Vec::new(); }
+    let mut out = Vec::with_capacity(redirects.len());
+    for (i, redirect) in redirects {
+        // This fill reads a private, already captured CPU snapshot, not
+        // title memory. It must not enter the GPU's prelude selection.
+        does[i] = Does::Read { from: 0, to: 0, asked: false };
+        out.push(redirect);
+    }
+    out
 }
 
 /// The first remaining reader of a copy at its place whose source or destination
@@ -974,6 +1122,64 @@ pub(super) fn cut_for(runs: &[&HostList]) -> Option<usize> {
     cut
 }
 
+fn islands_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_CARD_STEPS_ISLANDS"))
+}
+static ISLANDS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+// For a fixed flight snapshot, readiness of an ordered prefix is monotone:
+// adding steps cannot remove any CPU read, write or alias hazard. Find the
+// largest prefix requiring no wait, without repeatedly planning all prefixes.
+fn ready_prefix(n: usize, mut ready: impl FnMut(usize) -> bool) -> usize {
+    let (mut lo, mut hi) = (0, n);
+    while lo < hi {
+        let mid = lo + (hi - lo).div_ceil(2);
+        if ready(mid) { lo = mid; } else { hi = mid - 1; }
+    }
+    lo
+}
+
+/// A hard CPU/alias dependency in a later recording must not prevent an
+/// independent earlier island from reaching the GPU. Only partition when
+/// the ordinary prelude cannot already resolve the entire batch. Keep the
+/// original per-list ordering and re-run the normal coherence checks after
+/// every actual split. The caller bounds additional splits per original batch.
+pub(super) fn island_cut(runs: &[&HostList]) -> Option<usize> {
+    if !islands_on() || stage() == 0 || !relay_exact() || !(2..=64).contains(&runs.len()) { return None; }
+    let (written, copies) = {
+        let l = line();
+        if l.written.is_empty() { return None; }
+        (l.written.clone(), copies(&l))
+    };
+    let alias = copied_read(&copies, runs);
+    if !alias && blocked_by(&written, runs, false).is_none() { return None; }
+    ISLANDS[0].fetch_add(1, Ordering::Relaxed);
+    let ready = ready_prefix(runs.len() - 1, |n| {
+        let prefix = &runs[..n];
+        blocked_by(&written, prefix, false).is_none() && !copied_read(&copies, prefix)
+    });
+    if ready == 0 { return None; }
+    if !alias {
+        let (does, _) = does_of(&written, runs);
+        match plan(&does, stage(), placed_order(), &mut None) {
+            // The existing prelude handles this case; don't break its
+            // coalescing. Placed hazards belong to the older partitioner
+            // or the new snapshot resolver, not this fallback.
+            Ok(_) => return None,
+            Err(reason) if reason == BEHIND_PLACED => return None,
+            Err(_) => {}
+        }
+    }
+    ISLANDS[1].fetch_add(1, Ordering::Relaxed);
+    Some(ready)
+}
+
+pub(super) fn island_applied(lists: usize) {
+    ISLANDS[2].fetch_add(1, Ordering::Relaxed);
+    ISLANDS[3].fetch_add(lists as u64, Ordering::Relaxed);
+}
+
 pub(super) fn partition_applied() {
     if partition_on() { PARTITIONS[3].fetch_add(1, Ordering::Relaxed); }
 }
@@ -1334,7 +1540,10 @@ static READS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0
 /// for the submission to run first, and the steps the CPU leaves out (their
 /// list by address, their place in it).
 pub(super) struct Taken {
-    own: Own,
+    // A scratch-only dependency island needs no extra GPU list.
+    own: Option<Own>,
+    scratch: HashMap<(usize, usize), (usize, usize)>,
+    scratch_producers: std::collections::HashSet<(usize, usize)>,
     steps: std::collections::HashSet<(usize, usize), std::hash::BuildHasherDefault<AddressHash>>,
     copied: Vec<(Arc<Shadow>, usize, usize)>,
     /// The slots it fills, if they are written later ([`Host::card_steps`]).
@@ -1383,8 +1592,18 @@ impl Slots {
 }
 
 impl Taken {
-    pub(super) fn list(&self) -> &HostList {
-        &self.own.list
+    pub(super) fn list(&self) -> Option<&HostList> {
+        self.own.as_ref().map(|own| &own.list)
+    }
+
+    pub(super) fn scratch_source(&self, list: &HostList, i: usize) -> Option<(usize, usize)> {
+        self.scratch.get(&(std::ptr::from_ref(list) as usize, i)).copied()
+    }
+
+    pub(super) fn note_snapshot_fill(&self) { SCRATCH_FORWARD[5].fetch_add(1, Ordering::Relaxed); }
+
+    pub(super) fn capture_scratch(&self, list: &HostList, i: usize) -> bool {
+        self.scratch_producers.contains(&(std::ptr::from_ref(list) as usize, i))
     }
 
     /// The slots left for later, to write before the submission's lists go
@@ -1411,8 +1630,10 @@ impl Taken {
     pub(super) fn landed(self) {
         // The host copies its steps held go; its commands stay until the
         // next use resets it.
-        drop(std::mem::take(&mut *self.own.list.deferred()));
-        POOL.lock().unwrap_or_else(|e| e.into_inner()).push(self.own);
+        if let Some(own) = self.own {
+            drop(std::mem::take(&mut *own.list.deferred()));
+            POOL.lock().unwrap_or_else(|e| e.into_inner()).push(own);
+        }
     }
 }
 
@@ -1461,7 +1682,17 @@ impl Host {
             return Err(reason);
         }
         let mut forwarded = Vec::new();
-        let chosen = match plan(&does, stage(), placed_order() || by_source, &mut None) {
+        let mut scratch = HashMap::default();
+        let mut scratch_producers = std::collections::HashSet::new();
+        if scratch_forward_on() && !by_source && does.iter().any(|d| matches!(d, Does::Placed { .. })) {
+            SCRATCH_FORWARD[0].fetch_add(1, Ordering::Relaxed);
+            for redirect in scratch_redirects(&mut does, &steps, &dests, written, runs) {
+                scratch.insert(redirect.fill, (redirect.producer.1, redirect.offset));
+                scratch_producers.insert(redirect.producer);
+            }
+            SCRATCH_FORWARD[1].fetch_add(scratch.len() as u64, Ordering::Relaxed);
+        }
+        let chosen = match plan(&does, stage(), placed_order() || by_source || !scratch.is_empty(), &mut None) {
             Err(BEHIND_PLACED) if forward_on() && !by_source => {
                 FORWARD[0].fetch_add(1, Ordering::Relaxed);
                 forwarded = forward_placed_fills(&mut does, &steps, &dests, written, runs);
@@ -1472,8 +1703,20 @@ impl Host {
             }
             other => other?,
         };
+        if !scratch.is_empty() {
+            // The old wait is still necessary if any unresolved reader of
+            // an in-flight placed destination remains. Also do not allow
+            // a rewritten fill to hide a hazard from the original plan.
+            if let Some(reason) = placed_read_on_cpu(&does, written) { return Err(reason); }
+        }
         if chosen.is_empty() {
-            return Ok(None);
+            if scratch.is_empty() { return Ok(None); }
+            SCRATCH_FORWARD[2].fetch_add(1, Ordering::Relaxed);
+            SCRATCH_FORWARD[3].fetch_add(scratch.len() as u64, Ordering::Relaxed);
+            SCRATCH_FORWARD[4].fetch_add(1, Ordering::Relaxed);
+            spent.end();
+            return Ok(Some(Taken { own: None, steps: Default::default(), copied: Vec::new(), slots: None,
+                scratch, scratch_producers }));
         }
         spent.next("steps on the card: what holds their bytes");
         let mut writers = {
@@ -1706,8 +1949,14 @@ impl Host {
             FORWARD[2].fetch_add(1, Ordering::Relaxed);
             FORWARD[3].fetch_add(forwarded.len() as u64, Ordering::Relaxed);
         }
+        if !scratch.is_empty() {
+            SCRATCH_FORWARD[2].fetch_add(1, Ordering::Relaxed);
+            SCRATCH_FORWARD[3].fetch_add(scratch.len() as u64, Ordering::Relaxed);
+        }
         Ok(Some(Taken {
-            own,
+            own: Some(own),
+            scratch,
+            scratch_producers,
             steps: chosen.iter().map(|&(i, _)| steps[i]).collect(),
             copied,
             slots,
@@ -1805,6 +2054,18 @@ pub(super) fn log(frames: f64) {
     if forward_on() {
         let [attempts, candidates, accepted, fills] = FORWARD.each_ref().map(|s| s.swap(0, Ordering::Relaxed));
         tracing::info!(attempts, candidates, accepted, fills, "stage12 forwarded constant fills");
+    }
+    if range_forward_on() && forward_on() {
+        let [slices, conflicts, owner_refused, proven] = RANGE_FORWARD.each_ref().map(|s| s.swap(0, Ordering::Relaxed));
+        tracing::info!(slices, conflicts, owner_refused, proven, "stage13 range forwarding");
+    }
+    if islands_on() {
+        let [attempts, cuts, applied, advanced_lists] = ISLANDS.each_ref().map(|s| s.swap(0, Ordering::Relaxed));
+        tracing::info!(attempts, cuts, applied, advanced_lists, "stage13 dependency islands");
+    }
+    if scratch_forward_on() {
+        let [attempts, candidates, accepted, fills, no_prelude, executed_fills] = SCRATCH_FORWARD.each_ref().map(|s| s.swap(0, Ordering::Relaxed));
+        tracing::info!(attempts, candidates, accepted, fills, no_prelude, executed_fills, "stage13 CPU snapshot forwarding");
     }
     let refusals = std::mem::take(&mut *REFUSALS.lock().unwrap_or_else(|e| e.into_inner()));
     if !refusals.is_empty() {
@@ -2569,4 +2830,54 @@ mod stage12_forward_tests {
         assert!(placed_read_on_cpu(&steps,&[(2000,2256)]).is_none());
     }
 
+}
+
+#[cfg(test)]
+mod stage13_scratch_tests {
+    use super::*;
+    #[test]
+    fn exact_snapshot_slices_only() {
+        assert_eq!(scratch_slice(1000,256,1016,32),Some(16));
+        assert_eq!(scratch_slice(1000,256,1000,256),Some(0));
+        assert_eq!(scratch_slice(1000,256,999,2),None);
+        assert_eq!(scratch_slice(1000,256,1250,7),None);
+        assert_eq!(scratch_slice(1000,256,1000,0),None);
+        assert_eq!(scratch_slice(usize::MAX,8,usize::MAX,1),None);
+    }
+    #[test]
+    fn snapshot_fill_no_longer_needs_a_gpu_prelude() {
+        let placed = Does::Placed { dst: 1000, src: 2000, len: 256 };
+        let fill = Does::Fill { src: 1016, len: 32, asked: true, to: true };
+        assert_eq!(plan(&[placed,fill], 2, true, &mut None),Err(BEHIND_PLACED));
+        let resolved = Does::Read { from:0, to:0, asked:false };
+        assert_eq!(plan(&[placed,resolved], 2, true, &mut None),Ok(Vec::new()));
+        assert!(placed_read_on_cpu(&[placed,resolved],&[(1000,1256)]).is_none());
+        assert!(placed_read_on_cpu(&[placed,resolved,fill],&[(1000,1256)]).is_some());
+    }
+}
+
+#[cfg(test)]
+mod stage13_island_tests {
+    use super::*;
+    #[test]
+    fn prefix_search_finds_exact_boundary() {
+        for n in 0..=64 {
+            for boundary in 0..=n {
+                assert_eq!(ready_prefix(n, |i| i <= boundary), boundary);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod stage13_range_tests {
+    use super::*;
+    #[test]
+    fn unrelated_writes_do_not_poison_a_disjoint_slice() {
+        let shader = [(100,140), (160,180)];
+        let copies = [(240,260)];
+        assert!(!slice_conflict((140,160),(280,300),&shader,&copies));
+        assert!(slice_conflict((139,160),(280,300),&shader,&copies));
+        assert!(slice_conflict((140,160),(259,280),&shader,&copies));
+    }
 }

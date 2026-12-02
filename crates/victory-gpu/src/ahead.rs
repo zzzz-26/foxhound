@@ -125,7 +125,8 @@ fn fill() {
     let mut said = false;
     let mut recovering = false;
     loop {
-        let coordinated_critical = crate::residency::unified_growth() && crate::residency::commit_headroom() < (768 << 20);
+        let coordinated_critical = crate::residency::unified_growth()
+            && (crate::residency::commit_headroom() < (768 << 20) || crate::residency::physical_stock_paused());
         if coordinated_critical || (crate::residency::trim_speculative() && (crate::residency::pressured() || crate::residency::critical_commit())) {
             recovering = true;
             let shared = trim_stock(&SHARED, 0);

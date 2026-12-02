@@ -43,12 +43,172 @@ pub(super) fn on() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_COPIES_IN_PLACE").is_none_or(|v| v != "0"))
 }
 
+pub(super) fn ordered_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_CARD_STEPS_NATIVE"))
+}
+static ORDERED: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+pub(super) fn log_ordered() {
+    if deferred_mirror_on() {
+        let [candidates, eligible, skipped, bytes] =
+            MIRRORS.each_ref().map(|n| n.swap(0, Ordering::Relaxed));
+        tracing::info!(
+            candidates,
+            eligible,
+            skipped,
+            bytes,
+            "stage14 deferred GPU mirrors"
+        );
+    }
+    if !ordered_on() {
+        return;
+    }
+    let [candidates, copies, bytes, local, nonlocal, reused] =
+        ORDERED.each_ref().map(|n| n.swap(0, Ordering::Relaxed));
+    tracing::info!(
+        candidates,
+        copies,
+        bytes,
+        local,
+        nonlocal,
+        reused,
+        "stage14 native constant copies"
+    );
+}
+
+// Private list-owned scratch. Every CBV has a distinct aligned slice and
+// is filled at its actual position on the native GPU list. No CPU Fill
+// or all-submission prelude is emitted for these bytes.
+const CONSTANT_ARENA: u64 = 64 << 10;
+const CONSTANT_ARENAS: usize = 4;
+fn constant_read_state() -> D3D12_RESOURCE_STATES {
+    D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER
+        | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE
+        | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
+}
+fn contained(start: usize, end: usize, at: usize, len: usize) -> bool {
+    len != 0 && start <= at && at.checked_add(len).is_some_and(|last| last <= end)
+}
+
+impl HostList {
+    pub(crate) fn ordered_constant(&self, address: u64, len: u64) -> Option<(ID3D12Resource, u64)> {
+        if !ordered_on() || len == 0 || len > CONSTANT_ARENA {
+            return None;
+        }
+        let at = usize::try_from(address).ok()?;
+        let bytes = usize::try_from(len).ok()?;
+        let mut d = self.deferred();
+        let (_, _, from) = d
+            .ordered_placed
+            .iter()
+            .rev()
+            .find(|(a, b, _)| contained(*a, *b, at, bytes))?;
+        let from = from.clone();
+        if from.in_place() || from.left(address) < len {
+            return None;
+        }
+        ORDERED[0].fetch_add(1, Ordering::Relaxed);
+        if let Some(&(i, offset)) = d.ordered_filled.get(&(at, bytes)) {
+            let b = &d.ordered_constants[i].0;
+            ORDERED[5].fetch_add(1, Ordering::Relaxed);
+            return Some((b.clone(), unsafe { b.GetGPUVirtualAddress() } + offset));
+        }
+        let host = host()?;
+        let padded = len.next_multiple_of(256);
+        let found = d
+            .ordered_constants
+            .iter()
+            .position(|(_, used)| *used + padded <= CONSTANT_ARENA);
+        let i = match found {
+            Some(i) => i,
+            None => {
+                if d.ordered_constants.len() >= CONSTANT_ARENAS {
+                    return None;
+                }
+                use crate::memory_admission::GrowthKind;
+                let local =
+                    crate::residency::reserve_growth(GrowthKind::Local, CONSTANT_ARENA, true)
+                        .and_then(|p| p.make(|| host.uav_buffer(CONSTANT_ARENA)));
+                let buffer = if let Some(b) = local {
+                    ORDERED[3].fetch_add(1, Ordering::Relaxed);
+                    b
+                } else {
+                    let b = crate::residency::reserve_growth(
+                        GrowthKind::Nonlocal,
+                        CONSTANT_ARENA,
+                        true,
+                    )?
+                    .make(|| host.shared_buffer_now(CONSTANT_ARENA).map(|(b, _)| b))?;
+                    ORDERED[4].fetch_add(1, Ordering::Relaxed);
+                    b
+                };
+                name(&buffer, || "ordered constant arena".into());
+                d.ordered_constants.push((buffer, 0));
+                d.ordered_constants.len() - 1
+            }
+        };
+        let (buffer, used) = &mut d.ordered_constants[i];
+        let offset = *used;
+        let before = if offset == 0 {
+            D3D12_RESOURCE_STATE_COMMON
+        } else {
+            constant_read_state()
+        };
+        // Same source ordering convention as place_copy. Scratch is never
+        // aliased with a title resource, and its explicit transitions match
+        // the last use; close restores COMMON for list replay.
+        unsafe {
+            wait_for_all(host, &self.list);
+            self.list.ResourceBarrier(&[transition(
+                buffer,
+                before,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+            )]);
+            self.list
+                .CopyBufferRegion(&*buffer, offset, &from.buffer, from.offset(address), len);
+            self.list.ResourceBarrier(&[transition(
+                buffer,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                constant_read_state(),
+            )]);
+        }
+        *used += padded;
+        let gpu = unsafe { buffer.GetGPUVirtualAddress() } + offset;
+        ORDERED[1].fetch_add(1, Ordering::Relaxed);
+        ORDERED[2].fetch_add(len, Ordering::Relaxed);
+        let result = (buffer.clone(), gpu);
+        if d.ordered_filled.len() < 1024 {
+            d.ordered_filled.insert((at, bytes), (i, offset));
+        }
+        Some(result)
+    }
+
+    pub(super) fn ordered_constants_common(&self) {
+        if !ordered_on() {
+            return;
+        }
+        let d = self.deferred();
+        if d.ordered_constants.is_empty() {
+            return;
+        }
+        let barriers: Vec<_> = d
+            .ordered_constants
+            .iter()
+            .map(|(b, _)| transition(b, constant_read_state(), D3D12_RESOURCE_STATE_COMMON))
+            .collect();
+        unsafe {
+            self.list.ResourceBarrier(&barriers);
+        }
+    }
+}
+
 /// The most bytes copied out of memory shaders do not write.
 const MOST: usize = 8 << 20;
 
 /// Since the last frame-rate line: copies at their place, their bytes, those
 /// out of a host copy, and texture copies out of one.
-pub(super) static STATS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+pub(super) static STATS: [std::sync::atomic::AtomicU64; 4] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
 /// What the CPU does at submission for a copy at its place in a list.
 pub(super) struct Placed {
@@ -66,7 +226,9 @@ pub(super) struct Placed {
 
 impl Placed {
     /// The placed GPU copy uses an upload snapshot of CPU title memory.
-    pub(super) fn cpu_source(&self) -> bool { self.from.is_some() }
+    pub(super) fn cpu_source(&self) -> bool {
+        self.from.is_some()
+    }
 
     /// Whether flights that write `written` are waited for.
     pub(super) fn waits(&self, written: &[(usize, usize)]) -> Waits {
@@ -108,7 +270,10 @@ impl Placed {
         // If the flight has landed by preparation time, the original
         // CPU path is valid again. Do not redirect a fill in that case,
         // even if the destination mapping failed or changed.
-        ((read_into(self.dst as *const u8, &mut there) && there == bytes).then_some(bytes), None)
+        (
+            (read_into(self.dst as *const u8, &mut there) && there == bytes).then_some(bytes),
+            None,
+        )
     }
 }
 
@@ -121,12 +286,119 @@ pub(super) enum Waits {
     Yes,
 }
 
+pub(super) fn deferred_mirror_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_DEFER_GPU_MIRRORS"))
+}
+static MIRRORS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+// The GPU destination is authoritative until its normal landing. Never
+// defer an early CPU publication that another CPU consumer or alias in this
+// submission may require. Unknown callbacks veto the optimization.
+#[derive(Default)]
+pub(super) struct MirrorPlan {
+    allowed: std::collections::HashSet<(usize, usize)>,
+}
+impl MirrorPlan {
+    pub(super) fn for_runs(runs: &[&HostList]) -> Self {
+        if !deferred_mirror_on() || !runs.iter().any(|list| list.deferred().has_gpu_placed) {
+            return Self::default();
+        }
+        let mut candidates = Vec::new();
+        let mut cpu = Vec::new();
+        let mut aliases = Vec::new();
+        let mut placed = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for list in runs {
+            let key = *list as *const HostList as usize;
+            let d = list.deferred();
+            if !seen.insert(key) || d.forward_unknown {
+                return Self::default();
+            }
+            cpu.extend(d.forward_unbacked.iter().copied());
+            for (i, step) in d.copies.iter().enumerate() {
+                match step {
+                    &Step::Copy(dst, src, n) => {
+                        cpu.push((src, src.saturating_add(n)));
+                        cpu.push((dst, dst.saturating_add(n)));
+                    }
+                    &Step::Fill(_, src, n, _) => cpu.push((src, src.saturating_add(n))),
+                    Step::Texture(s) => {
+                        let (at, n) = s.memory();
+                        cpu.push((at, at.saturating_add(n)));
+                    }
+                    &Step::Plane((at, n), _) => cpu.push((at, at.saturating_add(n))),
+                    Step::Host(_, r) => cpu.push(*r),
+                    Step::Run(_) => return Self::default(),
+                    Step::Refresh(s, at, n) | Step::GpuWrite(s, at, n) => aliases.push((
+                        *at,
+                        at.saturating_add(*n),
+                        std::sync::Arc::as_ptr(s) as usize,
+                    )),
+                    Step::Placed(p) => {
+                        let end = p.dst.saturating_add(p.len);
+                        cpu.push((p.src, p.src.saturating_add(p.len)));
+                        placed.push((p.dst, end, key, i));
+                        if p.cpu_source() {
+                            cpu.push((p.dst, end));
+                        } else if p.shadow.forward_source_ok() && p.len != 0 {
+                            candidates.push((
+                                p.dst,
+                                end,
+                                std::sync::Arc::as_ptr(&p.shadow) as usize,
+                                key,
+                                i,
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        if candidates.is_empty() || candidates.len() > 256 {
+            return Self::default();
+        }
+        let mut joined = Vec::new();
+        join_ranges(&mut joined, cpu);
+        let mut out = Self::default();
+        for (a, b, owner, key, i) in candidates {
+            MIRRORS[0].fetch_add(1, Ordering::Relaxed);
+            if touches(&joined, a, b)
+                || aliases
+                    .iter()
+                    .any(|&(lo, hi, s)| s != owner && lo < b && a < hi)
+                || placed
+                    .iter()
+                    .any(|&(lo, hi, k, j)| (k, j) != (key, i) && lo < b && a < hi)
+            {
+                continue;
+            }
+            out.allowed.insert((key, i));
+            MIRRORS[1].fetch_add(1, Ordering::Relaxed);
+        }
+        out
+    }
+    pub(super) fn skips(&self, list: &HostList, i: usize, len: usize) -> bool {
+        if self
+            .allowed
+            .contains(&(list as *const HostList as usize, i))
+        {
+            MIRRORS[2].fetch_add(1, Ordering::Relaxed);
+            MIRRORS[3].fetch_add(len as u64, Ordering::Relaxed);
+            true
+        } else {
+            false
+        }
+    }
+}
+
 /// Whether a step of `runs` reads one of `ranges` on the CPU.
 pub(super) fn read_by(runs: &[&HostList], mut ranges: Vec<(usize, usize)>) -> bool {
     join_ranges(&mut ranges, []);
     runs.iter().any(|list| {
         list.deferred().copies.iter().any(|step| match step {
-            &Step::Copy(_, src, len) | &Step::Fill(_, src, len, _) => touches(&ranges, src, src + len),
+            &Step::Copy(_, src, len) | &Step::Fill(_, src, len, _) => {
+                touches(&ranges, src, src + len)
+            }
             Step::Texture(staging) => {
                 let (at, len) = staging.memory();
                 touches(&ranges, at, at + len)
@@ -241,18 +513,28 @@ impl HostList {
                         return false;
                     };
                     unsafe {
-                        self.list.CopyBufferRegion(&between, 0, &from.buffer, offset, len as u64);
-                        self.list.ResourceBarrier(&[transition(&between, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                        self.list
+                            .CopyBufferRegion(&between, 0, &from.buffer, offset, len as u64);
+                        self.list.ResourceBarrier(&[transition(
+                            &between,
+                            D3D12_RESOURCE_STATE_COPY_DEST,
+                            D3D12_RESOURCE_STATE_COPY_SOURCE,
+                        )]);
                         wait_for_all(host, &self.list);
-                        self.list.CopyBufferRegion(&to.buffer, at, &between, 0, len as u64);
+                        self.list
+                            .CopyBufferRegion(&to.buffer, at, &between, 0, len as u64);
                     }
                 } else {
-                    unsafe { self.list.CopyBufferRegion(&to.buffer, at, &from.buffer, offset, len as u64) };
+                    unsafe {
+                        self.list
+                            .CopyBufferRegion(&to.buffer, at, &from.buffer, offset, len as u64)
+                    };
                 }
                 STATS[2].fetch_add(1, Ordering::Relaxed);
             }
             (None, Some((from, offset, _))) => unsafe {
-                self.list.CopyBufferRegion(&to.buffer, at, from, *offset, len as u64);
+                self.list
+                    .CopyBufferRegion(&to.buffer, at, from, *offset, len as u64);
             },
             (None, None) => return false,
         }
@@ -261,15 +543,20 @@ impl HostList {
         STATS[1].fetch_add(len as u64, Ordering::Relaxed);
         to.gpu_writes(self, dst as u64, len as u64);
         let mut deferred = self.deferred();
+        deferred.placed_written(dst, len, to.clone());
+        deferred.has_gpu_placed |= scratch.is_none();
         deferred.copies.push(Step::Placed(Placed {
             dst,
             src,
             len,
             shadow: to,
             from: scratch.map(|s| s.2 as usize),
-            source: if super::card_steps::forward_on() { own } else { None },
+            source: if super::card_steps::forward_on() {
+                own
+            } else {
+                None
+            },
         }));
-        deferred.title_written();
         self.changed_something();
         true
     }
@@ -289,8 +576,18 @@ impl HostList {
         // SAFETY: an open list; live buffers, ranges inside them.
         unsafe {
             wait_for_all(host, &self.list);
-            self.list.CopyBufferRegion(&between, 0, &from.buffer, from.offset(src as u64), len as u64);
-            self.list.ResourceBarrier(&[transition(&between, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+            self.list.CopyBufferRegion(
+                &between,
+                0,
+                &from.buffer,
+                from.offset(src as u64),
+                len as u64,
+            );
+            self.list.ResourceBarrier(&[transition(
+                &between,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+            )]);
             wait_for_all(host, &self.list);
         }
         Some(between)
@@ -332,4 +629,15 @@ mod tests {
         );
         drop((card, pc));
     }
+}
+
+#[cfg(test)]
+#[test]
+fn stage14_native_containment_rejects_partial_and_overflow() {
+    assert!(contained(100, 300, 100, 200));
+    assert!(contained(100, 300, 200, 100));
+    assert!(!contained(100, 300, 200, 101));
+    assert!(!contained(100, 300, 99, 20));
+    assert!(!contained(100, usize::MAX, usize::MAX, 1));
+    assert!(!contained(100, 300, 200, 0));
 }

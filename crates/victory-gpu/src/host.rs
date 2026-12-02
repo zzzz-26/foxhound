@@ -462,7 +462,10 @@ fn sweep() {
     send::trim_adaptive();
     if crate::residency::pressured() {
         trim_spare_chunks();
-        if crate::residency::trim_speculative() { send::trim_spare(); card_steps::trim_idle(); }
+        if crate::residency::trim_speculative() {
+            send::trim_spare(); card_steps::trim_idle();
+            if place::ordered_on() { trim_list_uploads(); }
+        }
     }
     crate::pool::room(host().and_then(|h| h.video_memory()));
     crate::pipeline::trim_library();
@@ -3015,6 +3018,18 @@ fn take_list_upload(host: &Host, size: u64, shared: bool) -> Option<ListUpload> 
     Some(ListUpload { buffer, data: data as usize, size: make_size, shared })
 }
 
+fn trim_list_uploads() {
+    let dropped = {
+        let mut pool = LIST_UPLOAD_POOL.lock().unwrap_or_else(|e| e.into_inner());
+        pool.1 = 0;
+        std::mem::take(&mut pool.0)
+    };
+    if !dropped.is_empty() {
+        tracing::info!(buffers=dropped.len(), bytes=dropped.iter().map(|u|u.size).sum::<u64>(), "stage14 released idle list uploads");
+    }
+    drop(dropped);
+}
+
 fn give_list_uploads(uploads: Vec<ListUpload>) {
     if uploads.is_empty() {
         return;
@@ -3139,6 +3154,12 @@ struct Deferred {
     // Forwarding cannot assume that missing landing records mean no writes.
     forward_unbacked: Vec<(usize, usize)>,
     forward_unknown: bool,
+    has_gpu_placed: bool,
+    // Native-list ordered writes: exact destinations and the live resources
+    // they actually name. No address lookup may substitute another owner.
+    ordered_placed: Vec<(usize, usize, std::sync::Arc<crate::shadow::Shadow>)>,
+    ordered_constants: Vec<(ID3D12Resource, u64)>,
+    ordered_filled: std::collections::HashMap<(usize,usize),(usize,u64),std::hash::BuildHasherDefault<AddressHash>>,
     /// Ranges declared written by shaders since the list last wrote title
     /// memory (host copy, address, bytes): declaring them again would
     /// change nothing.
@@ -3197,6 +3218,21 @@ impl Deferred {
         self.refresh_coverage.clear();
         self.gpu_written.clear();
         self.filled.clear();
+        self.ordered_placed.clear();
+        self.ordered_filled.clear();
+    }
+
+    fn placed_written(&mut self, dst: usize, len: usize, shadow: std::sync::Arc<crate::shadow::Shadow>) {
+        if !place::ordered_on() { self.title_written(); return; }
+        let mut owners = std::mem::take(&mut self.ordered_placed);
+        self.title_written();
+        let Some(end) = dst.checked_add(len) else { return; };
+        // Latest producer wins. Partial overlaps are deliberately forgotten,
+        // not combined into an invented ownership proof.
+        owners.retain(|(a,b,_)| *b <= dst || end <= *a);
+        if owners.len() >= 32 { owners.remove(0); }
+        owners.push((dst,end,shadow));
+        self.ordered_placed = owners;
     }
 }
 
@@ -4868,6 +4904,7 @@ fn late_line(frames: f64) {
         );
     }
     card_steps::log(frames);
+    place::log_ordered();
     crate::port::log(frames);
     crate::picked::log(frames);
     #[cfg(feature = "diagnostics")]
@@ -7351,8 +7388,9 @@ impl Host {
             batch.refresh_ahead(runs, |list, i| own.as_ref().is_some_and(|own| own.takes(list, i)));
         }
         stage.next("submit: the lists' steps");
+        let mirrors = place::MirrorPlan::for_runs(runs);
         for list in runs {
-            list.run_deferred(&mut batch, &air, own.as_ref());
+            list.run_deferred(&mut batch, &air, own.as_ref(), &mirrors);
             firsts.push(lists.len());
             // (None unless `VICTORY_PRELUDE_UPLOADS=1`.)
             let uploads = list.prelude_uploads(&mut batch);
@@ -8082,6 +8120,7 @@ impl HostList {
         }
         self.batches_common();
         self.card_budget_out();
+        self.ordered_constants_common();
         self.take_coming();
         #[cfg(feature = "diagnostics")]
         if let Some((heap, back)) = self.stamps() {
@@ -8864,6 +8903,7 @@ impl HostList {
     /// memory at `src` as of the list's submission: one fill for every ask
     /// until the list next writes title memory.
     pub(crate) fn fill_scratch(&self, src: *const u8, len: u64) -> Option<u64> {
+        if let Some((_, gpu)) = self.ordered_constant(src as u64, len) { return Some(gpu); }
         let key = (src as usize, len as usize);
         let known = self.deferred().filled.get(&key).copied();
         if known.is_some() {
@@ -8939,8 +8979,13 @@ impl HostList {
     }
 
     pub(crate) fn note_unbacked_gpu_write(&self, address: u64, len: u64) {
-        if !card_steps::forward_on() || len == 0 { return; }
+        if !(card_steps::forward_on() || place::ordered_on() || place::deferred_mirror_on()) || len == 0 { return; }
         let mut deferred = self.deferred();
+        if place::ordered_on() {
+            let end = address.saturating_add(len);
+            deferred.ordered_placed.retain(|(a,b,_)| (*b as u64) <= address || end <= *a as u64);
+            deferred.ordered_filled.retain(|&(a,n),_| (a.saturating_add(n) as u64) <= address || end <= a as u64);
+        }
         if deferred.forward_unknown { return; }
         let Some(end) = address.checked_add(len).and_then(|v| usize::try_from(v).ok()) else {
             deferred.forward_unknown = true; return;
@@ -8967,6 +9012,11 @@ impl HostList {
         // Even a deduplicated GPU write is a barrier for the stronger range
         // proof. Other copies may alias these bytes.
         deferred.refresh_coverage.clear();
+        if place::ordered_on() && !deferred.ordered_placed.is_empty() {
+            let end = address.saturating_add(len);
+            deferred.ordered_placed.retain(|(a,b,s)| *b <= address || end <= *a || std::sync::Arc::ptr_eq(s, shadow));
+            deferred.ordered_filled.retain(|&(a,n),_| a.saturating_add(n) <= address || end <= a);
+        }
         if deferred.gpu_written.insert(key) || !declare_once() {
             deferred.copies.push(Step::GpuWrite(shadow.clone(), address, len));
         }
@@ -9415,7 +9465,7 @@ impl HostList {
     /// lists of a submission, through many ranges). Copies and fills that
     /// `taken` names (by their place) are left out: they are done on the
     /// card ([`card_steps`]).
-    fn run_deferred(&self, batch: &mut Batch, air: &[(usize, usize)], taken: Option<&card_steps::Taken>) {
+    fn run_deferred(&self, batch: &mut Batch, air: &[(usize, usize)], taken: Option<&card_steps::Taken>, mirrors: &place::MirrorPlan) {
         // Only populated for accepted snapshot redirects within this list.
         let mut snapshots: ByCopy<Vec<u8>> = ByCopy::default();
         #[cfg(feature = "diagnostics")]
@@ -9494,7 +9544,8 @@ impl HostList {
                     if crate::heap_marks::on() && crate::descriptor::in_shader_heap(p.dst, p.len) {
                         crate::heap_marks::prep_wrote();
                     }
-                    let free = !touches(air, p.src, p.src + p.len) && !touches(air, p.dst, p.dst + p.len);
+                    let free = !touches(air, p.src, p.src + p.len) && !touches(air, p.dst, p.dst + p.len)
+                        && !mirrors.skips(self,i,p.len);
                     batch.fill();
                     if free {
                         batch.title_written();

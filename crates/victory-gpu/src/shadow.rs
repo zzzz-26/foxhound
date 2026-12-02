@@ -1747,6 +1747,26 @@ fn sparse_snapshots() -> bool {
     *ON.get_or_init(|| crate::switch::on("VICTORY_SNAPSHOT_SPARSE")) && !keeps()
 }
 
+fn demand_snapshots() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_SNAPSHOT_DEMAND")) && !keeps()
+}
+
+fn snapshot_demand(n: usize, parts: &[(usize,usize)]) -> bool {
+    if n < 4*SNAP_GRANULE { return false; }
+    let mut pages = 0usize;
+    let mut reached = 0usize;
+    // Parts from write_ranges::uncovered are sorted and disjoint.
+    for &(a,b) in parts {
+        if a >= b { continue; }
+        let first = a / SNAP_GRANULE;
+        let last = b.div_ceil(SNAP_GRANULE);
+        pages += last.saturating_sub(first.max(reached));
+        reached = reached.max(last);
+    }
+    pages <= n.div_ceil(SNAP_GRANULE) / 2
+}
+
 struct SparseSnapshot {
     at: usize,
     bytes: usize,
@@ -1807,8 +1827,9 @@ enum Snapshot {
 }
 
 impl Snapshot {
-    fn new(n: usize) -> Self {
-        if sparse_snapshots() && n >= 8 << 20 && let Some(s) = SparseSnapshot::new(n) {
+    fn new(n: usize, parts: &[(usize,usize)]) -> Self {
+        if (sparse_snapshots() && n >= 8 << 20 || demand_snapshots() && snapshot_demand(n,parts))
+            && let Some(s) = SparseSnapshot::new(n) {
             return Self::Sparse(s);
         }
         Self::Heap(pooled(n))
@@ -3741,6 +3762,10 @@ static VERSION_CHECKS: AtomicU64 = AtomicU64::new(0);
 static VERSION_HITS: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) fn log_stage10() {
+    if root_cbv_demand() {
+        let [reused,made,overlap_fallback,scratch] = ROOT_DEMAND.each_ref().map(|n|n.swap(0,Ordering::Relaxed));
+        tracing::info!(reused,made_kib=made>>10,overlap_fallback,scratch,"stage14 root constant backing");
+    }
     if crate::watch::version_refresh() {
         tracing::info!(checks = VERSION_CHECKS.swap(0, Ordering::Relaxed),
             proof_hits = VERSION_HITS.swap(0, Ordering::Relaxed), "stage10 refresh versions");
@@ -4163,7 +4188,7 @@ impl Shadow {
         BACK_CLASS[usize::from(!self.window)].fetch_add(taken as u64, Ordering::Relaxed);
         let total = self.len as usize;
         let mut before = self.before.lock().unwrap_or_else(|e| e.into_inner());
-        let snapshot = before.get_or_insert_with(|| Snapshot::new(total));
+        let snapshot = before.get_or_insert_with(|| Snapshot::new(total,&parts));
         for &(from, to) in &parts { snapshot.commit(from, to); }
         if keeps() {
             // Piece by piece, and only the pieces not known current. A
@@ -6665,12 +6690,28 @@ fn canonical_owner(keys: impl Iterator<Item = WindowKey>, range: WindowKey, root
 }
 
 
+pub(crate) fn root_cbv_demand() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_ROOT_CBV_DEMAND")) && canonical_windows()
+}
+static ROOT_DEMAND: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+pub(crate) fn root_cbv_len(address: u64) -> u64 { (WINDOW - address % WINDOW).min(64 << 10) }
+pub(crate) fn root_cbv_scratch() { ROOT_DEMAND[3].fetch_add(1, Ordering::Relaxed); }
+pub(crate) fn root_cbv_owner(address: u64, len: u64) -> Option<Arc<Shadow>> {
+    let end = address.checked_add(len)?;
+    loose_named(address,end,false,true,Some(256 << 10))
+}
+
 fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Shadow>> {
+    loose_named(address,end,unsized_ask,any,None)
+}
+fn loose_named(address: u64, end: u64, unsized_ask: bool, any: bool, root_grid: Option<u64>) -> Option<Arc<Shadow>> {
     let (cell, _) = window_of(address, end, WINDOW);
     let canonical = canonical_windows();
     // One fixed ownership grid, including root views. The adaptive-size
     // policy is intentionally not combined with this one.
-    let named = if canonical { window_of(address, end, WINDOW) }
+    let named = if let Some(grid) = root_grid { window_of(address,end,grid) }
+        else if canonical { window_of(address, end, WINDOW) }
         else if adaptive_windows() && !unsized_ask { demand_window(address, end) }
         else { window_of(address, end, if unsized_ask { WINDOW } else { window() }) };
     // Under the lock, with the handing out: see `let_go_idle`.
@@ -6694,6 +6735,13 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
     // temporary sized binding can use a containing owner without recording
     // an alias; it holds the actual Arc with the list that binds it.
     let name = (named, unsized_ask);
+    if root_grid.is_some() {
+        let map = LOOSE.read().unwrap_or_else(|e|e.into_inner());
+        let full = window_of(address,end,WINDOW);
+        if let Some(s) = map.get(&full).or_else(||map.get(&named)) {
+            note(s); ROOT_DEMAND[0].fetch_add(1, Ordering::Relaxed); return Some(s.clone());
+        }
+    }
     if canonical {
         let map = LOOSE.read().unwrap_or_else(|e| e.into_inner());
         if let Some(shadow) = map.bound(name) {
@@ -6719,6 +6767,19 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         }
     }
     let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
+    if root_grid.is_some() {
+        // This root binding is transient and holds the actual Arc. A
+        // compatible containing resource can be used directly even if it
+        // has two sides. Never manufacture a second partially overlapping
+        // narrow owner: the caller uses the original full-window path.
+        if let Some((_,s)) = map.iter().filter(|&(&(a,n),_)| a <= address && a.saturating_add(n) >= end)
+            .min_by_key(|&(&(a,n),_)|(n,a)) {
+            note(s); ROOT_DEMAND[0].fetch_add(1, Ordering::Relaxed); return Some(s.clone());
+        }
+        if map.iter().any(|(&(a,n),_)| a < named.0 + named.1 && named.0 < a.saturating_add(n)) {
+            ROOT_DEMAND[2].fetch_add(1, Ordering::Relaxed); return None;
+        }
+    }
     if canonical {
         // Another recording thread may have published this name meanwhile.
         if let Some(shadow) = map.bound(name) {
@@ -6760,6 +6821,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         let shadow = Arc::new(Shadow::placed(placed, start, len, true));
         note(&shadow);
         map.insert((start, len), shadow.clone());
+        if root_grid.is_some() { ROOT_DEMAND[1].fetch_add(len, Ordering::Relaxed); }
         return Some(shadow);
     }
     // One buffer in the card's memory, filled by the CPU through the bus.
@@ -6773,6 +6835,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         let shadow = Arc::new(shadow);
         note(&shadow);
         map.insert((start, len), shadow.clone());
+        if root_grid.is_some() { ROOT_DEMAND[1].fetch_add(len, Ordering::Relaxed); }
         return Some(shadow);
     }
     let (buffer, data) = host()?.shared_buffer(len)?;
@@ -6813,6 +6876,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
     }
     note(&shadow);
     map.insert((start, len), shadow.clone());
+    if root_grid.is_some() { ROOT_DEMAND[1].fetch_add(len, Ordering::Relaxed); }
     Some(shadow)
 }
 
@@ -7818,4 +7882,21 @@ mod stage11_window_tests {
         assert_eq!(canonical_owner(keys.into_iter(), (8*m, 8*m), false), None);
         assert_eq!(canonical_owner(keys.into_iter(), (u64::MAX, 2), false), None);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn stage14_demand_counts_commit_granules_not_byte_count() {
+    let g = SNAP_GRANULE;
+    assert!(snapshot_demand(8*g,&[(0,32),(64,128),(g+20,g+40)]));
+    assert!(!snapshot_demand(8*g,&[(0,5*g)]));
+    assert!(!snapshot_demand(2*g,&[(0,1)]));
+}
+
+#[cfg(test)]
+#[test]
+fn stage14_root_constant_stops_at_original_cell_end() {
+    assert_eq!(root_cbv_len(0),64 << 10);
+    assert_eq!(root_cbv_len(WINDOW-256),256);
+    assert_eq!(root_cbv_len(WINDOW),64 << 10);
 }

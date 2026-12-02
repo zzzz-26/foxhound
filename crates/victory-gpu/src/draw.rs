@@ -1214,6 +1214,24 @@ fn root_view(list: &HostList, address: u64, srv: bool) -> Option<u64> {
             .and_then(|v| v.parse::<u64>().ok())
             .map_or(u64::MAX, |mb| mb << 20)
     });
+    if !srv && crate::shadow::root_cbv_demand() && crate::shadow::in_buffer(address,1).is_none() {
+        let len = crate::shadow::root_cbv_len(address);
+        // On the old canonical grid this unaligned root would allocate a
+        // full persistent window merely to make a transient upload copy.
+        if !address.is_multiple_of(256) {
+            crate::shadow::root_cbv_scratch();
+            return list.fill_scratch(address as *const u8,len);
+        }
+        if let Some(shadow) = crate::shadow::root_cbv_owner(address,len) {
+            let gpu = shadow.gpu(address);
+            if gpu.is_multiple_of(256) {
+                shadow.refresh(list,address,len);
+                #[cfg(feature = "diagnostics")]
+                crate::book::root(gpu,len);
+                return Some(gpu);
+            }
+        }
+    }
     let shadow = crate::shadow::find(address, 1)?;
     let len = shadow
         .left(address)
@@ -4922,6 +4940,10 @@ impl State {
                 }
                 match crate::descriptor::view(table + u64::from(k) * 32) {
                     Some(View::Constant(address, size)) => {
+                        if let Some((buffer, gpu)) = list.ordered_constant(address, u64::from(size)) {
+                            host.constant_at_into(index, &buffer, gpu, size, &mut batch);
+                            continue;
+                        }
                         let Some((buffer, gpu, to)) = list.scratch_held(u64::from(size)) else {
                             host.make_null_into(index, &mut batch);
                             continue;

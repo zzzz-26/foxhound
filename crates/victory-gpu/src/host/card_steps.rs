@@ -796,6 +796,75 @@ fn touched(ranges: &[(usize, usize)], r: (usize, usize)) -> bool {
     touches(ranges, r.0, r.1)
 }
 
+fn graph_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_CARD_STEPS_GRAPH"))
+}
+static GRAPH: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+// A compressed interval DAG. A node's label is the largest predecessor
+// level plus one, or zero where no predecessor touches the range. The
+// range-max tree stores both an aggregate and the node's lazy lower bound.
+// Range chmax is sufficient: levels never become smaller.
+struct RangeLevels {
+    n: usize,
+    nodes: Vec<(u32,u32)>,
+}
+impl RangeLevels {
+    fn new(n: usize) -> Self {
+        let n = n.max(1).next_power_of_two();
+        Self { n, nodes: vec![(0,0); 2*n] }
+    }
+    fn raise(&mut self, lo: usize, hi: usize, level: u32) {
+        if lo < hi { self.raise_at(1, 0, self.n, lo, hi, level); }
+    }
+    fn raise_at(&mut self, i: usize, a: usize, b: usize, lo: usize, hi: usize, level: u32) {
+        if hi <= a || b <= lo { return; }
+        if lo <= a && b <= hi {
+            self.nodes[i].0 = self.nodes[i].0.max(level);
+            self.nodes[i].1 = self.nodes[i].1.max(level);
+            return;
+        }
+        let m = a + (b-a)/2;
+        self.raise_at(i*2,a,m,lo,hi,level);
+        self.raise_at(i*2+1,m,b,lo,hi,level);
+        self.nodes[i].0 = self.nodes[i].1.max(self.nodes[i*2].0).max(self.nodes[i*2+1].0);
+    }
+    fn highest(&self, lo: usize, hi: usize) -> u32 {
+        if lo < hi { self.highest_at(1,0,self.n,lo,hi) } else { 0 }
+    }
+    fn highest_at(&self, i: usize, a: usize, b: usize, lo: usize, hi: usize) -> u32 {
+        if hi <= a || b <= lo { return 0; }
+        if lo <= a && b <= hi { return self.nodes[i].0; }
+        let m = a + (b-a)/2;
+        self.nodes[i].1.max(self.highest_at(i*2,a,m,lo,hi)).max(self.highest_at(i*2+1,m,b,lo,hi))
+    }
+}
+
+fn graph_levels(does: &[Does], order: &[usize]) -> Vec<(usize,u32)> {
+    let mut points = Vec::with_capacity(order.len()*4);
+    for &i in order {
+        if let Some((r,w)) = reads_writes(&does[i]) {
+            if r.0 < r.1 { points.extend([r.0,r.1]); }
+            if w.0 < w.1 { points.extend([w.0,w.1]); }
+        }
+    }
+    points.sort_unstable(); points.dedup();
+    let range = |(a,b): (usize,usize)| if a >= b { (0,0) }
+        else { (points.binary_search(&a).unwrap(),points.binary_search(&b).unwrap()) };
+    let mut reads = RangeLevels::new(points.len());
+    let mut writes = RangeLevels::new(points.len());
+    let mut out = Vec::with_capacity(order.len());
+    for &i in order {
+        let Some((r,w)) = reads_writes(&does[i]) else { continue; };
+        let (ra,rb) = range(r); let (wa,wb) = range(w);
+        let level = writes.highest(ra,rb).max(writes.highest(wa,wb)).max(reads.highest(wa,wb));
+        reads.raise(ra,rb,level+1); writes.raise(wa,wb,level+1);
+        out.push((i,level));
+    }
+    out
+}
+
 /// The steps of `does` (by place) to be done on the card, in order, each
 /// with its level; or why not. All that are asked for, and every copy and
 /// fill that is in the way of one that is done there: it writes what that
@@ -932,6 +1001,20 @@ fn plan(does: &[Does], stage: u32, by_order: bool, behind: &mut Option<(usize, u
             }
         }
     }
+    if graph_on() {
+        let copies = order.iter().filter(|&&i| matches!(does[i], Does::Copy { .. })).count();
+        if copies == 0 {
+            return Ok(order.into_iter().filter(|&i| reads_writes(&does[i]).is_some()).map(|i| (i,0)).collect());
+        }
+        // For tiny plans the old straight scan has lower fixed overhead.
+        if copies.saturating_mul(order.len()) >= 16384 {
+            let out = graph_levels(does, &order);
+            GRAPH[0].fetch_add(1, Ordering::Relaxed);
+            GRAPH[1].fetch_add(out.len() as u64, Ordering::Relaxed);
+            GRAPH[2].fetch_add(out.iter().map(|&(_,l)| l as u64).max().unwrap_or(0)+1, Ordering::Relaxed);
+            return Ok(out);
+        }
+    }
     let mut out: Vec<(usize, u32)> = Vec::with_capacity(order.len());
     // The copies among them, which alone put others behind them or have to
     // stand behind others.
@@ -981,12 +1064,45 @@ fn elsewhere(does: &[Does], shadow: usize, from: usize, to: usize) -> bool {
     })
 }
 
+// Ordered interval index of in-flight owners. Unlike an address-to-resource
+// guess, this preserves every overlapping declaration, including unknown
+// readbacks and overlapping aliases. Newly planned writes join the tail;
+// rebuild at a bounded size so a long copy chain stays indexed.
+struct OwnerIndex {
+    sorted: Vec<usize>,
+    maxima: Vec<usize>,
+    indexed: usize,
+}
+impl OwnerIndex {
+    fn new(writers: &[Writer]) -> Self {
+        let mut sorted: Vec<_> = (0..writers.len()).collect();
+        sorted.sort_unstable_by_key(|&i| (writers[i].from,writers[i].to,i));
+        let mut max = 0;
+        let maxima = sorted.iter().map(|&i| { max = max.max(writers[i].to); max }).collect();
+        Self { sorted, maxima, indexed: writers.len() }
+    }
+    fn overlapping<'a>(&'a self, writers: &'a [Writer], from: usize, to: usize) -> impl Iterator<Item=&'a Writer> + 'a {
+        let end = self.sorted.partition_point(|&i| writers[i].from < to);
+        let start = self.maxima[..end].partition_point(|&m| m <= from);
+        self.sorted[start..end].iter().map(|&i| &writers[i])
+            .chain(writers[self.indexed..].iter())
+            .filter(move |w| meet((w.from,w.to),(from,to)))
+    }
+    fn holder(&mut self, writers: &[Writer], from: usize, to: usize) -> Result<Arc<Shadow>, &'static str> {
+        if writers.len().saturating_sub(self.indexed) >= 64 { *self = Self::new(writers); }
+        holder_of(self.overlapping(writers,from,to),from,to)
+    }
+}
+
 /// The host copy that holds `[from, to)` on the card once what `writers`
 /// write is there: the one they all write it through, or without any the
 /// one shaders would be given.
 fn holder(writers: &[Writer], from: usize, to: usize) -> Result<Arc<Shadow>, &'static str> {
+    holder_of(writers.iter().filter(|w| meet((w.from, w.to), (from, to))),from,to)
+}
+fn holder_of<'a>(writers: impl Iterator<Item=&'a Writer>, from: usize, to: usize) -> Result<Arc<Shadow>, &'static str> {
     let mut found: Option<&Arc<Shadow>> = None;
-    for w in writers.iter().filter(|w| meet((w.from, w.to), (from, to))) {
+    for w in writers {
         match (&w.shadow, found) {
             (None, _) => return Err("a read-back or a value behind a flight is written there"),
             (Some(s), Some(f)) if !Arc::ptr_eq(s, f) => return Err("flights write it through two host copies"),
@@ -1728,6 +1844,7 @@ impl Host {
             }));
             all
         };
+        let mut owner_index = graph_on().then(|| OwnerIndex::new(&writers));
         let mut ops: Vec<Op> = Vec::with_capacity(chosen.len());
         // The places read (host copy, address, bytes, level), by their number
         // in `read_at`: where in the buffer between their bytes are is laid
@@ -1754,7 +1871,10 @@ impl Host {
             let from = match held.get(&(src, len)) {
                 Some(from) => from.clone(),
                 None => {
-                    let from = holder(&writers, src, src + len)?;
+                    let from = match owner_index.as_mut() {
+                        Some(index) => index.holder(&writers,src,src+len)?,
+                        None => holder(&writers,src,src+len)?,
+                    };
                     held.insert((src, len), from.clone());
                     from
                 }
@@ -1780,7 +1900,10 @@ impl Host {
             let at = number as u64;
             let to = match does[i] {
                 Does::Copy { .. } => {
-                    let to = holder(&writers, dst, dst + len)?;
+                    let to = match owner_index.as_mut() {
+                        Some(index) => index.holder(&writers,dst,dst+len)?,
+                        None => holder(&writers,dst,dst+len)?,
+                    };
                     if elsewhere(&does, Arc::as_ptr(&to) as usize, dst, dst + len) {
                         return Err("another host copy of what it writes is read");
                     }
@@ -2044,6 +2167,10 @@ fn count_refusal(why: &'static str) {
 
 /// For the frame-rate line.
 pub(super) fn log(frames: f64) {
+    if graph_on() {
+        let [plans, steps, levels] = GRAPH.each_ref().map(|n| n.swap(0, Ordering::Relaxed));
+        tracing::info!(plans,steps,levels,"stage14 interval dependency graph");
+    }
     if stage() == 0 {
         return;
     }
@@ -2879,5 +3006,48 @@ mod stage13_range_tests {
         assert!(!slice_conflict((140,160),(280,300),&shader,&copies));
         assert!(slice_conflict((139,160),(280,300),&shader,&copies));
         assert!(slice_conflict((140,160),(259,280),&shader,&copies));
+    }
+}
+
+#[cfg(test)]
+mod stage14_graph_tests {
+    use super::*;
+    #[test]
+    fn stage14_graph_levels_match_pairwise_dependencies() {
+        let mut seed = 101u64;
+        for _ in 0..512 {
+            let mut does = Vec::new();
+            for _ in 0..128 {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                let a = 1+(seed >> 20) as usize % 256;
+                let b = 1+(seed >> 36) as usize % 256;
+                let len = 1+(seed >> 55) as usize % 16;
+                does.push(if seed & 3 == 0 { Does::Copy { dst:b,src:a,len,asked:true } }
+                    else { Does::Fill { src:a,len,asked:true,to:true } });
+            }
+            let order: Vec<_> = (0..does.len()).collect();
+            let mut expected: Vec<(usize,u32)> = Vec::new();
+            for i in order.iter().copied() {
+                let (r,w) = reads_writes(&does[i]).unwrap();
+                let level = expected.iter().filter_map(|&(j,l)| {
+                    let (jr,jw) = reads_writes(&does[j]).unwrap();
+                    (meet(jw,r)||meet(jw,w)||meet(jr,w)).then_some(l+1)
+                }).max().unwrap_or(0);
+                expected.push((i,level));
+            }
+            assert_eq!(graph_levels(&does,&order),expected);
+        }
+    }
+    #[test]
+    fn stage14_owner_index_includes_nested_ranges_and_appended_writes() {
+        let mut writers = vec![Writer{shadow:None,from:10,to:100,copy:false}, Writer{shadow:None,from:20,to:21,copy:false},
+            Writer{shadow:None,from:90,to:95,copy:true}];
+        let index = OwnerIndex::new(&writers);
+        writers.push(Writer{shadow:None,from:29,to:40,copy:true});
+        for a in 1..110 { for b in a+1..111 {
+            let mut actual: Vec<_> = index.overlapping(&writers,a,b).map(|w|(w.from,w.to)).collect();
+            let mut expected: Vec<_> = writers.iter().filter(|w| meet((w.from,w.to),(a,b))).map(|w|(w.from,w.to)).collect();
+            actual.sort_unstable(); expected.sort_unstable(); assert_eq!(actual,expected);
+        }}
     }
 }

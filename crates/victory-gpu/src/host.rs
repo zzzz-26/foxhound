@@ -1580,6 +1580,7 @@ pub(crate) struct HostList {
     /// Work for submission time, in recorded order.
     deferred: Mutex<Deferred>,
     descriptor_dirty_proof: std::sync::atomic::AtomicU8,
+    pipeline_time: Mutex<Option<pipeline_times::Recorded>>,
     /// Upload memory for data the list's draws make (expanded vertices),
     /// reused after a reset.
     scratch: Mutex<Scratch>,
@@ -3772,6 +3773,47 @@ fn refresh_coverage_on() -> bool {
 }
 static REFRESH_COVERAGE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
+// Exact keys only. Every cached key was inserted into refreshed; collisions
+// cause a normal set lookup, never an omitted refresh. Invalidate alongside
+// the set on title_written. Not used with the stronger range-coverage path.
+#[derive(Default)]
+struct RecentRefresh([Option<(usize, usize, usize)>; 16]);
+impl RecentRefresh {
+    fn hit(&mut self, key: (usize, usize, usize)) -> bool {
+        let slot = ((key.0 >> 4) ^ (key.1 >> 4) ^ key.2.rotate_right(4)) & 15;
+        let hit = self.0[slot] == Some(key);
+        self.0[slot] = Some(key);
+        hit
+    }
+    fn clear(&mut self) {
+        self.0.fill(None);
+    }
+}
+fn recent_refresh_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_REFRESH_RECENT"))
+}
+static RECENT_REFRESH: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+#[cfg(test)]
+#[test]
+fn stage19_recent_refresh_never_invents_keys() {
+    let mut recent = RecentRefresh::default();
+    let mut seen = std::collections::HashSet::new();
+    for n in 0usize..10000 {
+        if n % 137 == 0 {
+            recent.clear();
+            seen.clear();
+        }
+        let key = (16 * (n % 7), 16 * (n % 11), n % 5);
+        if recent.hit(key) {
+            assert!(seen.contains(&key));
+        }
+        seen.insert(key);
+    }
+    recent.clear();
+    assert!(!recent.hit((16, 32, 48)));
+}
+
 #[cfg(test)]
 mod stage11_coverage_tests {
     use super::*;
@@ -3840,6 +3882,8 @@ struct Deferred {
     // refresh run. No proof survives another kind of deferred step.
     refresh_coverage: ByCopy<RefreshCoverage>,
     refresh_coverage_stats: [u64; 2],
+    recent_refresh: RecentRefresh,
+    recent_refresh_stats: [u64; 2],
     // GPU writes omitted from the ordinary landing steps (e.g. WC_NO_BACK).
     // Forwarding cannot assume that missing landing records mean no writes.
     forward_unbacked: Vec<(usize, usize)>,
@@ -3913,6 +3957,7 @@ impl Deferred {
     /// date before them is not any more.
     fn title_written(&mut self) {
         self.refreshed.clear();
+        self.recent_refresh.clear();
         self.refresh_coverage.clear();
         self.gpu_written.clear();
         self.filled.clear();
@@ -5920,6 +5965,7 @@ mod place;
 mod send;
 pub(crate) use send::{goes_as_words, words_under};
 mod phase_times;
+mod pipeline_times;
 #[cfg(feature = "diagnostics")]
 pub(crate) mod spans;
 #[cfg(feature = "diagnostics")]
@@ -6367,6 +6413,7 @@ impl Host {
                 list6,
                 deferred: Mutex::default(),
                 descriptor_dirty_proof: std::sync::atomic::AtomicU8::new(0),
+                pipeline_time: Mutex::default(),
                 scratch: Mutex::default(),
                 states: Mutex::default(),
                 twins: Mutex::default(),
@@ -7931,6 +7978,7 @@ impl Host {
                         let _part = crate::timeline::span("landing: read-backs into title memory");
                         for &i in &flight.order {
                             read_backs(flight.lists[i].host());
+                            flight.lists[i].host().pipeline_time_completed();
                         }
                     }
                     if let Some(card) = flight.card {
@@ -8639,6 +8687,7 @@ impl Host {
                         last = flight.number;
                         for &i in &flight.order {
                             read_backs(flight.lists[i].host());
+                            flight.lists[i].host().pipeline_time_completed();
                         }
                         if let Some(card) = flight.card {
                             self.card_done(card);
@@ -10005,6 +10054,11 @@ impl HostList {
         *self.coming.lock().unwrap_or_else(|e| e.into_inner()) = None;
         *self.deferred() = Deferred::default();
         self.descriptor_dirty_proof.store(0, Ordering::Relaxed);
+        // An unsubmitted recording may have a sample too: discard, never map it.
+        self.pipeline_time
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
         self.states
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -10053,6 +10107,20 @@ impl HostList {
             crate::copystat::C::ResetNs,
             started.elapsed().as_nanos() as u64,
         );
+    }
+
+    #[inline]
+    pub(crate) fn time_pipeline(&self, kind: &'static str, pipeline: &str, run: impl FnOnce()) {
+        if pipeline_times::pick() {
+            pipeline_times::record(self, kind, pipeline, run);
+        } else {
+            run();
+        }
+    }
+
+    // Called only after a real submission's fence has completed.
+    pub(crate) fn pipeline_time_completed(&self) {
+        pipeline_times::completed(self);
     }
 
     /// Something changed in this list that bringing a draw's textures and
@@ -10807,6 +10875,13 @@ impl HostList {
     ) {
         let key = (std::sync::Arc::as_ptr(shadow) as usize, address, len);
         if !refresh_coverage_on() {
+            if recent_refresh_on() {
+                deferred.recent_refresh_stats[0] += 1;
+                if deferred.recent_refresh.hit(key) {
+                    deferred.recent_refresh_stats[1] += 1;
+                    return;
+                }
+            }
             crate::submission_batch::note_once(
                 &mut deferred.refreshed,
                 &mut deferred.copies,
@@ -11443,6 +11518,11 @@ impl HostList {
                 counter.fetch_add(count, Ordering::Relaxed);
             }
         }
+        if recent_refresh_on() {
+            for (counter, count) in RECENT_REFRESH.iter().zip(deferred.recent_refresh_stats) {
+                counter.fetch_add(count, Ordering::Relaxed);
+            }
+        }
         for (i, step) in deferred.copies.iter().enumerate() {
             if matches!(step, Step::Copy(..) | Step::Fill(..))
                 && taken.is_some_and(|t| t.takes(self, i))
@@ -11791,6 +11871,13 @@ fn submit_split_line(frames: f64) {
             candidates = REFRESH_COVERAGE[0].swap(0, Ordering::Relaxed),
             covered = REFRESH_COVERAGE[1].swap(0, Ordering::Relaxed),
             "stage11 translation refresh coverage"
+        );
+    }
+    if recent_refresh_on() {
+        tracing::info!(
+            requests = RECENT_REFRESH[0].swap(0, Ordering::Relaxed),
+            hits = RECENT_REFRESH[1].swap(0, Ordering::Relaxed),
+            "stage19 exact recent refresh cache"
         );
     }
     let after = AFTER_SEND.swap(0, Ordering::Relaxed) as f64 / 1e6 / frames;
@@ -13688,6 +13775,7 @@ impl Meter {
             log_hash_census(frames);
             log_descriptor_dirty();
             phase_times::line();
+            pipeline_times::line();
             log_hash_join(frames);
             let wc_left = crate::shadow::WC_LEFT.swap(0, Ordering::Relaxed) as f64 / 1e6 / frames;
             let shared = CARD_SHARED_PIECES.swap(0, Ordering::Relaxed) as f64 / frames;

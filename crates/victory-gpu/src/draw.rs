@@ -1531,6 +1531,11 @@ impl State {
         self.rebinds
     }
 
+    #[cfg(test)]
+    pub(crate) fn stage19_same_bindings(&self, other: &Self) -> bool {
+        self.compute == other.compute && self.graphics == other.graphics
+    }
+
     fn roots(&mut self, compute: bool) -> &mut Vec<Root> {
         if compute {
             &mut self.compute
@@ -4010,7 +4015,7 @@ impl State {
             }
         }
         // SAFETY: an open list with everything set.
-        unsafe { list.list.Dispatch(x, y, z) };
+        list.time_pipeline("dispatch", &p.name, || unsafe { list.list.Dispatch(x, y, z) });
         self.buffers_written();
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
         if let Some(role) = p.stages.first().and_then(|s| s.shader.ambient)
@@ -4604,7 +4609,7 @@ impl State {
                 once!(x, "a mesh dispatch of more groups than the host takes: cut");
             }
             // SAFETY: an open list with everything set.
-            unsafe { l6.DispatchMesh(x.min(65_535), 1, 1) };
+            list.time_pipeline("mesh", &p.name, || unsafe { l6.DispatchMesh(x.min(65_535), 1, 1) });
             self.drew(Some(p));
             self.mesh_scissor(list, false);
             DRAWN.fetch_add(1, Ordering::Relaxed);
@@ -5111,10 +5116,9 @@ impl State {
                 viewports(list, &[viewport]);
             }
             // SAFETY: an open list with everything set.
-            unsafe {
-                list.list
-                    .DrawInstanced(count, instances, from, first_instance)
-            };
+            list.time_pipeline("draw", pipeline.map_or("", |p| p.name.as_str()), || unsafe {
+                list.list.DrawInstanced(count, instances, from, first_instance)
+            });
             if frontend.is_some() {
                 viewports(list, &self.viewports);
             }
@@ -5323,10 +5327,9 @@ impl State {
             #[cfg(feature = "diagnostics")]
             list.note_op(|| self.op_text(format!("indexed {indices}x{instances}"), false));
             // SAFETY: an open list with everything set.
-            unsafe {
-                list.list
-                    .DrawIndexedInstanced(indices, instances, first, base, first_instance)
-            };
+            list.time_pipeline("indexed", pipeline.map_or("", |p| p.name.as_str()), || unsafe {
+                list.list.DrawIndexedInstanced(indices, instances, first, base, first_instance)
+            });
             self.drew(pipeline);
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
@@ -5678,7 +5681,7 @@ impl State {
                 }
                 // SAFETY: an open list with everything set; the scratch buffer and
                 // host copies are kept alive by the list, and the signature is cached.
-                unsafe {
+                list.time_pipeline("indirect", &p.name, || unsafe {
                     list.list.ExecuteIndirect(
                         signature,
                         max,
@@ -5687,7 +5690,7 @@ impl State {
                         counter.as_ref().map(|(s, _)| &s.buffer),
                         counter.as_ref().map_or(0, |(s, at)| s.offset(*at)),
                     )
-                };
+                });
                 if kind == MESH {
                     self.mesh_scissor(list, false);
                 }

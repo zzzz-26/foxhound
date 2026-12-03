@@ -146,7 +146,57 @@ fn next_asking() -> u64 {
 pub(crate) struct Tracked {
     start: usize,
     end: usize,
-    seen: Mutex<BTreeMap<usize, u64>>,
+    seen: Mutex<TrackedSeen>,
+}
+
+// A descriptor heap usually spans only hundreds or thousands of pages.
+// Use a compact indexed serial array there; large/sparse ranges keep the map.
+// 0 is the old missing-entry sentinel (real write serials start at 1).
+#[derive(Default)]
+enum TrackedSeen {
+    #[default]
+    Empty,
+    Dense { first: usize, serials: Vec<u64> },
+    Sparse(BTreeMap<usize, u64>),
+}
+impl TrackedSeen {
+    fn new(start: usize, end: usize, dense: bool) -> Self {
+        let first = start / PAGE;
+        let n = end.div_ceil(PAGE) - first;
+        if dense && n <= 8192 {
+            Self::Dense { first, serials: vec![0; n] }
+        } else {
+            Self::Sparse(BTreeMap::new())
+        }
+    }
+    fn get(&self, page: usize) -> Option<u64> {
+        match self {
+            Self::Dense { first, serials } => serials.get(page.checked_sub(*first)?).copied().filter(|&v| v != 0),
+            Self::Sparse(m) => m.get(&page).copied(),
+            Self::Empty => None,
+        }
+    }
+    fn set(&mut self, page: usize, write: u64) {
+        match self {
+            Self::Dense { first, serials } => {
+                if let Some(v) = page.checked_sub(*first).and_then(|p| serials.get_mut(p)) { *v = write; }
+            }
+            Self::Sparse(m) => { m.insert(page, write); }
+            Self::Empty => { *self = Self::Sparse(BTreeMap::from([(page, write)])); }
+        }
+    }
+}
+fn dense_tracked() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_WATCH_TRACKED_DENSE"))
+}
+static TRACKED_STATS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+pub(crate) fn tracked_line() {
+    if dense_tracked() {
+        use std::sync::atomic::Ordering::Relaxed;
+        tracing::info!(dense_pages = TRACKED_STATS[0].swap(0, Relaxed),
+            sparse_pages = TRACKED_STATS[1].swap(0, Relaxed), "stage19 descriptor watch serials");
+    }
 }
 
 /// Tracks a runtime GPU-memory range, including physical-page views when
@@ -159,7 +209,7 @@ pub(crate) fn track(start: usize, len: usize, views: bool) -> Option<Tracked> {
     Some(Tracked {
         start,
         end,
-        seen: Mutex::default(),
+        seen: Mutex::new(TrackedSeen::new(start, end, dense_tracked())),
     })
 }
 
@@ -1189,9 +1239,13 @@ impl Tracked {
             return Vec::new();
         };
         let mut seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
+        if dense_tracked() {
+            use std::sync::atomic::Ordering::Relaxed;
+            TRACKED_STATS[usize::from(!matches!(&*seen, TrackedSeen::Dense { .. }))].fetch_add(pages.len() as u64, Relaxed);
+        }
         let mut new: Vec<(usize, u64)> = Vec::new();
         for (page, write) in pages {
-            let last = seen.get(&page).copied();
+            let last = seen.get(page);
             if last.is_some_and(|last| last >= write) || (page * PAGE).max(from) >= ((page + 1) * PAGE).min(to) {
                 continue;
             }
@@ -1199,7 +1253,7 @@ impl Tracked {
             if (page * PAGE).max(self.start) >= from
                 && ((page + 1) * PAGE).min(self.end) <= to
             {
-                seen.insert(page, write);
+                seen.set(page, write);
             }
             new.push((page, last.unwrap_or(0)));
         }
@@ -6027,5 +6081,20 @@ mod ask_holds {
         assert!(done.load(SeqCst));
         // And all of them are let go.
         drop(Askings::hold(vec![(AT, AT + 20)]));
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn stage19_dense_tracked_matches_sparse() {
+    let mut a = TrackedSeen::new(19, PAGE * 70 + 5, true);
+    let mut b = TrackedSeen::new(19, PAGE * 70 + 5, false);
+    let mut seed = 17u64;
+    for serial in 1..10000 {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+        let page = (seed >> 32) as usize % 71;
+        assert_eq!(a.get(page), b.get(page));
+        if seed & 1 == 0 { a.set(page, serial); b.set(page, serial); }
+        assert_eq!(a.get(page), b.get(page));
     }
 }

@@ -391,6 +391,7 @@ pub(crate) fn release_held(all: bool) {
                                 match crate::host::host() {
                                     Some(host) => {
                                         host.execute(&runs);
+                                        for list in &runs { list.pipeline_time_completed(); }
                                         true
                                     }
                                     None => false,

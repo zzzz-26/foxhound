@@ -265,6 +265,13 @@ static BACKS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 /// recordings let go of in the middle; draws of the bake translated at the
 /// call ([`in_order`]) and the microseconds the title waited before them.
 static CHUNKS: AtomicU64 = AtomicU64::new(0);
+// Root setters record no GPU commands. Count the calls handled together and
+// the number of state-lock acquisitions they replace (per stream).
+static BIND_BATCH: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+fn batch_bindings() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_THIN_BIND_BATCH"))
+}
 static STATS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 
 fn held<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -503,6 +510,10 @@ pub(crate) fn submitted(lists: &[This]) -> Arc<[Arc<Recording>]> {
 pub(crate) fn line(frames: f64) {
     if !wanted() || !on() {
         return;
+    }
+    if batch_bindings() {
+        tracing::info!(calls = BIND_BATCH[0].swap(0, Relaxed),
+            batches = BIND_BATCH[1].swap(0, Relaxed), "stage19 batched root bindings");
     }
     let s: Vec<f64> = STATS.iter().map(|s| s.swap(0, Relaxed) as f64 / frames).collect();
     tracing::info!(
@@ -860,12 +871,46 @@ extern "system" fn copy_texture_region_x(
     copy_texture_region(this, dst, x, y, z, src, source_box);
 }
 
+// Only setters that go through with_binding, never a pipeline bind,
+// descriptor dereference, GPU operation, or one of the ownership commands.
+#[inline]
+fn root_binding(op: u64) -> bool {
+    op == Plain::COMPUTE_TABLE as u64 || op == Plain::GRAPHICS_TABLE as u64
+        || op == Plain::COMPUTE_VIEW as u64 || op == Plain::GRAPHICS_VIEW as u64
+        || op == Plain::COMPUTE_CONSTANT as u64 || op == Plain::GRAPHICS_CONSTANT as u64
+        || op == COMPUTE_CONSTANTS || op == GRAPHICS_CONSTANTS
+}
+
+fn bind_root(s: &mut crate::draw::State, op: u64, w: &[u64]) {
+    let compute = op == Plain::COMPUTE_TABLE as u64 || op == Plain::COMPUTE_VIEW as u64
+        || op == Plain::COMPUTE_CONSTANT as u64 || op == COMPUTE_CONSTANTS;
+    if op == Plain::COMPUTE_TABLE as u64 || op == Plain::GRAPHICS_TABLE as u64 {
+        s.set_table(compute, w[0] as u32, w[1]);
+    } else if op == Plain::COMPUTE_VIEW as u64 || op == Plain::GRAPHICS_VIEW as u64 {
+        s.set_view(compute, w[0] as u32, w[1]);
+    } else if op == COMPUTE_CONSTANTS || op == GRAPHICS_CONSTANTS {
+        let n = w[1] as u32 as usize;
+        // The recorder copies these dwords into the stream, rounded up to
+        // whole words. Match state::items for an empty/null array.
+        let p = at::<u32>(w, 2, n);
+        let values = if p.is_null() { &[] } else {
+            // SAFETY: words of a stream produced by put_with, holding n dwords.
+            unsafe { std::slice::from_raw_parts(p, n) }
+        };
+        s.set_constants(compute, w[0] as u32, values, (w[0] >> 32) as u32);
+    } else {
+        s.set_constants(compute, w[0] as u32, &[w[1] as u32], w[2] as u32);
+    }
+}
+
 /// Makes the calls of a stream on `list`: how many, and whether the last one
 /// closed it. Once `left` says so only what must not be lost is done.
 #[cfg_attr(test, allow(dead_code))] // (the tests translate with `tests::translate`)
 fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool) {
     let (mut i, mut calls, mut closed) = (0, 0, false);
     let mut skip = left();
+    let batch = batch_bindings();
+    let (mut batched, mut batches) = (0u64, 0u64);
     while i < stream.len() {
         let (op, len) = (stream[i] & 0xffff, (stream[i] >> 16) as usize);
         let w = &stream[i + 1..i + 1 + len];
@@ -893,6 +938,37 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
         }
         if skip && op != CLOSE && op != RESET {
             continue;
+        }
+        if batch && root_binding(op) {
+            // Do not cross the old abandonment polling boundary. Apply
+            // every setter in order, preserving rebind counters and the
+            // semantics of partially overwritten root constant arrays.
+            let mut end = i;
+            let mut more = 0u64;
+            let limit = 63 - calls % 64;
+            while end < stream.len() && more < limit {
+                let word = stream[end];
+                if !root_binding(word & 0xffff) { break; }
+                end += 1 + (word >> 16) as usize;
+                more += 1;
+            }
+            if more != 0 {
+                super::with_binding(list, |s| {
+                    bind_root(s, op, w);
+                    let mut at = i;
+                    while at < end {
+                        let word = stream[at];
+                        let next = at + 1 + (word >> 16) as usize;
+                        bind_root(s, word & 0xffff, &stream[at + 1..next]);
+                        at = next;
+                    }
+                });
+                calls += more;
+                batched += more + 1;
+                batches += 1;
+                i = end;
+                continue;
+            }
         }
         if run_plain(op, list, w) {
             continue;
@@ -973,6 +1049,10 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
             }
             _ => {}
         }
+    }
+    if batched != 0 {
+        BIND_BATCH[0].fetch_add(batched, Relaxed);
+        BIND_BATCH[1].fetch_add(batches, Relaxed);
     }
     (calls, closed)
 }
@@ -1231,4 +1311,31 @@ mod tests {
         assert_eq!(kept[1], 2);
         assert_eq!(record(0), [0; RECORD]);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn stage19_root_binding_opcodes_and_updates() {
+    use Plain::*;
+    for op in [COMPUTE_TABLE, GRAPHICS_TABLE, COMPUTE_VIEW, GRAPHICS_VIEW, COMPUTE_CONSTANT, GRAPHICS_CONSTANT] {
+        assert!(root_binding(op as u64));
+    }
+    for op in [DRAW, DRAW_INDEXED, DISPATCH, SET_PIPELINE, EXECUTE_INDIRECT, COPY_BUFFER, SYNC] {
+        assert!(!root_binding(op as u64));
+    }
+    for op in [RESET, CLOSE, EXTERNAL, UPLOAD, HEAPS, TARGETS, BARRIER] {
+        assert!(!root_binding(op));
+    }
+    let mut a = crate::draw::State::default();
+    let mut b = crate::draw::State::default();
+    bind_root(&mut a, COMPUTE_TABLE as u64, &[1, 0x800]);
+    b.set_table(true, 1, 0x800);
+    bind_root(&mut a, GRAPHICS_VIEW as u64, &[2, 0x400]);
+    b.set_view(false, 2, 0x400);
+    bind_root(&mut a, COMPUTE_CONSTANT as u64, &[3, 5, 1]);
+    b.set_constants(true, 3, &[5], 1);
+    bind_root(&mut a, GRAPHICS_CONSTANTS, &[4 | (2u64 << 32), 3, 7 | (8u64 << 32), 9]);
+    b.set_constants(false, 4, &[7, 8, 9], 2);
+    assert_eq!(a.rebinds(), b.rebinds());
+    assert!(a.stage19_same_bindings(&b));
 }

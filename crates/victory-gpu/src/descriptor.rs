@@ -606,13 +606,25 @@ pub(crate) fn sync_heaps() {
         let taken = written.take(start as usize, end as usize);
         spent[0] += since(began);
         let mut parts: Vec<(usize, usize)> = Vec::new();
-        for (range_from, range_end) in taken {
+        let clipped = clip_host_slots();
+        let mirror_end = (start + u64::from(mirrored_count) * step).min(end) as usize;
+        let mut excluded = 0u64;
+        for (range_from, mut range_end) in taken {
+            if clipped {
+                // The old changed_slots already caps indices at mirrored_count.
+                // Avoid scheduling empty jobs and reading the unmirrored tail.
+                let past = range_end.min(mirror_end).max(range_from);
+                excluded += (range_end - past) as u64;
+                range_end = past;
+                if range_from >= range_end { continue; }
+            }
             let mut page = range_from & !(crate::watch::PAGE - 1);
             while page < range_end {
                 parts.push((page.max(range_from), (page + crate::watch::PAGE).min(range_end)));
                 page += crate::watch::PAGE;
             }
         }
+        if excluded != 0 { CLIPPED_BYTES.fetch_add(excluded, Relaxed); }
         if parts.is_empty() {
             // The deferred records above were already processed. There is
             // no changed page to read or mirror in this heap.
@@ -770,6 +782,14 @@ pub(crate) fn sync_heaps() {
     SYNC_SHORT.fetch_add(short, Relaxed);
 }
 
+#[cfg(windows)]
+fn clip_host_slots() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_DESCRIPTOR_CLIP_SCAN"))
+}
+#[cfg(windows)]
+static CLIPPED_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Pages [`sync_heaps`] read in place of which a part could not be read
 /// ([`sync_in_place`]), since the last frame line.
 #[cfg(windows)]
@@ -875,6 +895,16 @@ static SYNC_SPLIT: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomi
 /// Nothing while no heap page changed.
 #[cfg(windows)]
 pub(crate) fn sync_line(frames: f64) {
+    crate::watch::tracked_line();
+    if clip_host_slots() {
+        tracing::info!(bytes = CLIPPED_BYTES.swap(0, std::sync::atomic::Ordering::Relaxed),
+            "stage19 descriptor scan clipped tail");
+    }
+    if shape_cache_on() {
+        use std::sync::atomic::Ordering::Relaxed;
+        tracing::info!(hits = SHAPE_CACHE_STATS[0].swap(0, Relaxed),
+            misses = SHAPE_CACHE_STATS[1].swap(0, Relaxed), "stage19 immutable descriptor shape cache");
+    }
     let [twins, moved, lost] = [0, 1, 2].map(|i| host::TWINS[i].swap(0, std::sync::atomic::Ordering::Relaxed));
     if twins > 0 {
         tracing::info!(
@@ -1455,12 +1485,8 @@ impl Views {
     fn placed_of(&self, i: u32, generation: u32) -> Option<View> {
         let payload = payload(i, generation);
         let address = payload & ((1 << PLACED_ADDRESS_BITS) - 1);
-        let &(unordered, resource, rest) = self.shapes.get((payload >> PLACED_ADDRESS_BITS) as usize)?;
-        let mut desc = [0u32; 16];
-        desc[..10].copy_from_slice(&rest[..10]);
-        (desc[10], desc[11]) = (address as u32, (address >> 32) as u32);
-        desc[12..].copy_from_slice(&rest[10..]);
-        Some(View::Placed(unordered, resource, desc))
+        let shape = *self.shapes.get((payload >> PLACED_ADDRESS_BITS) as usize)?;
+        Some(placed_from_shape(shape, address))
     }
 
     /// The record words of `view` as a table entry, if it has one.
@@ -1770,6 +1796,66 @@ pub(crate) fn forget(resource: usize) {
     }
 }
 
+fn placed_from_shape((unordered, resource, rest): Shape, address: u64) -> View {
+    let mut desc = [0u32; 16];
+    desc[..10].copy_from_slice(&rest[..10]);
+    (desc[10], desc[11]) = (address as u32, (address >> 32) as u32);
+    desc[12..].copy_from_slice(&rest[10..]);
+    View::Placed(unordered, resource, desc)
+}
+
+// VIEWS.shapes is append-only. Cache its immutable descriptions, not live
+// resource-object views (those have generations and can be freed). Decode
+// the address anew from the record each time. Misses are never cached.
+#[cfg(windows)]
+fn shape_cache_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_DESCRIPTOR_SHAPE_CACHE"))
+}
+#[cfg(windows)]
+static SHAPE_CACHE_STATS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+#[cfg(windows)]
+thread_local! {
+    static SHAPE_CACHE: std::cell::RefCell<ShapeCache> = const { std::cell::RefCell::new(ShapeCache {
+        entries: [None; 64], stats: [0; 2]
+    }) };
+}
+#[cfg(windows)]
+struct ShapeCache {
+    entries: [Option<(usize, Shape)>; 64],
+    stats: [u64; 2],
+}
+#[cfg(windows)]
+fn placed_cached(i: u32, generation: u32) -> Option<View> {
+    let payload = payload(i, generation);
+    let index = (payload >> PLACED_ADDRESS_BITS) as usize;
+    let address = payload & ((1 << PLACED_ADDRESS_BITS) - 1);
+    let shape = SHAPE_CACHE.with(|cache| {
+        let Ok(mut c) = cache.try_borrow_mut() else {
+            return views_read().shapes.get(index).copied();
+        };
+        let slot = index & 63;
+        let (shape, hit) = match c.entries[slot] {
+            Some((key, shape)) if key == index => (Some(shape), true),
+            _ => {
+                let shape = views_read().shapes.get(index).copied();
+                if let Some(shape) = shape { c.entries[slot] = Some((index, shape)); }
+                (shape, false)
+            }
+        };
+        c.stats[usize::from(!hit)] += 1;
+        // Avoid an atomic operation on every descriptor lookup.
+        if c.stats[0] + c.stats[1] >= 256 {
+            for (a, n) in SHAPE_CACHE_STATS.iter().zip(c.stats) {
+                a.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+            }
+            c.stats = [0; 2];
+        }
+        shape
+    })?;
+    Some(placed_from_shape(shape, address))
+}
+
 /// The view the record words `i` and `generation` name: the one they hold
 /// whole, or the view of entry `i` if `generation` is still its own.
 fn view_at(i: u32, generation: u32) -> Option<View> {
@@ -1780,6 +1866,8 @@ fn view_at(i: u32, generation: u32) -> Option<View> {
             (*current == generation).then(|| view.clone())
         }
         CONSTANT => Some(constant_of(i, generation)),
+        #[cfg(windows)]
+        PLACED if shape_cache_on() => placed_cached(i, generation),
         PLACED => views_read().placed_of(i, generation),
         _ => None,
     }

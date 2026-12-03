@@ -23,6 +23,7 @@ use std::ffi::CString;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
@@ -200,19 +201,71 @@ pub fn keys(dir: &Path) -> Vec<String> {
 }
 
 /// What a driver's cached pipelines depend on besides the title's: the
-/// translator with its settings, and the driver.
+/// translator with its settings, the driver, and the program that made them.
+/// The driver keeps its cache per program path, so pipelines `victory warm`
+/// made through victory.exe are not in the cache victory-diag.exe (or a copy in
+/// another folder) reads: without the path, a diagnostics prepare found every
+/// pipeline "made before", made none, and its start drew with thousands being
+/// made (2026-12-02).
 pub fn fingerprint() -> String {
     let mut h = blake3::Hasher::new();
     h.update(&crate::shader_cache::translation());
     if let Some(host) = crate::host::host() {
         h.update(&host.driver().to_le_bytes());
     }
+    if let Ok(exe) = std::env::current_exe() {
+        h.update(exe.to_string_lossy().to_lowercase().as_bytes());
+    }
     h.update(&super::samplers::order());
     h.finalize().to_hex()[..16].to_owned()
 }
 
-/// The translations of earlier runs are in `dir` (the pipeline library is
-/// not used: what is made here is the driver's to keep).
+/// The parts AMD's driver keeps its shader cache in for one executable's
+/// file name: a process takes the first free part and keeps it; one more
+/// process of the same file name gets a cache of its own that no later run
+/// reads (measured upstream on an RX 9070 XT: a 21-process warm left 4.5 GB
+/// in such caches, and 20 of 117 slow pipelines were compiled again at run
+/// time, 0.2 to 3.9 s each). After ReVIctory 164990664 (zeex64),
+/// GPL-3.0-or-later.
+pub const DRIVER_CACHE_PARTS: usize = 10;
+
+/// The other running processes with this program's file name (the driver's
+/// cache parts are per file name).
+pub fn others_of_this_executable() -> usize {
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
+    };
+    let Some(name) = std::env::current_exe()
+        .ok()
+        .and_then(|p| Some(p.file_name()?.to_string_lossy().to_lowercase()))
+    else {
+        return 0;
+    };
+    let me = std::process::id();
+    let mut n = 0;
+    // SAFETY: a snapshot of ours, walked with a sized entry and closed.
+    unsafe {
+        let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snapshot == INVALID_HANDLE_VALUE {
+            return 0;
+        }
+        let mut entry: PROCESSENTRY32W = std::mem::zeroed();
+        entry.dwSize = size_of::<PROCESSENTRY32W>() as u32;
+        let mut more = Process32FirstW(snapshot, &mut entry) != 0;
+        while more {
+            let len = entry.szExeFile.iter().position(|&c| c == 0).unwrap_or(entry.szExeFile.len());
+            if entry.th32ProcessID != me && String::from_utf16_lossy(&entry.szExeFile[..len]).to_lowercase() == name {
+                n += 1;
+            }
+            more = Process32NextW(snapshot, &mut entry) != 0;
+        }
+        CloseHandle(snapshot);
+    }
+    n
+}
+
+/// Use the translations saved by earlier runs.
 pub fn use_translations(dir: PathBuf) {
     crate::shader_cache::use_shader_cache(dir);
 }
@@ -222,34 +275,103 @@ pub fn use_translations(dir: PathBuf) {
 /// the number before, and what came of it after: milliseconds and whether
 /// there is one.
 pub fn make(dir: &Path, which: &[usize], mut each: impl FnMut(usize, Option<(f64, bool)>)) {
-    let mut places = HashMap::new();
-    walk_shaders(dir, |stage, hash, at, len| {
-        places.insert(hash, (stage, at, len));
-    });
-    let Ok(mut file) = std::fs::File::open(dir.join(SHADERS)) else { return };
-    let wanted: HashSet<usize> = which.iter().copied().collect();
-    let mut entries = HashMap::new();
-    walk_pipelines(dir, |n, bytes| {
-        if wanted.contains(&n) {
-            entries.insert(n, bytes.to_vec());
-        }
-    });
-    let mut read = |hash: &[u8; 32]| {
-        let &(_, at, len) = places.get(hash)?;
-        let mut bytes = vec![0; len as usize];
-        file.seek(SeekFrom::Start(at)).ok()?;
-        file.read_exact(&mut bytes).ok()?;
-        Some(bytes)
-    };
+    let Ok(recipes) = Recipes::open(dir, which) else { return };
     for n in which {
-        let Some(entry) = entries.get(n) else { continue };
+        if !recipes.entries.contains_key(n) {
+            continue;
+        }
         each(*n, None);
         let began = std::time::Instant::now();
-        let made = parse(entry, &mut read)
-            .and_then(|(shaders, g)| HostPipeline::new(&shaders, g.as_deref()))
-            .is_some();
+        let made = recipes.make(*n);
         each(*n, Some((began.elapsed().as_secs_f64() * 1e3, made)));
     }
+}
+
+struct Recipes {
+    places: HashMap<[u8; 32], (u64, u32)>,
+    entries: HashMap<usize, Vec<u8>>,
+    shaders: Mutex<std::fs::File>,
+}
+
+impl Recipes {
+    fn open(dir: &Path, which: &[usize]) -> std::io::Result<Self> {
+        let shaders = Mutex::new(std::fs::File::open(dir.join(SHADERS))?);
+        let mut places = HashMap::new();
+        walk_shaders(dir, |_, hash, at, len| {
+            places.insert(hash, (at, len));
+        });
+        let wanted: HashSet<usize> = which.iter().copied().collect();
+        let mut entries = HashMap::new();
+        walk_pipelines(dir, |n, bytes| {
+            if wanted.contains(&n) {
+                entries.insert(n, bytes.to_vec());
+            }
+        });
+        Ok(Self { places, entries, shaders })
+    }
+
+    fn make(&self, n: usize) -> bool {
+        let Some(entry) = self.entries.get(&n) else { return false };
+        parse(entry, &mut |hash| {
+            let &(at, len) = self.places.get(hash)?;
+            let mut bytes = vec![0; len as usize];
+            let mut file = self.shaders.lock().unwrap_or_else(|e| e.into_inner());
+            file.seek(SeekFrom::Start(at)).ok()?;
+            file.read_exact(&mut bytes).ok()?;
+            Some(bytes)
+        })
+        .and_then(|(shaders, g)| HostPipeline::new(&shaders, g.as_deref()))
+        .is_some()
+    }
+}
+
+/// Precompile using the same native library and pipeline descriptions as a
+/// live run. One process owns the library and shares it among the workers.
+pub fn warm_library(
+    dir: &Path,
+    which: &[usize],
+    jobs: usize,
+    progress: impl Fn(usize) + Sync,
+) -> std::io::Result<WarmLibrary> {
+    if which.is_empty() {
+        return Ok(WarmLibrary::default());
+    }
+    let recipes = Recipes::open(dir, which)?;
+    super::library::prepare_warm(dir.to_owned())?;
+    let next = AtomicUsize::new(0);
+    let done = AtomicUsize::new(0);
+    let failed = AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        for _ in 0..jobs.max(1).min(which.len()) {
+            scope.spawn(|| {
+                while let Some(&n) = which.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    if !recipes.make(n) {
+                        failed.fetch_add(1, Ordering::Relaxed);
+                    }
+                    progress(done.fetch_add(1, Ordering::Relaxed) + 1);
+                }
+            });
+        }
+    });
+    use super::library::{LOADED, MADE, REFUSED, SAMPLER_BYPASS};
+    Ok(WarmLibrary {
+        bytes: super::library::save_warm()?,
+        loaded: LOADED.load(Ordering::Relaxed),
+        created: MADE.load(Ordering::Relaxed),
+        refused: REFUSED.load(Ordering::Relaxed),
+        sampler_bypass: SAMPLER_BYPASS.load(Ordering::Relaxed),
+        failed: failed.into_inner(),
+    })
+}
+
+#[derive(Default)]
+pub struct WarmLibrary {
+    pub bytes: usize,
+    pub loaded: u64,
+    pub created: u64,
+    pub refused: u64,
+    pub sampler_bypass: u64,
+    pub failed: usize,
 }
 
 #[allow(clippy::type_complexity)]

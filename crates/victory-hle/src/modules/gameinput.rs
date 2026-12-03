@@ -180,17 +180,37 @@ pub(crate) struct Controls {
     /// The least deflection the stick is given when the mouse moves at all:
     /// a title ignores small ones (its own dead zone).
     deadzone: f32,
+    /// The response curve: the stick's travel past the dead zone is the
+    /// mouse's share of [`Controls::full_at`] to this power (`curve <x>`, 0.3
+    /// to 3; 1, the default, is today's straight line; above 1, slow movement
+    /// aims finer and fast movement still reaches the edge).
+    curve: f32,
+    /// Mouse counts a second, at sensitivity 1, that push the stick all the
+    /// way (`full_at <n>`, 200 to 20000; 1200 by default, as before). Faster
+    /// movement cannot turn the camera faster than the title's own full
+    /// stick: a lower value reaches that sooner, a higher one spreads the
+    /// curve over faster movement.
+    full_at: f32,
 }
 
 impl Default for Controls {
     fn default() -> Self {
-        Controls { keys: FUNCTIONS.map(|(_, _, keys)| keys), mouse: true, sensitivity: 1.0, invert_y: false, deadzone: 0.2 }
+        Controls {
+            keys: FUNCTIONS.map(|(_, _, keys)| keys),
+            mouse: true,
+            sensitivity: 1.0,
+            invert_y: false,
+            deadzone: 0.2,
+            curve: 1.0,
+            full_at: 1200.0,
+        }
     }
 }
 
 impl Controls {
     /// Lines `<function> <key> [<key>]` (keys in hex), and `mouse 0|1`,
-    /// `sensitivity <x>`, `invert_y 0|1`, `deadzone <x>`. What is not
+    /// `sensitivity <x>`, `invert_y 0|1`, `deadzone <x>`, `curve <x>`,
+    /// `full_at <n>`. What is not
     /// there keeps its default.
     fn parse(text: &str) -> Controls {
         let mut c = Controls::default();
@@ -203,6 +223,8 @@ impl Controls {
                 "invert_y" => c.invert_y = words.next() == Some("1"),
                 "sensitivity" => c.sensitivity = number(words.next()).map_or(c.sensitivity, |v| v.clamp(0.05, 20.0)),
                 "deadzone" => c.deadzone = number(words.next()).map_or(c.deadzone, |v| v.clamp(0.0, 0.9)),
+                "curve" => c.curve = number(words.next()).map_or(c.curve, |v| v.clamp(0.3, 3.0)),
+                "full_at" => c.full_at = number(words.next()).map_or(c.full_at, |v| v.clamp(200.0, 20000.0)),
                 _ => {
                     if let Some(i) = FUNCTIONS.iter().position(|(n, ..)| *n == name) {
                         let mut keys = [0u8; 2];
@@ -231,6 +253,8 @@ pub(crate) fn controls() -> Controls {
         sensitivity: 1.0,
         invert_y: false,
         deadzone: 0.2,
+        curve: 1.0,
+        full_at: 1200.0,
     } });
     let mut read = lock(&READ);
     if read.looked.is_none_or(|t| t.elapsed() >= Duration::from_millis(500)) {
@@ -271,15 +295,16 @@ pub(crate) fn mouse_moved(dx: i32, dy: i32) {
 }
 
 /// Mouse velocity (counts a second, smoothed over about 25 ms) to a stick:
-/// at least `deadzone` when it moves at all, all the way at 1200 counts a
-/// second times `sensitivity`.
+/// at least `deadzone` when it moves at all, all the way at `full_at` counts
+/// a second over `sensitivity`, along `curve` (1: a straight line, as before).
 fn mouse_stick(vx: f32, vy: f32, c: &Controls) -> (f32, f32) {
     let speed = vx.hypot(vy);
-    let push = speed * c.sensitivity / 1200.0;
+    let push = speed * c.sensitivity / c.full_at;
     if push < 0.01 {
         return (0.0, 0.0);
     }
-    let m = c.deadzone + (1.0 - c.deadzone) * push.min(1.0);
+    let shaped = if c.curve == 1.0 { push.min(1.0) } else { push.min(1.0).powf(c.curve) };
+    let m = c.deadzone + (1.0 - c.deadzone) * shaped;
     let flip = if c.invert_y { 1.0 } else { -1.0 };
     (m * vx / speed, flip * m * vy / speed)
 }
@@ -1366,13 +1391,12 @@ mod host {
 
     #[derive(Default)]
     pub(super) struct Host {
+        /// Slots last reported empty by XInput and the deadline to probe them again.
         empty_until: [Option<Instant>; PADS],
         /// The mouse's velocity (counts a second) and when it was last read.
         mouse: (f32, f32, Option<Instant>),
         /// Sony pads on raw HID, in the slots XInput leaves free.
         hid: hid::devices::Pads,
-        /// Which slots a HID pad answered last, so rumble reaches it.
-        hid_slot: [bool; PADS],
     }
 
     impl Host {
@@ -1384,7 +1408,6 @@ mod host {
                 return None;
             }
             let mut pad = self.hid.pad(slot)?;
-            self.hid_slot[slot] = true;
             if slot == 0 {
                 for vk in scripted() {
                     if let Some(&(_, button)) = super::FALLBACK_BUTTONS.iter().find(|(key, _)| *key == vk) {
@@ -1407,8 +1430,9 @@ mod host {
                 self.empty_until[slot] = Some(Instant::now() + EMPTY_SLOT_RECHECK);
                 return self.hid_pad(slot);
             }
-            self.empty_until[slot] = None;
-            self.hid_slot[slot] = false;
+            if self.empty_until[slot].take().is_some() {
+                self.hid.release_slot(slot);
+            }
             #[allow(unused_mut)]
             let mut pad = convert(&state.Gamepad);
             // The scripted keys (`VICTORY_KEYS`) also press the first
@@ -1477,7 +1501,7 @@ mod host {
         }
 
         fn rumble(&mut self, slot: usize, low: u16, high: u16) {
-            if self.hid_slot[slot] {
+            if self.empty_until[slot].is_some() {
                 self.hid.rumble(slot, (low >> 8) as u8, (high >> 8) as u8);
                 return;
             }
@@ -1918,6 +1942,15 @@ mod tests {
         assert!(x == 0.0 && (y + 1.0).abs() < 1e-6, "{y}");
         let inverted = Controls { invert_y: true, ..Controls::default() };
         assert!(mouse_stick(0.0, 5000.0, &inverted).1 > 0.99);
+        // A curve above 1: slow movement deflects less, full movement still all the way;
+        // a later cap point: the same speed deflects less.
+        let curved = Controls { curve: 2.0, ..Controls::default() };
+        assert!(mouse_stick(300.0, 0.0, &curved).0 < mouse_stick(300.0, 0.0, &c).0);
+        assert!((mouse_stick(5000.0, 0.0, &curved).0 - 1.0).abs() < 1e-6);
+        let later = Controls { full_at: 4800.0, ..Controls::default() };
+        assert!(mouse_stick(1200.0, 0.0, &later).0 < 0.99);
+        let parsed = Controls::parse("curve 1.5\nfull_at 3000\n");
+        assert!(parsed.curve == 1.5 && parsed.full_at == 3000.0);
         // A moving mouse beats keys held for the right stick, a still one does not.
         let held = [key(b'L')];
         assert_eq!(fallback_with(&held, &Mouse::default(), &c).right_x, 1.0);

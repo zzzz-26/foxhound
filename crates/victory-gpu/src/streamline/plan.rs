@@ -6,7 +6,7 @@
 use super::abi;
 
 /// `VICTORY_DLSS_MODE`: the render scale asked for (the title's renderer is
-/// patched to it, see the app's `native_1440p::prepare_upscaler`), named as
+/// patched to it: the title profile's `upscaler_path` group), named as
 /// DLSS names its modes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {

@@ -2150,7 +2150,7 @@ const fn s_load_dwordx4_off(dst: u8, base: u8, byte_offset: u32) -> [u32; 2] {
 }
 
 /// Builds a compute shader whose descriptors live in a `RootType::Table` at
-/// `s4` (like `compute_graph_ops` and `ped_standard_head_cs`).
+/// `s4` (as some compute programs of titles have them).
 fn build_table_typed_cs(body: &[u32], used: Vec<UsedResource>) -> HostShader {
     let mut words = Vec::new();
     words.push(s_mov_b32(5, 0x80)); // s5 = 0
@@ -2352,8 +2352,8 @@ fn typed_d16_table_uav_roundtrip_uint_sint_and_float() {
 }
 
 /// Non-`d16` typed loads (`buffer_load_format_x`) are used by
-/// `CS_BlendshapeTranslationsHSSGraphOutputExtract` (reading `HSSGraphOut`
-/// `R16_UINT`) and `CS_PedStandardSkinning_*` (reading bone indices). Verify
+/// a blend-shape program (reading an `R16_UINT` graph output) and a skinning
+/// program (reading bone indices). Verify
 /// exact integer bits for `R16_UINT`, `R16_SINT`, and `R32_UINT`.
 #[test]
 fn typed_non_d16_table_load_preserves_integer_bits() {
@@ -2463,6 +2463,58 @@ fn typed_non_d16_table_load_preserves_integer_bits() {
                 )
                 .unwrap_or_else(|e| panic!("{backend} {label}: dispatch failed: {e}"));
             assert_eq!(out[0], want, "{backend} {label}: buffer_load_format_x mismatch");
+        }
+    }
+}
+
+#[test]
+fn vop3_accumulators_take_their_abs_and_neg_bits() {
+    // v0 = v3 (the accumulator), then VOP3 `op v0, v1, v2, v0` with source
+    // 2's abs and neg bits: 2 * 3 + |-1| or -(-1) is 7, plain or both is 5.
+    // (VOP3 opcode, f16, name): v_fmac_f32, v_mac_f32, v_mac_legacy_f32, v_fmac_f16.
+    let ops = [
+        (0x12B, false, "v_fmac_f32"),
+        (0x11F, false, "v_mac_f32"),
+        (0x106, false, "v_mac_legacy_f32"),
+        (0x136, true, "v_fmac_f16"),
+    ];
+    for (op, f16, name) in ops {
+        let [two, three, minus_one, five, seven] = if f16 {
+            [0x4000, 0x4200, 0xBC00, 0x4500, 0x4700]
+        } else {
+            [
+                0x4000_0000,
+                0x4040_0000,
+                0xBF80_0000,
+                0x40A0_0000,
+                0x40E0_0000,
+            ]
+        };
+        for (abs, neg, want) in [(0, 0, five), (4, 0, seven), (0, 4, seven), (4, 4, five)] {
+            let mut body = vec![vop1(1, 0, vgpr(3))]; // v_mov_b32 v0, v3
+            body.extend_from_slice(&vop3_mod(
+                op,
+                0,
+                vgpr(1),
+                vgpr(2),
+                vgpr(0),
+                abs,
+                neg,
+                0,
+                false,
+            ));
+            let shader = build_valu_cs(&body);
+            run_cases(
+                &shader,
+                &[[two, three, minus_one, 0]],
+                |backend, _, _, got| {
+                    let got = if f16 { got & 0xFFFF } else { got };
+                    assert_eq!(
+                        got, want,
+                        "{backend}: {name} abs={abs} neg={neg}: {got:#x}, want {want:#x}"
+                    );
+                },
+            );
         }
     }
 }

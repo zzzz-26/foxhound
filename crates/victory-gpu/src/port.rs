@@ -1,20 +1,18 @@
 //! Renderer port #1: the title's 32-bit graphics heap as the card's own
 //! memory (`VICTORY_PORT_CONSTANTS`, off by default).
 //!
-//! What the title does (game_scarlett_master.exe, the routine at image
-//! +0x1e86440, reached at its start): one `XMemVirtualAlloc` of the five
-//! sizes it is given together (kind 0x42000: a reservation of 64 KiB
-//! pages, flags 7: graphics memory below 4 GiB, 185 MB at 0x34310000 in
-//! every run so far), split into five placeholders (`VirtualFree` with
-//! `MEM_PRESERVE_PLACEHOLDER`), each turned into graphics memory of its own
-//! protection (`XMemVirtualAlloc`, kind 0x20406000, flags 0x27); then ONE
-//! `XMemAllocatePhysicalPages` for all their pages and five
-//! `XMemMapPhysicalPages`, in order, each from the next page of that one
-//! array. `xmem` makes one section of all the pages, so the whole
+//! The pattern of API calls this is for, at a title's start: one
+//! `XMemVirtualAlloc` of several sizes together (kind 0x42000: a
+//! reservation of 64 KiB pages, flags 7: graphics memory below 4 GiB),
+//! split into placeholders (`VirtualFree` with `MEM_PRESERVE_PLACEHOLDER`),
+//! each turned into graphics memory of its own protection
+//! (`XMemVirtualAlloc`, kind 0x20406000, flags 0x27); then ONE
+//! `XMemAllocatePhysicalPages` for all their pages and one
+//! `XMemMapPhysicalPages` each, in order, each from the next page of that
+//! one array. `xmem` makes one section of all the pages, so the whole
 //! reservation is one stretch of one section: views that follow one
-//! another in memory and in the section alike. The title's 174 MB buffer at
-//! 0x34e10000 (where its ring of constants lies, and what the skinning
-//! passes write through one view of all of it) is in it; it is never
+//! another in memory and in the section alike. Large buffers placed in it
+//! (constant rings, buffers shaders write through one view) are never
 //! tile-mapped (`CopyPageMappings` maps the GPU heap's pages, not these).
 //!
 //! What the layer did with it: a host copy in the card's memory, the title's

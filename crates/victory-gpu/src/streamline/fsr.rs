@@ -86,20 +86,20 @@ const USAGE_STENCILTARGET: u32 = 1 << 5;
 const OK: u32 = 0;
 
 #[repr(C)]
-struct Header {
-    kind: u64,
-    next: *mut Header,
+pub(super) struct Header {
+    pub(super) kind: u64,
+    pub(super) next: *mut Header,
 }
 
 impl Header {
-    fn new(kind: u64) -> Self {
+    pub(super) fn new(kind: u64) -> Self {
         Header { kind, next: std::ptr::null_mut() }
     }
 }
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
-struct Dims {
+pub(super) struct Dims {
     width: u32,
     height: u32,
 }
@@ -112,9 +112,9 @@ impl From<[u32; 2]> for Dims {
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
-struct Floats {
-    x: f32,
-    y: f32,
+pub(super) struct Floats {
+    pub(super) x: f32,
+    pub(super) y: f32,
 }
 
 #[repr(C)]
@@ -141,18 +141,18 @@ struct ResourceDescription {
 
 #[repr(C)]
 #[derive(Clone, Copy)]
-struct Resource {
+pub(super) struct Resource {
     resource: *mut c_void,
     description: ResourceDescription,
     state: u32,
 }
 
 impl Resource {
-    const NONE: Resource =
+    pub(super) const NONE: Resource =
         Resource { resource: std::ptr::null_mut(), description: ResourceDescription { kind: 0, format: 0, width: 0, height: 0, depth: 0, mip_count: 0, flags: 0, usage: 0 }, state: STATE_COMMON };
 
     /// `ffxApiGetResourceDX12` of a 2D texture in D3D12 state `state`.
-    fn texture(texture: &ID3D12Resource, state: u32) -> Resource {
+    pub(super) fn texture(texture: &ID3D12Resource, state: u32) -> Resource {
         // SAFETY: a live resource.
         let desc = unsafe { texture.GetDesc() };
         let usage = match desc.Format {
@@ -189,10 +189,31 @@ struct CreateSwapChainForHwnd {
 }
 
 #[repr(C)]
-struct Version {
-    header: Header,
-    version: u32,
+pub(super) struct Version {
+    pub(super) header: Header,
+    pub(super) version: u32,
 }
+
+/// `ffxQueryDescGetVersions`: the providers of an effect for a device.
+#[repr(C)]
+struct Versions {
+    header: Header,
+    effect: u64,
+    device: *mut c_void,
+    count: *mut u64,
+    ids: *mut u64,
+    names: *mut *const std::ffi::c_char,
+}
+
+/// `ffxOverrideVersion`: the provider to make an effect with.
+#[repr(C)]
+struct OverrideVersion {
+    header: Header,
+    id: u64,
+}
+
+const GET_VERSIONS: u64 = 4;
+const OVERRIDE_VERSION: u64 = 5;
 
 #[repr(C)]
 struct CreateFrameGeneration {
@@ -204,9 +225,9 @@ struct CreateFrameGeneration {
 }
 
 #[repr(C)]
-struct CreateBackend {
-    header: Header,
-    device: *mut c_void,
+pub(super) struct CreateBackend {
+    pub(super) header: Header,
+    pub(super) device: *mut c_void,
 }
 
 type FrameGenerationCallback = unsafe extern "C" fn(params: *mut Header, user: *mut c_void) -> u32;
@@ -265,6 +286,7 @@ struct Ffx {
     destroy: Destroy,
     configure: Configure,
     dispatch: Dispatch,
+    query: Configure,
 }
 
 static FFX: OnceLock<Ffx> = OnceLock::new();
@@ -276,6 +298,7 @@ static ON: AtomicBool = AtomicBool::new(false);
 // and prepare dispatches that failed.
 static PRESENTS_ON: AtomicU64 = AtomicU64::new(0);
 static PRESENTS_OFF: AtomicU64 = AtomicU64::new(0);
+static GENERATED_ALL: AtomicU64 = AtomicU64::new(0);
 static FAILED: AtomicU64 = AtomicU64::new(0);
 /// Presents with frame generation on given the colour without the interface.
 static HUDLESS_GIVEN: AtomicU64 = AtomicU64::new(0);
@@ -381,8 +404,66 @@ fn load(dir: &Path) -> Result<Ffx, String> {
         destroy: get!(c"ffxDestroyContext", Destroy),
         configure: get!(c"ffxConfigure", Configure),
         dispatch: get!(c"ffxDispatch", Dispatch),
+        query: get!(c"ffxQuery", Configure),
         _loader: loader,
         _framegen: framegen,
+    })
+}
+
+/// A provider of `effect` for `device` whose name begins with `prefix` (`4.`): its id. A null device
+/// asks for the SDK's own providers; a device, also for its driver's.
+fn find_provider(ffx: &Ffx, effect: u64, device: *mut c_void, prefix: &[u8]) -> Option<u64> {
+    let mut count = 0u64;
+    let mut asked = Versions {
+        header: Header::new(GET_VERSIONS),
+        effect,
+        device,
+        count: &mut count,
+        ids: std::ptr::null_mut(),
+        names: std::ptr::null_mut(),
+    };
+    // SAFETY: a version query (no context); the description lives through both calls.
+    if unsafe { (ffx.query)(std::ptr::null_mut(), (&raw mut asked).cast()) } != OK || !(1..=64).contains(&count) {
+        return None;
+    }
+    let mut ids = vec![0u64; count as usize];
+    let mut names = vec![std::ptr::null::<std::ffi::c_char>(); count as usize];
+    asked.ids = ids.as_mut_ptr();
+    asked.names = names.as_mut_ptr();
+    // SAFETY: as above, with room for `count` entries.
+    if unsafe { (ffx.query)(std::ptr::null_mut(), (&raw mut asked).cast()) } != OK {
+        return None;
+    }
+    ids.into_iter().zip(names).take(count as usize).find_map(|(id, name)| {
+        // SAFETY: static NUL-terminated names of the SDK's.
+        (id != 0 && !name.is_null() && unsafe { std::ffi::CStr::from_ptr(name) }.to_bytes().starts_with(prefix)).then_some(id)
+    })
+}
+
+/// FSR 4 frame generation for `device` where AMD's driver offers it: the ids of its ML generator and
+/// its swap chain (both are needed); `None` for FSR 3 frame generation, as on any card whose driver
+/// lacks them (RX 6000/7000 without a current driver, every other maker's). Asked once.
+/// `VICTORY_FSR_FRAMEGEN_VERSION=3`: FSR 3 always. After VIctory-Belobug-AMD 17460c98 (eikkapine):
+/// refused here, not found out when the swap chain is made, after which frame generation waited
+/// for good.
+fn ml(ffx: &Ffx, device: *mut c_void) -> Option<(u64, u64)> {
+    static ML: OnceLock<Option<(u64, u64)>> = OnceLock::new();
+    *ML.get_or_init(|| {
+        if std::env::var("VICTORY_FSR_FRAMEGEN_VERSION").is_ok_and(|v| v.trim() == "3") || device.is_null() {
+            return None;
+        }
+        let generator = find_provider(ffx, CREATE_FRAMEGENERATION, device, b"4.");
+        let proxy = find_provider(ffx, CREATE_SWAPCHAIN_FOR_HWND_DX12, device, b"4.");
+        match (generator, proxy) {
+            (Some(g), Some(p)) => {
+                tracing::info!("FSR frame generation: AMD's driver offers FSR 4 (ML) frame generation; it is used");
+                Some((g, p))
+            }
+            _ => {
+                tracing::info!(generator = generator.is_some(), swap_chain = proxy.is_some(), "FSR frame generation: the driver offers no FSR 4 frame generation for this card; FSR 3 frame generation is used");
+                None
+            }
+        }
     })
 }
 
@@ -403,6 +484,10 @@ pub(crate) fn live_swap_chain() -> bool {
 #[allow(dead_code)] // no caller yet (FSR 3 frame generation port)
 pub(crate) fn shown_per_frame() -> Option<u32> {
     (SWAP_CHAIN.load(Relaxed) && ON.load(Relaxed)).then_some(2)
+}
+
+pub(super) fn generated_frames() -> Option<u64> {
+    (SWAP_CHAIN.load(Relaxed) && ON.load(Relaxed)).then(|| GENERATED_ALL.load(Relaxed))
 }
 
 /// Our swap chain, made by FidelityFX for `hwnd` on `queue` (the frame
@@ -432,9 +517,24 @@ pub(crate) fn swap_chain(
     };
     let mut context: Box<Context> = Box::new(std::ptr::null_mut());
     let (mut code, mut api) = (ERROR_PARAMETER, 0);
+    // (The device the queue is of, for the driver's providers.)
+    // SAFETY: a live queue.
+    let device = {
+        let mut device: Option<ID3D12Device> = None;
+        // SAFETY: a live queue and an out slot.
+        let _ = unsafe { queue.GetDevice(&mut device) };
+        device
+    };
+    let device = device.as_ref().map_or(std::ptr::null_mut(), |d| d.as_raw());
+    let ml = ml(ffx, device);
+    let mut proxy = OverrideVersion { header: Header::new(OVERRIDE_VERSION), id: ml.map_or(0, |(_, p)| p) };
     for v in SWAPCHAIN_VERSIONS {
         let mut version = Version { header: Header::new(CREATE_SWAPCHAIN_VERSION_DX12), version: v };
         create.header.next = (&raw mut version).cast();
+        if ml.is_some() {
+            proxy.header.next = (&raw mut version).cast();
+            create.header.next = (&raw mut proxy).cast();
+        }
         // SAFETY: filled descriptions that live through the call.
         code = unsafe { (ffx.create)(&mut *context, (&raw mut create).cast(), std::ptr::null()) };
         api = v;
@@ -578,7 +678,8 @@ pub(crate) fn before_present(
     if !line {
         once!(warn, "FSR 3 frame generation: the line of submissions did not start; frame generation stays off");
     }
-    let wanted = line;
+    // Only while the title's own frames hold their rate (`super::gate`); asked on every title present.
+    let wanted = super::gate::allow("FSR frame generation") && line;
     let fresh = if wanted { super::fresh_inputs() } else { None };
     // The context, made at the first upscaling (its sizes are the title's)
     // and again when they change.
@@ -714,6 +815,7 @@ pub(crate) fn before_present(
     }
     if on {
         PRESENTS_ON.fetch_add(1, Relaxed);
+        GENERATED_ALL.fetch_add(1, Relaxed);
         if hudless.is_some() {
             HUDLESS_GIVEN.fetch_add(1, Relaxed);
             once!(info, two_planes, "FSR 3 frame generation: first frame with the colour without the interface");
@@ -750,6 +852,12 @@ fn create_context(
     };
     version.header.next = first_after_version;
     create.header.next = (&raw mut version).cast();
+    let mut generator = OverrideVersion { header: Header::new(OVERRIDE_VERSION), id: 0 };
+    if let Some((g, _)) = ml(ffx, device.as_raw()) {
+        generator.id = g;
+        generator.header.next = (&raw mut version).cast();
+        create.header.next = (&raw mut generator).cast();
+    }
     let mut context: Box<Context> = Box::new(std::ptr::null_mut());
     // SAFETY: filled descriptions that live through the call.
     let code = unsafe { (ffx.create)(&mut *context, (&raw mut create).cast(), std::ptr::null()) };

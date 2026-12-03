@@ -4,8 +4,8 @@
 //! `VICTORY_CARD_BUFFERS` a second one in the card's memory. Making one pair takes about
 //! 0.8 ms (two committed resources, each waited for until its memory is there), and the title
 //! asks for thousands in the frame a scene starts in: the first frame with a 3D scene of a new
-//! game made 3,450 of them and stood for 2.8 s of its 4 s over them alone (run full1,
-//! 2026-11-27, RTX 4070 SUPER + Ryzen 7 7800X3D), and while a scene streams in about a
+//! game made 3,450 of them and stood for 2.8 s of its 4 s over them alone (one run,
+//! 2026-11-27, a 12 GB RTX card), and while a scene streams in about a
 //! thousand a second are made by the threads a frame waits for.
 //!
 //! A thread of low priority makes them while the title shows its logos and keeps some in
@@ -101,6 +101,30 @@ pub(crate) fn card() -> Option<ID3D12Resource> {
     Some(made.0)
 }
 
+/// Buffers the CPU maps kept in store under host memory pressure.
+const SHARED_PRESSURE_FLOOR: usize = 64;
+
+/// Whether the store of buffers the CPU maps is trimmed and not refilled
+/// under host memory pressure (`VICTORY_AHEAD_PRESSURE=0`: not).
+fn ahead_pressure() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_AHEAD_PRESSURE").is_none_or(|v| v != "0"))
+}
+
+fn should_refill_shared(shared: usize, want: usize, pressured: bool, critical: bool) -> bool {
+    !pressured && !critical && shared < want
+}
+
+fn shared_trim_len(len: usize, pressured: bool, critical: bool) -> usize {
+    if critical {
+        0
+    } else if pressured {
+        len.min(SHARED_PRESSURE_FLOOR)
+    } else {
+        len
+    }
+}
+
 fn fill() {
     #[cfg(windows)]
     {
@@ -124,22 +148,32 @@ fn fill() {
     let mut want = first();
     let mut said = false;
     loop {
-        // These buffers have never been handed to a list. Only drain speculative stock;
-        // on-demand resource creation remains available through Host.
-        if crate::residency::pressured() || crate::residency::critical_commit() {
-            drop_unused(&SHARED, 64);
-            drop_unused(&CARD, 64);
-            std::thread::sleep(std::time::Duration::from_millis(50));
-            continue;
-        }
-        let shared = SHARED.lock().unwrap_or_else(|e| e.into_inner()).len();
+        // With commit close to running out the store of buffers the CPU maps
+        // is not filled again and is cut to [`SHARED_PRESSURE_FLOOR`], with
+        // commit critically short to none (MiniVI 4c9282361, Androtim,
+        // GPL-3.0, which did so under any "host memory pressure": a 32 GB PC
+        // is under it for all of play; `VICTORY_AHEAD_PRESSURE=0`: never).
+        let (pressured, critical) = if ahead_pressure() {
+            (crate::residency::commit_close(), crate::residency::critical_commit())
+        } else {
+            (false, false)
+        };
+        let shared = {
+            let mut pool = SHARED.lock().unwrap_or_else(|e| e.into_inner());
+            let target = shared_trim_len(pool.len(), pressured, critical);
+            let dropped: Vec<_> = if target < pool.len() { pool.drain(target..).collect() } else { Vec::new() };
+            let len = pool.len();
+            drop(pool);
+            drop(dropped);
+            len
+        };
         let card = CARD.lock().unwrap_or_else(|e| e.into_inner()).len();
         let card_wanted = CARD_WANTED.load(Ordering::Relaxed);
         // On the card only while it has room to spare: a store there must not take what
         // textures need (seven tenths of the budget; the title's own copies stop at eight).
         let card_room = card_wanted
             && host.video_memory().is_none_or(|[budget, used, ..]| used + SIZE <= budget / 100 * 70);
-        let (more_shared, more_card) = (shared < want, card < want && card_room);
+        let (more_shared, more_card) = (should_refill_shared(shared, want, pressured, critical), card < want && card_room);
         if !more_shared && !more_card {
             if !said && shared >= want && (card >= want || !card_room) && card_wanted {
                 said = true;
@@ -159,48 +193,34 @@ fn fill() {
             std::thread::sleep(std::time::Duration::from_millis(if said { 20 } else { 50 }));
             continue;
         }
-        let mut failed = false;
-        if more_shared {
-            if let Some((buffer, data)) = host.shared_buffer_now(SIZE) {
-                SHARED.lock().unwrap_or_else(|e| e.into_inner()).push(Shared(buffer, data as usize));
-            } else {
-                failed = true;
-            }
+        if more_shared
+            && let Some((buffer, data)) = host.shared_buffer_now(SIZE)
+        {
+            SHARED.lock().unwrap_or_else(|e| e.into_inner()).push(Shared(buffer, data as usize));
         }
-        if more_card {
-            if let Some(buffer) = host.uav_buffer(SIZE) {
-                CARD.lock().unwrap_or_else(|e| e.into_inner()).push(Card(buffer));
-            } else {
-                failed = true;
-            }
-        }
-        if failed {
-            // Do not spin on a failing speculative allocation or repeatedly log OOM.
-            std::thread::sleep(std::time::Duration::from_millis(250));
+        if more_card
+            && let Some(buffer) = host.uav_buffer(SIZE)
+        {
+            CARD.lock().unwrap_or_else(|e| e.into_inner()).push(Card(buffer));
         }
     }
 }
 
-/// Move unused objects out under the lock, but release D3D12 resources outside it.
-fn drop_unused<T>(store: &Mutex<Vec<T>>, max: usize) {
-    let removed = {
-        let mut store = store.lock().unwrap_or_else(|e| e.into_inner());
-        let from = store.len().saturating_sub(max);
-        store.split_off(from)
-    };
-    drop(removed);
-}
-
 #[cfg(test)]
-mod tests {
+mod pressure_tests {
     use super::*;
 
+    /// The store of buffers the CPU maps is not filled under pressure, and cut
+    /// to its floor (none when commit is critical). MiniVI 4c9282361's test.
     #[test]
-    fn speculative_trim_is_bounded() {
-        let store = Mutex::new(vec![1, 2, 3, 4]);
-        drop_unused(&store, 2);
-        assert_eq!(*store.lock().unwrap(), vec![1, 2]);
-        drop_unused(&store, 64);
-        assert!(store.lock().unwrap().is_empty());
+    fn shared_refill_pauses_and_trims_under_host_pressure() {
+        assert!(should_refill_shared(10, 64, false, false));
+        assert!(!should_refill_shared(64, 64, false, false));
+        assert!(!should_refill_shared(10, 64, true, false));
+        assert!(!should_refill_shared(10, 64, false, true));
+        assert_eq!(shared_trim_len(1024, false, false), 1024);
+        assert_eq!(shared_trim_len(1024, true, false), SHARED_PRESSURE_FLOOR);
+        assert_eq!(shared_trim_len(32, true, false), 32);
+        assert_eq!(shared_trim_len(1024, false, true), 0);
     }
 }

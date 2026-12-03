@@ -554,28 +554,32 @@ fn indirect_batch_stats_sharded() -> bool {
 
 fn note_batch(event: BatchEvent) {
     if indirect_batch_stats() {
-        let slot = if indirect_batch_stats_sharded() {
-            BATCH_SHARD.try_with(|lease| lease.0).ok().flatten()
-        } else {
-            None
-        };
-        let counters = slot.map_or(&BATCH_STATS, |slot| &BATCH_SHARDS[slot].0);
-        counters[event as usize].fetch_add(1, Ordering::Relaxed);
+        batch_counters(indirect_batch_stats_sharded())[event as usize].fetch_add(1, Ordering::Relaxed);
     }
 }
 
-pub(crate) fn indirect_batch_line() {
-    if !indirect_batch_stats() {
-        return;
-    }
+fn batch_counters(sharded: bool) -> &'static [AtomicU64; BATCH_EVENTS] {
+    let slot = if sharded { BATCH_SHARD.try_with(|lease| lease.0).ok().flatten() } else { None };
+    slot.map_or(&BATCH_STATS, |slot| &BATCH_SHARDS[slot].0)
+}
+
+fn drain_batch_stats(sharded: bool) -> [u64; BATCH_EVENTS] {
     let mut counts = BATCH_STATS.each_ref().map(|n| n.swap(0, Ordering::Relaxed));
-    if indirect_batch_stats_sharded() {
+    if sharded {
         for shard in &BATCH_SHARDS {
             for (total, count) in counts.iter_mut().zip(&shard.0) {
                 *total += count.swap(0, Ordering::Relaxed);
             }
         }
     }
+    counts
+}
+
+pub(crate) fn indirect_batch_line() {
+    if !indirect_batch_stats() {
+        return;
+    }
+    let counts = drain_batch_stats(indirect_batch_stats_sharded());
     if counts.iter().any(|&count| count != 0) {
         let [reused, passes, shader_writes, sync_after_dispatch, copies, list_boundaries,
             missing_source, invalid_record, capacity, fallback] = counts;
@@ -583,6 +587,103 @@ pub(crate) fn indirect_batch_line() {
             reused, passes, shader_writes, sync_after_dispatch, copies, list_boundaries,
             missing_source, invalid_record, capacity, fallback, "indirect clamp batch activity"
         );
+    }
+}
+
+#[cfg(test)]
+mod stage21_batch_stats_tests {
+    use super::*;
+    use std::sync::Barrier;
+
+    #[test]
+    #[ignore = "CPU comparison; run optimized with --ignored --nocapture"]
+    fn stage21_stats_cpu_bench() {
+        use std::time::{Duration, Instant};
+        const EVENTS: usize = 150_000;
+        for workers in [1, 2, 4, 8] {
+            for skew in [false, true] {
+                for pair in 0..7 {
+                    let mut elapsed = [0.0; 2];
+                    for sharded in [pair % 2 == 1, pair % 2 == 0] {
+                        let _ = drain_batch_stats(true);
+                        let start = Barrier::new(workers + 1);
+                        let left = std::sync::atomic::AtomicUsize::new(workers);
+                        let mut total = 0u64;
+                        let execution = std::thread::scope(|scope| {
+                            for writer in 0..workers {
+                                let (start, left) = (&start, &left);
+                                scope.spawn(move || {
+                                    start.wait();
+                                    for i in 0..EVENTS {
+                                        let event = if skew && i % 100 < 94 { 0 } else { (i + writer) % BATCH_EVENTS };
+                                        batch_counters(sharded)[event].fetch_add(1, Ordering::Relaxed);
+                                    }
+                                    left.fetch_sub(1, Ordering::Release);
+                                });
+                            }
+                            let began = Instant::now();
+                            start.wait();
+                            while left.load(Ordering::Acquire) != 0 {
+                                total += drain_batch_stats(sharded).into_iter().sum::<u64>();
+                                std::thread::park_timeout(Duration::from_micros(250));
+                            }
+                            began.elapsed()
+                        });
+                        total += drain_batch_stats(sharded).into_iter().sum::<u64>();
+                        assert_eq!(total, (workers * EVENTS) as u64);
+                        elapsed[usize::from(sharded)] = execution.as_nanos() as f64 / total as f64;
+                    }
+                    println!("stage21_csv,stats,{workers},{},{pair},{:.3},{:.3}", usize::from(skew), elapsed[0], elapsed[1]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn stage21_stats_conserve_events_through_drains_and_thread_exit() {
+        const WRITERS: usize = BATCH_STATS_SHARDS + 4;
+        const EVENTS: usize = 137;
+        let _ = drain_batch_stats(true);
+        let start = Barrier::new(WRITERS + 1);
+        let left = std::sync::atomic::AtomicUsize::new(WRITERS);
+        let fallback = std::sync::atomic::AtomicUsize::new(0);
+        let mut total = [0; BATCH_EVENTS];
+        std::thread::scope(|scope| {
+            for writer in 0..WRITERS {
+                let (start, left, fallback) = (&start, &left, &fallback);
+                scope.spawn(move || {
+                    let counters = batch_counters(true);
+                    if std::ptr::eq(counters, &BATCH_STATS) {
+                        fallback.fetch_add(1, Ordering::Relaxed);
+                    }
+                    start.wait();
+                    for event in 0..EVENTS {
+                        counters[(writer + event) % BATCH_EVENTS].fetch_add(1, Ordering::Relaxed);
+                    }
+                    left.fetch_sub(1, Ordering::Release);
+                });
+            }
+            start.wait();
+            while left.load(Ordering::Acquire) != 0 {
+                for (sum, value) in total.iter_mut().zip(drain_batch_stats(true)) {
+                    *sum += value;
+                }
+                std::thread::yield_now();
+            }
+        });
+        for (sum, value) in total.iter_mut().zip(drain_batch_stats(true)) {
+            *sum += value;
+        }
+        let mut expected = [0; BATCH_EVENTS];
+        for writer in 0..WRITERS {
+            for event in 0..EVENTS {
+                expected[(writer + event) % BATCH_EVENTS] += 1;
+            }
+        }
+        assert_eq!(fallback.load(Ordering::Relaxed), WRITERS - BATCH_STATS_SHARDS);
+        assert_eq!(total, expected);
+        assert_eq!(BATCH_SHARD_CLAIMS.load(Ordering::Relaxed), 0);
+        assert_eq!(drain_batch_stats(true), [0; BATCH_EVENTS]);
     }
 }
 

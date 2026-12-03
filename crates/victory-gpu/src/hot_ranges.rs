@@ -192,6 +192,59 @@ mod tests {
     }
 
     #[test]
+    fn stage21_merge_matches_reference_at_clipped_boundaries() {
+        let mut seed = 12u64;
+        for base in [0, 80, usize::MAX - 40] {
+            for _ in 0..1000 {
+                let copied: Vec<_> = (0..next(&mut seed, 73)).map(|_| next(&mut seed, 8) as u64).collect();
+                let written: Vec<_> = (base.saturating_sub(7)..base.saturating_add(88))
+                    .filter_map(|page| (next(&mut seed, 5) == 0).then(|| (page, next(&mut seed, 16) as u64)))
+                    .collect();
+                let first = base.saturating_sub(10).saturating_add(next(&mut seed, 100));
+                let last = base.saturating_sub(10).saturating_add(next(&mut seed, 100));
+                let expected: Vec<_> = copied.iter().enumerate().filter_map(|(index, &stamp)| {
+                    let page = base.checked_add(index)?;
+                    (first <= page && page < last && (stamp == 0
+                        || written.iter().any(|&(p, write)| p == page && write > stamp))).then_some(page)
+                }).collect();
+                assert_eq!(collect_stale_pages_merge(base, &copied, first, last, &written), expected);
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "CPU comparison; run optimized with --ignored --nocapture"]
+    fn stage21_merge_cpu_bench() {
+        use std::{hint::black_box, time::Instant};
+        const BASE: usize = 4096;
+        for pages in [16, 128, 1024, 8192] {
+            let copied: Vec<_> = (0..pages).map(|i| if i % 71 == 0 { 0 } else { 4 }).collect();
+            for entries in [0, 1, 2, 4, 8, 16, pages] {
+                for external in [0, 4096] {
+                    let actual = entries.min(pages);
+                    let written: Vec<_> = ((BASE - external)..BASE)
+                        .chain((0..actual).map(|i| BASE + i * pages / actual.max(1)))
+                        .chain(BASE + pages..BASE + pages + external)
+                        .map(|i| (i, 7)).collect();
+                    for pair in 0..5 {
+                        let mut elapsed = [0.0; 2];
+                        for merge in [pair % 2 == 1, pair % 2 == 0] {
+                            let collect = if merge { collect_stale_pages_merge } else { collect_stale_pages };
+                            let rounds = 131072 / pages;
+                            let start = Instant::now();
+                            for _ in 0..rounds {
+                                black_box(collect(BASE, black_box(&copied), BASE - 1, BASE + pages, black_box(&written)));
+                            }
+                            elapsed[usize::from(merge)] = start.elapsed().as_nanos() as f64 / rounds as f64;
+                        }
+                        println!("stage21_csv,merge,{pages},{entries}:{external},{pair},{:.3},{:.3}", elapsed[0], elapsed[1]);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn never_copied_and_boundaries() {
         let copied = [5, 0, 5, 5];
         let written = [(2, 999), (10, 5), (12, 6), (13, 4), (14, 99)];

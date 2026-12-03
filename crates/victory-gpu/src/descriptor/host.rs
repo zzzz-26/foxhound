@@ -3534,8 +3534,9 @@ impl HostHeap {
         crate::copystat::add(crate::copystat::C::DynamicAsked, 1);
         let mut guard = if dynamic_wait_count() { self.next_counted() } else { self.next.lock().unwrap_or_else(|e| e.into_inner()) };
         let (next, taken) = &mut *guard;
-        let enough = self.free.load(std::sync::atomic::Ordering::Relaxed) >= n
-            && n < self.too_long.load(std::sync::atomic::Ordering::Relaxed);
+        let free = self.free.load(std::sync::atomic::Ordering::Relaxed);
+        let ceiling = self.too_long.load(std::sync::atomic::Ordering::Relaxed);
+        let enough = free >= n && n < ceiling;
         let n = n as usize;
         // Search from `next` on, then from the start (extending past cursor by
         // n - 1 so contiguous runs crossing the cursor are not missed).
@@ -3548,8 +3549,18 @@ impl HostHeap {
             }
             static REFUSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
             let times = REFUSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            // These values describe the failure under the allocator lock.
+            // Release it before logging or sampling the submission backlog.
+            drop(guard);
             if times.is_power_of_two() {
-                tracing::warn!(n, times, dynamic = end, "no free dynamic descriptor slots: a table is not made");
+                let (submitted, finished) = crate::host::submissions();
+                tracing::warn!(
+                    heap = self.id, n, times, dynamic = end, free, occupied = end.saturating_sub(free as usize),
+                    fragmented = free as usize >= n,
+                    previous_failed_size = if ceiling == u32::MAX { 0 } else { ceiling },
+                    submissions_in_flight = submitted.saturating_sub(finished),
+                    "no free dynamic descriptor slots: a table is not made"
+                );
             }
             #[cfg(feature = "diagnostics")]
             {

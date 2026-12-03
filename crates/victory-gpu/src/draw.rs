@@ -505,14 +505,62 @@ enum BatchEvent {
 const BATCH_EVENTS: usize = BatchEvent::Fallback as usize + 1;
 static BATCH_STATS: [AtomicU64; BATCH_EVENTS] = [const { AtomicU64::new(0) }; BATCH_EVENTS];
 
+// Translation runs on both the list workers and inline title threads.
+// Claim a shard once per live thread. Counters survive thread exit and
+// remain visible to the reporter even after the shard is assigned again.
+#[repr(align(128))]
+struct BatchStatsShard([AtomicU64; BATCH_EVENTS]);
+
+const BATCH_STATS_SHARDS: usize = u64::BITS as usize;
+static BATCH_SHARD_CLAIMS: AtomicU64 = AtomicU64::new(0);
+static BATCH_SHARDS: [BatchStatsShard; BATCH_STATS_SHARDS] =
+    [const { BatchStatsShard([const { AtomicU64::new(0) }; BATCH_EVENTS]) }; BATCH_STATS_SHARDS];
+
+struct BatchShardLease(Option<usize>);
+
+impl BatchShardLease {
+    fn acquire() -> Self {
+        let slot = BATCH_SHARD_CLAIMS
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
+                (used != u64::MAX).then(|| used | (1 << used.trailing_ones()))
+            })
+            .ok()
+            .map(|used| used.trailing_ones() as usize);
+        Self(slot)
+    }
+}
+
+impl Drop for BatchShardLease {
+    fn drop(&mut self) {
+        if let Some(slot) = self.0 {
+            BATCH_SHARD_CLAIMS.fetch_and(!(1 << slot), Ordering::Relaxed);
+        }
+    }
+}
+
+thread_local! {
+    static BATCH_SHARD: BatchShardLease = BatchShardLease::acquire();
+}
+
 fn indirect_batch_stats() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| crate::switch::on("VICTORY_INDIRECT_BATCH_STATS"))
 }
 
+fn indirect_batch_stats_sharded() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_INDIRECT_STATS_SHARDED"))
+}
+
 fn note_batch(event: BatchEvent) {
     if indirect_batch_stats() {
-        BATCH_STATS[event as usize].fetch_add(1, Ordering::Relaxed);
+        let slot = if indirect_batch_stats_sharded() {
+            BATCH_SHARD.try_with(|lease| lease.0).ok().flatten()
+        } else {
+            None
+        };
+        let counters = slot.map_or(&BATCH_STATS, |slot| &BATCH_SHARDS[slot].0);
+        counters[event as usize].fetch_add(1, Ordering::Relaxed);
     }
 }
 
@@ -520,9 +568,17 @@ pub(crate) fn indirect_batch_line() {
     if !indirect_batch_stats() {
         return;
     }
-    let [reused, passes, shader_writes, sync_after_dispatch, copies, list_boundaries, missing_source, invalid_record, capacity, fallback] =
-        BATCH_STATS.each_ref().map(|n| n.swap(0, Ordering::Relaxed));
-    if reused != 0 || passes != 0 || fallback != 0 {
+    let mut counts = BATCH_STATS.each_ref().map(|n| n.swap(0, Ordering::Relaxed));
+    if indirect_batch_stats_sharded() {
+        for shard in &BATCH_SHARDS {
+            for (total, count) in counts.iter_mut().zip(&shard.0) {
+                *total += count.swap(0, Ordering::Relaxed);
+            }
+        }
+    }
+    if counts.iter().any(|&count| count != 0) {
+        let [reused, passes, shader_writes, sync_after_dispatch, copies, list_boundaries,
+            missing_source, invalid_record, capacity, fallback] = counts;
         tracing::info!(
             reused, passes, shader_writes, sync_after_dispatch, copies, list_boundaries,
             missing_source, invalid_record, capacity, fallback, "indirect clamp batch activity"

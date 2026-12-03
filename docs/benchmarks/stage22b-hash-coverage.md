@@ -54,11 +54,10 @@ future piece cannot change.
   same host copy or that hashing may be skipped. More joined work can
   increase CPU burst length, result pressure and latency. It may save
   nothing if caps are not the limiting boundary or the host splits runs.
-- The cached join union is borrowed for rejected candidates, rather than
-  cloned. Accepted cached candidates still clone before extension, and
-  fresh unions are moved. This small CPU-only change is common to both
-  settings of the new join switch; neither hash coverage nor dependencies
-  are modified by it.
+- A pending queue job owns its sorted write ranges. Rejected candidates
+  borrow those ranges for inspection. Accepted candidates extend them in
+  place. Already covered declarations require no sorting or allocation.
+  The original writes still go through the regular coherence checks.
 
 ## Read the logs
 
@@ -79,13 +78,21 @@ future piece cannot change.
   and denominator belong to landing time, not planning time.
 - `fallback_pieces`: declared spans without a reserved compare result.
 
+`VICTORY_HASH_JOIN_STATS=1` collects join outcomes without the coverage
+census. The full census also enables these counters. Writers use fixed
+counter shards and the reporting thread drains them once per interval.
+`hot_attempted` counts ready runs past the configured cap that qualified
+for the extended limits and reached the overlap test. A positive overlap
+still requires the normal dependency checks before acceptance. Aggregate
+over multiple reporting intervals when comparing the event populations.
+
 `stage22b hash join outcomes` reports part/list caps, explicit Copy/Run
 refusal, dependency refusals, value/fence waits, queue job boundaries,
 accepted runs, beyond-cap accepted runs (`hot_accepted`, subset of
 `accepted`), and beyond-cap candidates with insufficient overlap
 (`hot_no_overlap`, also counted under their cap). The Copy/Run and
-`dependency` counters cover `joinable_ranges`, i.e. the incremental hash
-join path used here. These aren't counts of GPU plans or unique frames.
+`dependency` counters cover both incremental and uncached run checks.
+The older Stage 17 counter still begins after the unconditional Copy/Run check.
 No attempts are counted when there is simply no next ready queue job.
 
 ## Test
@@ -133,3 +140,37 @@ standalone Python oracle checks for the two interval helpers were run in
 the analysis environment. The Rust unit tests and Windows compile/GPU
 checks must still be run locally. No performance or correctness gain has
 been established from gameplay for this candidate.
+
+## December 3 implementation review
+
+Keep the experimental clamp, hot joining and detailed coverage census off
+for the gameplay baseline. To inspect queue decisions, set only
+`VICTORY_HASH_JOIN_STATS=1`. To collect detailed coverage in a separate run,
+use `VICTORY_HASH_PLAN_CENSUS=1`. Plans are now normalized before taking the
+census lock. Revisited intervals need no rebuild while fully covered, and
+landing scans only the available portion of each result range.
+
+The scheduling optimization retains every dependency check. Establishing
+that a backing was unchanged in one interval is insufficient evidence to omit
+the next comparison. Alias and remap histories, writes from unknown producers,
+and CPU observations still need to be accounted for before changing that rule.
+
+Automatic pipeline warmup now passes each worker the locations and expected
+keys found by the parent's normal scan. The worker checks the key and bounds
+before reading the payload. Numeric-only manual worker requests still work.
+The success manifest records successful creations. Existing success records
+predate this distinction. Explicit `warm --again` can recheck them. Both warm
+modes use the current fingerprint to select recorded compiler crashes.
+
+The release benchmark selected 40 records from a synthetic 65,536-record
+book. Across seven measured trials on Windows, median worker lookup took
+3.138 ms with a full-book read and 0.278 ms with parent-supplied locations.
+A sequential sparse reader was rejected after measuring 12.661 ms against
+3.594 ms for its full-book control. These timings exclude the common parent
+scan, shader indexing, and GPU pipeline compilation. Reproduce with
+`cargo test --release -p victory-gpu --lib stage23_sparse_recipe_benchmark -- --ignored --nocapture`.
+
+The focused Windows checks covered queue order and fences, the WARP clamp
+outputs, full versus incremental range unions, landing counts, stale recipe
+keys, torn entries, and preparation metadata. Gameplay frame time and end-to-end
+launcher preparation time still need measurements on the owner's workload.

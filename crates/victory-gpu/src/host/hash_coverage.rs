@@ -35,6 +35,7 @@ struct Plan {
     requested: u64,
     scheduled: u64,
     jobs: Vec<(u32, u32)>,
+    unique: u64,
     fallback: u64,
 }
 #[derive(Default)]
@@ -53,6 +54,22 @@ struct Entry {
     missing_results: u64,
 }
 static CENSUS: Mutex<BTreeMap<Key, Entry>> = Mutex::new(BTreeMap::new());
+
+impl Entry {
+    fn add_coverage(&mut self, jobs: &[(u32, u32)]) {
+        let original = self.coverage.len();
+        for &(lo, hi) in jobs {
+            let old = &self.coverage[..original];
+            let i = old.partition_point(|r| r.1 <= lo);
+            if !old.get(i).is_some_and(|&(a, b)| a <= lo && hi <= b) {
+                self.coverage.push((lo, hi));
+            }
+        }
+        if self.coverage.len() != original {
+            self.unique_interval = union(&mut self.coverage);
+        }
+    }
+}
 
 fn key(r: &CardRange) -> Option<Key> {
     let (address, len) = r.shadow.span();
@@ -74,8 +91,11 @@ pub(super) fn planned(ranges: &[CardRange], flown: bool) {
         }
     }
     if plan.is_empty() { return; }
+    for p in plan.values_mut() {
+        p.unique = union(&mut p.jobs);
+    }
     let mut census = CENSUS.lock().unwrap_or_else(|e| e.into_inner());
-    for (k, mut p) in plan {
+    for (k, p) in plan {
         if census.len() >= MAX_BACKINGS && !census.contains_key(&k) { continue; }
         let e = census.entry(k).or_default();
         e.plans += 1;
@@ -83,11 +103,9 @@ pub(super) fn planned(ranges: &[CardRange], flown: bool) {
         e.requested += p.requested;
         e.scheduled += p.scheduled;
         e.fallback += p.fallback;
-        let unique = union(&mut p.jobs);
-        e.unique_per_plan += unique;
-        e.max_plan = e.max_plan.max(unique);
-        e.coverage.extend(p.jobs);
-        e.unique_interval = union(&mut e.coverage);
+        e.unique_per_plan += p.unique;
+        e.max_plan = e.max_plan.max(p.unique);
+        e.add_coverage(&p.jobs);
     }
 }
 
@@ -102,15 +120,10 @@ pub(super) fn landed(ranges: &[CardRange], differs: &[u32]) {
         let Some((span, at)) = r.job() else { continue; };
         if counts.len() >= MAX_BACKINGS && !counts.contains_key(&k) { continue; }
         let c = counts.entry(k).or_default();
-        for i in 0..span.pieces {
-            match differs.get((at + i) as usize) {
-                Some(&d) => {
-                    c.0 += 1;
-                    c.1 += u64::from(super::torn::flagged(d));
-                }
-                None => c.2 += 1,
-            }
-        }
+        let (present, flagged, missing) = landing_counts(differs, at, span.pieces);
+        c.0 += present;
+        c.1 += flagged;
+        c.2 += missing;
     }
     if counts.is_empty() { return; }
     let mut census = CENSUS.lock().unwrap_or_else(|e| e.into_inner());
@@ -123,9 +136,17 @@ pub(super) fn landed(ranges: &[CardRange], differs: &[u32]) {
     }
 }
 
+fn landing_counts(differs: &[u32], at: u32, pieces: u32) -> (u64, u64, u64) {
+    let tail = differs.get(at as usize..).unwrap_or_default();
+    let present = tail.len().min(pieces as usize);
+    let flagged = tail[..present].iter().map(|&d| u64::from(super::torn::flagged(d))).sum();
+    (present as u64, flagged, u64::from(pieces) - present as u64)
+}
+
 pub(super) fn line(frames: f64) {
     if !on() { return; }
-    let mut rows: Vec<_> = std::mem::take(&mut *CENSUS.lock().unwrap_or_else(|e| e.into_inner())).into_iter().collect();
+    let snapshot = std::mem::take(&mut *CENSUS.lock().unwrap_or_else(|e| e.into_inner()));
+    let mut rows: Vec<_> = snapshot.into_iter().collect();
     rows.sort_unstable_by_key(|(_, e)| std::cmp::Reverse(e.scheduled.max(e.landed_jobs)));
     for ((id, address, len), e) in rows.into_iter().take(8) {
         tracing::info!(id, address = format_args!("{address:#x}"), length_mib = len as f64 / 1048576.0,
@@ -144,6 +165,35 @@ pub(super) fn line(frames: f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn stage23_landing_counts_only_available_result_words() {
+        let flags = [1, 0, 3, 4];
+        assert_eq!(landing_counts(&flags, 1, 3), (3, 1, 0));
+        assert_eq!(landing_counts(&flags, 2, 4), (2, 1, 2));
+        assert_eq!(landing_counts(&flags, u32::MAX, 4), (0, 0, 4));
+        assert_eq!(landing_counts(&flags, 1, 0), (0, 0, 0));
+    }
+    #[test]
+    fn stage23_revisited_plans_match_exact_union() {
+        let mut entry = Entry::default();
+        let mut expected = Vec::new();
+        let mut seed = 47u64;
+        for _ in 0..500 {
+            let mut jobs = Vec::new();
+            for _ in 0..8 {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                let start = (seed >> 32) as u32 % 8192;
+                jobs.push((start, start + (seed as u32 % 96)));
+            }
+            union(&mut jobs);
+            for _ in 0..2 {
+                entry.add_coverage(&jobs);
+                expected.extend_from_slice(&jobs);
+                assert_eq!(entry.unique_interval, union(&mut expected));
+                assert_eq!(entry.coverage, expected);
+            }
+        }
+    }
     #[test]
     fn stage22b_union_matches_piece_oracle() {
         let mut seed = 47u64;

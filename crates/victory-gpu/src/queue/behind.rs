@@ -563,11 +563,11 @@ impl Work for Job {
         // Nothing but waits and signals that a submission may follow.
         let (queue, count, lists, signals, cached) = match self {
             Job::Run(queue, lists, order) => (*queue, 1, (&*lists, &*order), &[][..], None),
-            Job::Joined(queue, lists, order, parts, signals, cached) => (*queue, 1 + parts.len(), (&*lists, &*order), &signals[..], cached.as_ref()),
+            Job::Joined(queue, lists, order, parts, signals, cached) => (*queue, 1 + parts.len(), (&*lists, &*order), &signals[..], cached.as_mut()),
             _ => return Err(next),
         };
         let hosts = || lists.1.iter().map(|&i| lists.0[i].host());
-        let mut updated=None;
+        let mut fresh = None;
         match &next {
             Job::Value(_, wait) => {
                 let met = wait.met();
@@ -590,8 +590,7 @@ impl Work for Job {
             }
             Job::Signal(..) => {}
             Job::Run(_, more, order) => {
-                let runs: Vec<&crate::host::HostList> = order.iter().map(|&i| more[i].host()).collect();
-                let total_lists = lists.1.len() + runs.len();
+                let total_lists = lists.1.len() + order.len();
                 let limit = if count >= most { Some(Event::PartLimit) }
                     else if total_lists > most_lists { Some(Event::ListLimit) }
                     else { None };
@@ -603,12 +602,13 @@ impl Work for Job {
                         note_hash_join(reason);
                         return Err(next);
                     }
+                    note_hash_join(Event::HotAttempted);
                 }
+                let runs: Vec<_> = order.iter().map(|&i| more[i].host()).collect();
                 if crate::host::incremental_hash_join() {
-                    // Borrow an existing union for the decision. Do not clone
-                    // it on a rejected candidate (especially a hazard).
-                    let mut fresh = None;
-                    let ranges: &Vec<(usize, usize)> = if let Some(cached) = cached {
+                    // The pending job owns this union exclusively. Extend it
+                    // only after every eligibility and dependency check succeeds.
+                    let ranges = if let Some(cached) = cached {
                         crate::host::note_join_reused();
                         cached
                     } else {
@@ -622,12 +622,7 @@ impl Work for Job {
                         }
                     }
                     if !crate::host::joinable_ranges(ranges, &runs) { return Err(next); }
-                    let mut ranges = match fresh {
-                        Some(ranges) => ranges,
-                        None => cached.expect("cached join union").clone(),
-                    };
-                    crate::host::extend_join_writes(&mut ranges, &runs);
-                    updated = Some(ranges);
+                    crate::host::extend_join_writes(ranges, runs.iter().copied());
                 } else if !crate::host::joinable(hosts(), &runs) { return Err(next); }
                 note_hash_join(Event::Accepted);
                 if limit.is_some() { note_hash_join(Event::HotAccepted); }
@@ -657,7 +652,7 @@ impl Work for Job {
             Job::Signal(fence, value) => signals.push((fence, value)),
             _ => {}
         }
-        *self = Job::Joined(queue, lists, order, parts, signals, updated.or(cached));
+        *self = Job::Joined(queue, lists, order, parts, signals, fresh.or(cached));
         Ok(run)
     }
 

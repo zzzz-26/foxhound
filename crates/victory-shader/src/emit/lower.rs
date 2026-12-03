@@ -12502,6 +12502,37 @@ impl<'a> Lower<'a> {
                                 self.host_word(RootType::Other(USER_DIRTY_VIEW_ADDRESS+1),rp.slot,byte/4),None));
             }
         }
+        // Use the same pre-twin descriptor index as the actual handle.
+        // Raw twins cover the same title bytes; a volatile slot is audit-only.
+        if !root && !typed && super::dirty_descriptor_dynamic() {
+            let slot = match src {
+                Source::Loaded {load,first} => self.heap_index(*load,*first,false).ok(),
+                Source::Fetched {load,first} => self.fetched_index(*load,*first,false).ok(),
+                Source::Phi {block,args} => self.descriptor_phi(*block,args,false,8).ok(),
+                Source::Select {..} | Source::Lanes {..} | Source::LanePhi {..} => self.lane_heap_index(src,false).ok(),
+                _ => None,
+            };
+            if let Some(slot)=slot {
+                let c=self.cur;
+                let i32t=self.s.t.i32;
+                let limit=super::shader::view_heap_limit();
+                let limit=if limit==0 {super::shader::SLOT_STRIDES_COUNT-1} else {limit.min(super::shader::SLOT_STRIDES_COUNT-1)};
+                let last=self.s.m.i32(limit);
+                let slot=self.s.op(c,"binary.i32",Attr::ReadNone,i32t,40,&[slot,last]);
+                let three=self.s.m.i32(3);
+                let base=self.s.m.i32(super::shader::DIRTY_METADATA_OFFSET);
+                let byte=self.s.m.bin(c,Bin::Shl,slot,three);
+                let byte=self.s.m.bin(c,Bin::Add,byte,base);
+                let h=self.s.root_srv_handle(super::shader::SLOT_TABLE_STRIDES);
+                let iu=self.s.m.undef(i32t);
+                let mask=self.s.m.i8(3);
+                let align=self.s.m.i32(4);
+                let r=self.s.op(c,"rawBufferLoad.f32",Attr::ReadOnly,self.s.t.res_ret,139,&[h,byte,iu,mask,align]);
+                let lo=self.s.m.extract(c,r,0);
+                let hi=self.s.m.extract(c,r,1);
+                address=Some((self.as_int(lo),self.as_int(hi),None));
+            }
+        }
         let byte = match (index,stride) {
             (None,_) => Some(off),
             (Some(i),Some(s)) if s==1 || s>=4 && s.is_multiple_of(4) => {

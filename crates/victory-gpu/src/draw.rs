@@ -2258,7 +2258,10 @@ impl State {
                                     l.SetGraphicsRootShaderResourceView(param, gpu);
                                 }
                             },
-                            None => once!("a shader inspects table view kinds without a view heap set"),
+                            None => {
+                                once!("a shader inspects table view kinds without a view heap set");
+                                if victory_shader::emit::dirty_descriptor_dynamic() {return false;}
+                            },
                         }
                         continue;
                     }

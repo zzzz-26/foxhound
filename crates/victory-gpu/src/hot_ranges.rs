@@ -93,6 +93,39 @@ pub(crate) fn collect_stale_pages(
     }
 }
 
+/// Collect all stale pages by merging the copy's stamps with the sorted,
+/// unique journal. Keep the original lookup for very small journals, where
+/// the merge loop regressed even on long copy ranges in the handoff data.
+pub(crate) fn collect_stale_pages_merge(
+    base: usize,
+    copied: &[u64],
+    first: usize,
+    last: usize,
+    written: &[(usize, u64)],
+) -> Vec<usize> {
+    let first = first.max(base);
+    let last = last.min(base.saturating_add(copied.len()));
+    if first >= last {
+        return Vec::new();
+    }
+    if written.len() <= 4 {
+        return collect_stale_pages(base, copied, first, last, written);
+    }
+    let mut journal = written.partition_point(|&(page, _)| page < first);
+    let mut stale = Vec::new();
+    for (page, &generation) in (first..last).zip(&copied[first - base..last - base]) {
+        while journal < written.len() && written[journal].0 < page {
+            journal += 1;
+        }
+        if generation == 0
+            || (journal < written.len() && written[journal].0 == page && written[journal].1 > generation)
+        {
+            stale.push(page);
+        }
+    }
+    stale
+}
+
 /// The starts are sorted. Ends need not be sorted (nested ranges are valid).
 /// Stop at the first start outside the query; never search by end here.
 pub(crate) fn overlapping(ranges: &[Range], from: usize, to: usize) -> Vec<Range> {

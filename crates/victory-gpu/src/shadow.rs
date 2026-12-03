@@ -4669,7 +4669,12 @@ mod piece_tests {
 /// shaders read zeros there (fxceless/victory-fork#206: missing geometry
 /// with `VICTORY_LATE_WAIT`/`VICTORY_RELAY`).
 fn stale_pages_in(base: usize, copied: &[u64], a: usize, e: usize, written: &[(usize, u64)]) -> Vec<usize> {
-    crate::hot_ranges::collect_stale_pages(base, copied, a / PAGE, e.div_ceil(PAGE), written)
+    static MERGE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *MERGE.get_or_init(|| crate::switch::on("VICTORY_STALE_PAGE_MERGE")) {
+        crate::hot_ranges::collect_stale_pages_merge(base, copied, a / PAGE, e.div_ceil(PAGE), written)
+    } else {
+        crate::hot_ranges::collect_stale_pages(base, copied, a / PAGE, e.div_ceil(PAGE), written)
+    }
 }
 
 /// `runs` (from, to, whether the copy held it before), cut in those of pages

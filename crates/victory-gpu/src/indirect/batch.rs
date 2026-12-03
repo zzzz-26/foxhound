@@ -52,12 +52,113 @@ pub(crate) struct Table {
     /// The host copies it can read, by number ([`crate::shadow::Shadow::id`];
     /// 0: none).
     sources: [u64; SOURCES],
-    /// How many executions each job is charged for so far.
-    times: Vec<u32>,
-    /// The job of a record (source, offset, kind).
-    known: std::collections::HashMap<(u32, u32, u32), u32>,
+    jobs: Jobs,
 }
 
+type Record = (u32, u32, u32);
+const FLAT_SLOTS: usize = 2 * JOBS as usize;
+
+enum Jobs {
+    Original {
+        times: Vec<u32>,
+        known: std::collections::HashMap<Record, u32>,
+    },
+    Flat(Box<FlatJobs>),
+}
+
+impl Default for Jobs {
+    fn default() -> Self {
+        Self::Original { times: Vec::new(), known: std::collections::HashMap::new() }
+    }
+}
+
+/// A pass can publish only JOBS jobs, so even if every job has a different
+/// record, the lookup remains at most half full. The GPU table is separate.
+struct FlatJobs {
+    keys: [u64; FLAT_SLOTS],
+    values: [u32; FLAT_SLOTS],
+    times: [u32; JOBS as usize],
+    len: u32,
+}
+
+impl FlatJobs {
+    fn new() -> Self {
+        Self { keys: [0; FLAT_SLOTS], values: [0; FLAT_SLOTS], times: [0; JOBS as usize], len: 0 }
+    }
+
+    fn key((source, offset, kind): Record) -> u64 {
+        debug_assert!(source < SOURCES as u32 && kind < 16);
+        1 + ((u64::from(offset) << 6) | (u64::from(source) << 4) | u64::from(kind))
+    }
+
+    fn slot(&self, key: u64) -> usize {
+        let mut hash = key;
+        hash = (hash ^ (hash >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+        hash = (hash ^ (hash >> 27)).wrapping_mul(0x94d049bb133111eb);
+        hash ^= hash >> 31;
+        let mut slot = hash as usize & (FLAT_SLOTS - 1);
+        while self.keys[slot] != 0 && self.keys[slot] != key {
+            slot = (slot + 1) & (FLAT_SLOTS - 1);
+        }
+        slot
+    }
+}
+
+impl Jobs {
+    fn use_flat() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| crate::switch::on("VICTORY_INDIRECT_BATCH_FLAT"))
+    }
+
+    fn repeat(&mut self, record: Record) -> Option<(u32, u32)> {
+        let (job, times) = match self {
+            Self::Original { known, times } => (*known.get(&record)?, times.as_mut_slice()),
+            Self::Flat(flat) => {
+                let key = FlatJobs::key(record);
+                let slot = flat.slot(key);
+                if flat.keys[slot] == 0 {
+                    return None;
+                }
+                (flat.values[slot], flat.times.as_mut_slice())
+            }
+        };
+        let times = &mut times[job as usize];
+        if *times >= TIMES {
+            return None;
+        }
+        *times += 1;
+        Some((job, *times))
+    }
+
+    fn add(&mut self, record: Record) -> Result<u32, PlaceError> {
+        match self {
+            Self::Original { times, known } => {
+                let job = times.len() as u32;
+                if job == JOBS {
+                    return Err(PlaceError::Capacity);
+                }
+                times.push(1);
+                known.insert(record, job);
+                Ok(job)
+            }
+            Self::Flat(flat) => {
+                let job = flat.len;
+                if job == JOBS {
+                    return Err(PlaceError::Capacity);
+                }
+                let key = FlatJobs::key(record);
+                let slot = flat.slot(key);
+                flat.keys[slot] = key;
+                flat.values[slot] = job;
+                flat.times[job as usize] = 1;
+                flat.len += 1;
+                Ok(job)
+            }
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
 pub(crate) enum PlaceError {
     Source,
     Record,
@@ -74,7 +175,8 @@ impl Table {
     pub(crate) unsafe fn new(at: *mut u8, base: u32, sources: [u64; SOURCES]) -> Table {
         // SAFETY: the caller's.
         unsafe { at.cast::<u32>().write_volatile(0) };
-        Table { at: at as usize, base, sources, ..Table::default() }
+        let jobs = if Jobs::use_flat() { Jobs::Flat(Box::new(FlatJobs::new())) } else { Jobs::default() };
+        Table { at: at as usize, base, sources, jobs }
     }
 
     /// The place in the scratch buffer of the record of `kind` at `offset`
@@ -88,20 +190,12 @@ impl Table {
         let key = (source, offset, kind);
         let table = self.at as *mut u32;
         let place = |i: u32| u64::from(self.base + i * SLOT);
-        if let Some(&i) = self.known.get(&key)
-            && self.times[i as usize] < TIMES
-        {
-            self.times[i as usize] += 1;
+        if let Some((i, times)) = self.jobs.repeat(key) {
             // SAFETY: the job's own word of the table ([`Table::new`]).
-            unsafe { table.add(4 + 4 * i as usize).write_volatile(job(source, kind, self.times[i as usize])) };
+            unsafe { table.add(4 + 4 * i as usize).write_volatile(job(source, kind, times)) };
             return Ok(place(i));
         }
-        let i = self.times.len() as u32;
-        if i == JOBS {
-            return Err(PlaceError::Capacity);
-        }
-        self.times.push(1);
-        self.known.insert(key, i);
+        let i = self.jobs.add(key)?;
         // SAFETY: inside the table: fewer than [`JOBS`] jobs before it.
         unsafe {
             let to = table.add(4 + 4 * i as usize);
@@ -117,6 +211,49 @@ impl Table {
     #[cfg(test)]
     pub(crate) fn place(&mut self, id: u64, offset: u64, kind: u32) -> Option<u64> {
         self.try_place(id, offset, kind).ok()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn flat_preserves_upload_words_and_capacity_errors() {
+        let mut original = [u32::MAX; TABLE as usize / 4];
+        let mut flat = original;
+        original[0] = 0;
+        flat[0] = 0;
+        let mut a = Table {
+            at: original.as_mut_ptr() as usize,
+            base: u32::MAX - JOBS * SLOT,
+            sources: [7, 8, 7, 0],
+            jobs: Jobs::default(),
+        };
+        let mut b = Table {
+            at: flat.as_mut_ptr() as usize,
+            jobs: Jobs::Flat(Box::new(FlatJobs::new())),
+            sources: a.sources,
+            base: a.base,
+        };
+        let mut compare = |id, offset, kind| {
+            let expected = a.try_place(id, offset, kind);
+            assert_eq!(b.try_place(id, offset, kind), expected);
+            assert_eq!(original, flat);
+            expected
+        };
+        // Fill the pass with distinct keys and leave one repeat exhausted.
+        for slot in 0..JOBS {
+            assert!(compare(7, u64::from(slot) * 4, 2).is_ok());
+        }
+        for _ in 1..TIMES {
+            assert!(compare(7, 0, 2).is_ok());
+        }
+        assert_eq!(compare(7, 0, 2), Err(PlaceError::Capacity));
+        assert!(compare(7, 4, 2).is_ok());
+        assert_eq!(compare(9, u64::MAX, 99), Err(PlaceError::Source));
+        assert_eq!(compare(8, u64::from(u32::MAX - 3), 2), Err(PlaceError::Record));
+        assert_eq!(compare(0, 0, 99), Err(PlaceError::Record));
     }
 }
 

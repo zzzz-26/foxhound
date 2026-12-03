@@ -1061,7 +1061,7 @@ pub(crate) fn bad(key: &str) -> bool {
 
 /// The keys of `listed` ([`BAD_FILE`]'s lines: key, reason, `fingerprint=<f>` last) written under
 /// `fingerprint`.
-fn bad_under(listed: &str, fingerprint: &str) -> std::collections::HashSet<String> {
+pub fn bad_under(listed: &str, fingerprint: &str) -> std::collections::HashSet<String> {
     let mark = format!("fingerprint={fingerprint}");
     listed
         .lines()

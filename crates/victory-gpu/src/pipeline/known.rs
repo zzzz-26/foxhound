@@ -31,6 +31,7 @@ use windows::core::PCSTR;
 
 use super::Shader;
 use super::host::{GraphicsState, HostPipeline};
+pub use super::library::bad_under;
 
 const SHADERS: &str = "known-shaders.bin";
 const PIPELINES: &str = "known-pipelines.bin";
@@ -193,9 +194,17 @@ pub fn count(dir: &Path) -> usize {
 
 /// The key of each pipeline known in `dir`, as the early list has it.
 pub fn keys(dir: &Path) -> Vec<String> {
+    keys_with_offsets(dir, |_| {})
+}
+
+/// Capture the record header offsets during the parent's existing key scan.
+pub fn keys_with_offsets(dir: &Path, mut record: impl FnMut(u64)) -> Vec<String> {
     let mut all = Vec::new();
+    let mut offset = 0;
     walk_pipelines(dir, |_, e| {
-        all.push(e.get(..16).unwrap_or_default().iter().map(|b| format!("{b:02x}")).collect());
+        record(offset);
+        offset += 4 + e.len() as u64;
+        all.push(e.first_chunk::<16>().map(|b| format!("{:032x}", u128::from_be_bytes(*b))).unwrap_or_default());
     });
     all
 }
@@ -285,9 +294,19 @@ pub fn use_translations(dir: PathBuf) {
 /// the number before, and what came of it after: milliseconds and whether
 /// there is one.
 pub fn make(dir: &Path, which: &[usize], threads: usize, each: impl Fn(usize, Option<(f64, bool)>) + Sync) {
+    make_located(dir, which, &[], threads, each)
+}
+
+pub struct RecipeLocation {
+    pub number: usize,
+    pub offset: u64,
+    pub key: u128,
+}
+
+pub fn make_located(dir: &Path, which: &[usize], locations: &[RecipeLocation], threads: usize, each: impl Fn(usize, Option<(f64, bool)>) + Sync) {
     // A warm child formerly read and indexed both complete books for every
     // worker. Share the immutable index, as warm_library already does.
-    let Ok(recipes) = Recipes::open(dir, which) else { return };
+    let Ok(recipes) = Recipes::open(dir, which, locations) else { return };
     let threads = threads.clamp(1, which.len().max(1));
     std::thread::scope(|scope| {
         for t in 0..threads {
@@ -295,7 +314,6 @@ pub fn make(dir: &Path, which: &[usize], threads: usize, each: impl Fn(usize, Op
             let each = &each;
             scope.spawn(move || {
                 for &n in which.iter().skip(t).step_by(threads) {
-                    if !recipes.entries.contains_key(&n) { continue; }
                     each(n, None);
                     let began = std::time::Instant::now();
                     let made = recipes.make(n);
@@ -313,19 +331,24 @@ struct Recipes {
 }
 
 impl Recipes {
-    fn open(dir: &Path, which: &[usize]) -> std::io::Result<Self> {
+    fn open(dir: &Path, which: &[usize], locations: &[RecipeLocation]) -> std::io::Result<Self> {
         let shaders = Mutex::new(std::fs::File::open(dir.join(SHADERS))?);
         let mut places = HashMap::new();
         walk_shaders(dir, |_, hash, at, len| {
             places.insert(hash, (at, len));
         });
-        let wanted: HashSet<usize> = which.iter().copied().collect();
-        let mut entries = HashMap::new();
-        walk_pipelines(dir, |n, bytes| {
-            if wanted.contains(&n) {
-                entries.insert(n, bytes.to_vec());
-            }
-        });
+        let entries = if locations.is_empty() {
+            let wanted: HashSet<_> = which.iter().copied().collect();
+            let mut entries = HashMap::new();
+            walk_pipelines(dir, |n, bytes| {
+                if wanted.contains(&n) { entries.insert(n, bytes.to_vec()); }
+            });
+            entries
+        } else {
+            let file = std::fs::File::open(dir.join(PIPELINES))?;
+            let length = file.metadata()?.len();
+            selected_recipes(file, length, locations)?
+        };
         Ok(Self { places, entries, shaders })
     }
 
@@ -344,6 +367,95 @@ impl Recipes {
     }
 }
 
+/// Warm workers only need their assigned entries. Retain the original record
+/// numbers and ignore an incomplete trailing record in the append-only book.
+fn selected_recipes(mut book: impl Read + Seek, length: u64, locations: &[RecipeLocation]) -> std::io::Result<HashMap<usize, Vec<u8>>> {
+    let mut entries = HashMap::new();
+    for location in locations {
+        let remaining = length.saturating_sub(location.offset);
+        if remaining < 20 { continue; }
+        book.seek(SeekFrom::Start(location.offset))?;
+        let mut header = [0; 20];
+        book.read_exact(&mut header)?;
+        let (size, key) = header.split_first_chunk::<4>().unwrap();
+        let size = u32::from_le_bytes(*size);
+        if size < 16 || u64::from(size) > remaining - 4 || key != location.key.to_be_bytes() { continue; }
+        let mut bytes = vec![0; size as usize];
+        bytes[..16].copy_from_slice(key);
+        book.read_exact(&mut bytes[16..])?;
+        entries.insert(location.number, bytes);
+    }
+    Ok(entries)
+}
+
+#[cfg(test)]
+#[test]
+fn stage23_warm_reads_selected_complete_recipes() {
+    let mut book = Vec::new();
+    for (key, size) in [(7u128, 17u32), (8, 17), (9, u32::MAX)] {
+        book.extend(size.to_le_bytes());
+        book.extend(key.to_be_bytes());
+        book.push(42);
+    }
+    let locations = [
+        RecipeLocation { number: 1, offset: 21, key: 8 },
+        RecipeLocation { number: 0, offset: 0, key: 70 },
+        RecipeLocation { number: 2, offset: 42, key: 9 },
+        RecipeLocation { number: 3, offset: u64::MAX, key: 0 },
+    ];
+    let entries = selected_recipes(std::io::Cursor::new(&book), book.len() as u64, &locations).unwrap();
+    assert_eq!(entries, HashMap::from([(1, book[25..42].to_vec())]));
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "release CPU and file I/O benchmark"]
+fn stage23_sparse_recipe_benchmark() {
+    use std::io::BufWriter;
+    use std::time::Instant;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(PIPELINES);
+    let mut out = BufWriter::new(std::fs::File::create(&path).unwrap());
+    const RECORDS: usize = 65_536;
+    for n in 0..RECORDS {
+        out.write_all(&512u32.to_le_bytes()).unwrap();
+        out.write_all(&[n as u8; 512]).unwrap();
+    }
+    out.flush().unwrap();
+    drop(out);
+    let which: Vec<_> = (0..40).map(|i| i * (RECORDS - 1) / 39).collect();
+    let wanted: HashSet<_> = which.iter().copied().collect();
+    let mut offsets = Vec::new();
+    let keys = keys_with_offsets(dir.path(), |offset| offsets.push(offset));
+    let locations: Vec<_> = which.iter().map(|&n| RecipeLocation {
+        number: n, offset: offsets[n], key: u128::from_str_radix(&keys[n], 16).unwrap(),
+    }).collect();
+    let mut samples = [Vec::new(), Vec::new()];
+    for trial in 0..8 {
+        for sparse in [trial % 2 == 0, trial % 2 != 0] {
+            let began = Instant::now();
+            let entries = if sparse {
+                let file = std::fs::File::open(&path).unwrap();
+                let len = file.metadata().unwrap().len();
+                selected_recipes(file, len, &locations).unwrap()
+            } else {
+                let mut entries = HashMap::new();
+                walk_pipelines(dir.path(), |n, bytes| {
+                    if wanted.contains(&n) { entries.insert(n, bytes.to_vec()); }
+                });
+                entries
+            };
+            let elapsed = began.elapsed();
+            for &n in &which { assert_eq!(entries[&n], [n as u8; 512]); }
+            if trial >= 1 { samples[usize::from(sparse)].push(elapsed); }
+        }
+    }
+    for (name, mut times) in ["whole book", "selected recipes"].into_iter().zip(samples) {
+        times.sort_unstable();
+        println!("{name}, 40 of {RECORDS} recipes, median of 7: {:?}", times[3]);
+    }
+}
+
 /// Precompile using the same native library and pipeline descriptions as a
 /// live run. One process owns the library and shares it among the workers.
 pub fn warm_library(
@@ -355,7 +467,7 @@ pub fn warm_library(
     if which.is_empty() {
         return Ok(WarmLibrary::default());
     }
-    let recipes = Recipes::open(dir, which)?;
+    let recipes = Recipes::open(dir, which, &[])?;
     super::library::prepare_warm(dir.to_owned())?;
     let next = AtomicUsize::new(0);
     let done = AtomicUsize::new(0);

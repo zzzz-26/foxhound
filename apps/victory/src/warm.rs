@@ -77,7 +77,8 @@ pub fn run(
     let fingerprint = known::fingerprint();
     let done_file = dir.join("warm-done.txt");
     let bad_file = dir.join("warm-bad.txt");
-    let keys = known::keys(&dir);
+    let mut offsets = Vec::new();
+    let keys = known::keys_with_offsets(&dir, |offset| offsets.push(offset));
     let listed = std::fs::read_to_string(&done_file).unwrap_or_default();
     let mut done: HashSet<&str> = HashSet::new();
     for line in listed.lines() {
@@ -88,14 +89,14 @@ pub fn run(
         }
     }
     let bad = std::fs::read_to_string(&bad_file).unwrap_or_default();
-    let bad: HashSet<&str> = bad.lines().filter_map(|l| l.split(' ').next()).collect();
+    let bad = known::bad_under(&bad, &fingerprint);
     let early = std::fs::read_to_string(dir.join("early-pipelines.txt")).unwrap_or_default();
     let early: HashSet<&str> = early.lines().filter_map(|line| line.split_whitespace().next()).collect();
     // Those earlier runs drew with first, the others in no order (by key).
     let mut all: Vec<usize> = (0..keys.len())
         .filter(|&n| {
             let key = keys[n].as_str();
-            (again || !done.contains(key)) && !bad.contains(key) && (!used || early.contains(key))
+            !key.is_empty() && (again || !done.contains(key)) && !bad.contains(key) && (!used || early.contains(key))
         })
         .collect();
     all.sort_by_key(|&n| (!early.contains(keys[n].as_str()), &keys[n]));
@@ -118,7 +119,9 @@ pub fn run(
         bad.len(),
         all.len()
     );
-    let chunks: Vec<&[usize]> = all.chunks(AT_ONCE * threads).collect();
+    // Located entries include a 32-digit key. Bound the child command line
+    // on high-core-count systems, including decimal record numbers and offsets.
+    let chunks: Vec<&[usize]> = all.chunks(threads.saturating_mul(AT_ONCE).min(256)).collect();
     let next = AtomicUsize::new(0);
     let state = Mutex::new((Vec::<f64>::new(), 0usize, 0usize));
     let done_out = Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(&done_file)?);
@@ -137,7 +140,9 @@ pub fn run(
             println!("{count} of {}, {:.0} s", all.len(), began.elapsed().as_secs_f64());
         }
         drop(state);
-        let _ = writeln!(lock(&done_out), "{fingerprint} {}", keys[n]);
+        if there {
+            let _ = writeln!(lock(&done_out), "{fingerprint} {}", keys[n]);
+        }
     };
     let bad_one = |n: usize, why: &str| {
         println!("pipeline {n} {}: {why}", keys[n]);
@@ -145,21 +150,18 @@ pub fn run(
         let _ = writeln!(lock(&bad_out), "{} {why} fingerprint={fingerprint}", keys[n]);
         lock(&state).2 += 1;
     };
-    std::thread::scope(|s| {
+    std::thread::scope(|s| -> Result<()> {
+        let mut workers = Vec::new();
         for _ in 0..processes.min(chunks.len()) {
-            s.spawn(|| {
+            workers.push(s.spawn(|| -> Result<()> {
                 while let Some(&chunk) = chunks.get(next.fetch_add(1, Ordering::Relaxed)) {
                     let mut rest: Vec<usize> = chunk.to_vec();
                     while !rest.is_empty() {
-                        let (made, begun, ended) = child(&rest, threads, each);
+                        let (made, begun, ended) = child(&rest, threads, &keys, &offsets, each)?;
                         let Some(why) = ended else { break };
                         rest.retain(|n| !made.contains(n));
-                        if begun.is_empty() {
-                            // (Ended before it began one: the first left, as before.)
-                            let n = rest.remove(0);
-                            bad_one(n, &why);
-                            continue;
-                        }
+                        if rest.is_empty() { break; }
+                        anyhow::ensure!(!begun.is_empty(), "warm worker ended without an active recipe: {why}");
                         // Those it was making: each made again alone, so that only
                         // the one the compiler fails on is counted bad.
                         rest.retain(|n| !begun.contains(n));
@@ -168,16 +170,22 @@ pub fn run(
                             continue;
                         }
                         for n in begun {
-                            let (made, _, ended) = child(&[n], 1, each);
+                            let (made, begun, ended) = child(&[n], 1, &keys, &offsets, each)?;
                             if let Some(why) = ended.filter(|_| !made.contains(&n)) {
+                                anyhow::ensure!(begun.contains(&n), "warm worker ended before starting recipe {n}: {why}");
                                 bad_one(n, &why);
                             }
                         }
                     }
                 }
-            });
+                Ok(())
+            }));
         }
-    });
+        for worker in workers {
+            worker.join().expect("warm controller thread panicked")?;
+        }
+        Ok(())
+    })?;
     let (mut times, refused, crashed) = state.into_inner().unwrap_or_else(|e| e.into_inner());
     times.sort_by(f64::total_cmp);
     let at = |q: f64| times.get((times.len() as f64 * q) as usize).copied().unwrap_or(0.0);
@@ -199,7 +207,7 @@ fn store_pipelines(dir: &Path, jobs: Option<usize>, limit: Option<usize>, used: 
     let early = std::fs::read_to_string(dir.join("early-pipelines.txt")).unwrap_or_default();
     let early: HashSet<&str> = early.lines().filter_map(|line| line.split_whitespace().next()).collect();
     let bad = std::fs::read_to_string(dir.join("warm-bad.txt")).unwrap_or_default();
-    let bad: HashSet<&str> = bad.lines().filter_map(|line| line.split_whitespace().next()).collect();
+    let bad = known::bad_under(&bad, &known::fingerprint());
     // The driver-cache manifest does not prove the native library has an
     // entry. Probe the actual library on every explicit store run.
     let mut selected: Vec<_> = (0..keys.len())
@@ -232,10 +240,12 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 fn child(
     these: &[usize],
     threads: usize,
+    keys: &[String],
+    offsets: &[u64],
     mut each: impl FnMut(usize, f64, bool),
-) -> (HashSet<usize>, Vec<usize>, Option<String>) {
+) -> Result<(HashSet<usize>, Vec<usize>, Option<String>)> {
     let all = || these.iter().copied().collect::<HashSet<usize>>();
-    let list: Vec<String> = these.iter().map(usize::to_string).collect();
+    let list: Vec<String> = these.iter().map(|&n| format!("{n}@{}@{}", offsets[n], keys[n])).collect();
     let spawned = std::env::current_exe().and_then(|exe| {
         use std::os::windows::process::CommandExt;
         const IDLE_PRIORITY_CLASS: u32 = 0x40;
@@ -247,8 +257,8 @@ fn child(
             .creation_flags(IDLE_PRIORITY_CLASS)
             .spawn()
     });
-    let Ok(mut process) = spawned else { return (all(), Vec::new(), None) };
-    let Some(out) = process.stdout.take() else { return (all(), Vec::new(), None) };
+    let mut process = spawned.context("starting pipeline warm worker")?;
+    let out = process.stdout.take().context("reading pipeline warm worker output")?;
     let process = Mutex::new(process);
     let (heard, over) = (Mutex::new(Instant::now()), AtomicBool::new(false));
     let hung = AtomicBool::new(false);
@@ -296,24 +306,40 @@ fn child(
     let status = lock(&process).wait();
     let well = status.as_ref().is_ok_and(|s| s.success());
     if well {
-        return (all(), Vec::new(), None);
+        anyhow::ensure!(made == all(), "warm worker exited before reporting every requested recipe");
+        return Ok((made, Vec::new(), None));
     }
     let why = if hung.load(Ordering::Relaxed) {
         format!("hung for {} s", LONGEST.as_secs())
     } else {
         status.map_or_else(|e| e.to_string(), |s| format!("{s}"))
     };
-    (made, begun, Some(why))
+    Ok((made, begun, Some(why)))
 }
 
 /// What such a process does: `these` on `threads` threads, each with every
 /// `threads`-th of them (a line a pipeline begun and made, whole lines).
 fn make(dir: &Path, these: &str, threads: usize) -> Result<()> {
-    let these: Vec<usize> = these.split(',').map(|n| n.parse().context("--these")).collect::<Result<_>>()?;
+    let mut numbers = Vec::new();
+    let mut locations = Vec::new();
+    for entry in these.split(',') {
+        let (number, position) = entry.split_once('@').map_or((entry, None), |(n, pos)| (n, Some(pos)));
+        let number = number.parse().context("--these record number")?;
+        numbers.push(number);
+        if let Some(position) = position {
+            let (offset, key) = position.split_once('@').context("--these offset and key")?;
+            locations.push(known::RecipeLocation {
+                number,
+                offset: offset.parse().context("--these file offset")?,
+                key: u128::from_str_radix(key, 16).context("--these recipe key")?,
+            });
+        }
+    }
+    anyhow::ensure!(locations.is_empty() || locations.len() == numbers.len(), "--these mixes indexed and unindexed records");
     let cfg = victory_core::Config::load()?;
     victory_hle::known_pipelines::use_translations(cfg.cache_subdir("shaders")?);
     let out = Mutex::new(std::io::stdout());
-    known::make(dir, &these, threads, |n, came| {
+    known::make_located(dir, &numbers, &locations, threads, |n, came| {
         let mut out = lock(&out);
         let told = match came {
             None => writeln!(out, "at {n}"),

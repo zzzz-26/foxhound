@@ -121,7 +121,7 @@ use crate::{ShaderError, io, ir, resource, structure};
 pub use bitcode::census;
 pub use container::MESH_OUTPUT_LIMIT;
 pub use sampler::StaticSampler;
-pub use lower::{host_settings, lane_width_reasons, set_host_max_wave, set_host_nvidia, set_host_rdna, with_lds_unbounded};
+pub use lower::{host_settings, lane_width_reasons, set_host_hw_rt, set_host_max_wave, set_host_nvidia, set_host_rdna, with_lds_unbounded};
 pub use rect::rect_list_gs;
 pub use shader::{
     ADDRESS_AUDIT_BASE, DIRTY_METADATA_OFFSET, FAULTS_CUT_LANES, FAULTS_DWORDS, KIND_SITES, KIND_SITES_BASE,
@@ -295,10 +295,6 @@ pub fn group_sync() -> u8 {
     })
 }
 
-/// Whether the programs of the title profile's `wave_wide_refused` role take the wave-wide form on a
-/// 32-lane host
-/// (`VICTORY_WAVE_WIDE_REFUSED=0`: they are refused, as before, and their dispatches dropped). Part
-/// of the translation: the shader cache keys on it.
 /// Whether a program the profile names for per-wave meets (`meet_lowering`) is translated with
 /// them (`VICTORY_MEET_LOWERING=1`; off by default: as before). Part of the translation: the
 /// shader cache keys on it.
@@ -313,6 +309,19 @@ pub fn meet_sites() -> [u32; 3] {
     lower::meet_sites()
 }
 
+/// Whether, without a title profile, every wave64 compute program stuck on a host of 32-lane
+/// waves is tried in the wave-wide form ([`widen`]) before it is refused
+/// (`VICTORY_WAVE_WIDE_GENERIC=1`; off: that form puts group barriers inside branches, and
+/// it has been tested for lost devices only on the programs a profile names). Part of the
+/// translation: the shader cache keys on it.
+pub fn wave_wide_generic() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_WAVE_WIDE_GENERIC").is_some_and(|v| v == "1"))
+}
+
+/// Whether the programs of the title profile's `wave_wide_refused` role take the wave-wide form on a
+/// 32-lane host (`VICTORY_WAVE_WIDE_REFUSED=0`: they are refused, as before, and their dispatches
+/// dropped). Part of the translation: the shader cache keys on it.
 fn widened_from_refused() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_WAVE_WIDE_REFUSED").is_none_or(|v| v != "0"))
@@ -521,6 +530,58 @@ pub fn translation_fingerprint() -> Vec<u8> {
     out
 }
 
+/// What the last translation on this thread did that the host says in its log ([`take_notes`]):
+/// forms and limits that 0.8.3 made default with little testing, each with its switch.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Notes {
+    /// A wave64 program the title profile names as refused on 32-lane hosts, translated in the
+    /// wave-wide form (`VICTORY_WAVE_WIDE_REFUSED=0`: refused).
+    pub widened_refused: bool,
+    /// Loops that run their own fixed trip count past the stage's cap (`VICTORY_LOOP_TRIPS=0`: cut
+    /// at the cap), and the largest such count.
+    pub loops_raised: u32,
+    pub most_trips: u32,
+    /// Full-width typed buffer stores at a scalar or built offset, stored where it is 0
+    /// (`VICTORY_TYPED_STORE_BASE=0`: refused).
+    pub typed_stores_at_base: u32,
+    /// A program of the title profile's shadow rays whose node tests answer "occluded" while the
+    /// structures are not built (`VICTORY_SHADOW_RAYS_LIT=1`: tested as other rays are).
+    pub shadow_rays_occluded: bool,
+}
+
+thread_local! {
+    static NOTES: std::cell::Cell<Notes> = const {
+        std::cell::Cell::new(Notes {
+            widened_refused: false,
+            loops_raised: 0,
+            most_trips: 0,
+            typed_stores_at_base: 0,
+            shadow_rays_occluded: false,
+        })
+    };
+}
+
+/// What the last [`translate`] or [`translate_linked`] on this thread did that the host logs
+/// ([`Notes`]); default afterwards. (Every form a translation tries adds to them.)
+pub fn take_notes() -> Notes {
+    NOTES.with(std::cell::Cell::take)
+}
+
+/// Adds to this thread's [`Notes`].
+pub(crate) fn note(f: impl FnOnce(&mut Notes)) {
+    NOTES.with(|n| {
+        let mut notes = n.get();
+        f(&mut notes);
+        n.set(notes);
+    });
+}
+
+/// Every `VICTORY_*` switch this crate's source names (`build.rs`): what a shader cache that keys
+/// on its own list of switches adds, so that no switch the translator reads is left out of it.
+pub fn switch_names() -> impl Iterator<Item = &'static str> {
+    env!("VICTORY_SHADER_SWITCHES").split(',').filter(|n| !n.is_empty())
+}
+
 /// `VICTORY_SHADER_OPT`'s value; every pass when it is unset or
 /// unreadable. Pure, for testing.
 fn parse_shader_opt(value: Option<&str>) -> u32 {
@@ -611,6 +672,8 @@ pub struct UserData {
 /// already translated came out changed (an extra evaluation in each), for
 /// the sake of 9 that did not translate.
 pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
+    // (what this translation does for the host's log, from nothing: `take_notes`)
+    NOTES.with(|n| n.set(Notes::default()));
     // (whether its rays are shadow rays: occluded while the structures are not built)
     let _noted = noted(container);
     match translate_plain(container) {
@@ -779,6 +842,7 @@ pub fn translate_linked(
     mesh: &[u8],
     pixel: Option<&[u8]>,
 ) -> Result<(HostShader, Option<HostShader>), ShaderError> {
+    NOTES.with(|n| n.set(Notes::default()));
     let mp = prepare(mesh)?;
     let ms_in = EmitInput {
         c: &mp.c,
@@ -1001,7 +1065,9 @@ pub fn emit(
             && profile_roles::plays(&c.digest, profile_roles::SCENE_KERNEL_64)
             || matches!(native.io, crate::native::StageIo::Cs(cs) if cs.threads.iter().product::<u32>() == 128)
                 && profile_roles::plays(&c.digest, profile_roles::WAVE_WIDE)
-            || (widened_from_refused() && profile_roles::plays(&c.digest, profile_roles::WAVE_WIDE_REFUSED));
+            || (widened_from_refused() && profile_roles::plays(&c.digest, profile_roles::WAVE_WIDE_REFUSED))
+            // Without a profile, behind `VICTORY_WAVE_WIDE_GENERIC=1`: every stuck program.
+            || (wave_wide_generic() && victory_profile::get().is_none());
         let wide_on = wide_option.as_ref().map_or(scene_kernel, |v| v == "1");
         // A program of groups of two console waves the profile names for per-wave meets
         // (`meet_lowering`, with `VICTORY_MEET_LOWERING=1`; off by default): its divergent LDS is
@@ -1055,6 +1121,9 @@ pub fn emit(
                         };
                         report("wave-wide branches", &again);
                         if done(&again) {
+                            if widened_from_refused() && profile_roles::plays(&c.digest, profile_roles::WAVE_WIDE_REFUSED) {
+                                note(|n| n.widened_refused = true);
+                            }
                             return again.map(|(shader, _)| shader);
                         }
                     }

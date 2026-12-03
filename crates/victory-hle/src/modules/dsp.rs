@@ -93,9 +93,9 @@ pub struct Stream {
 /// A convolution whose impulse response holds at most this many floats and is not computed passes
 /// its input through, louder ([`PASS_GAIN`]), where it was silence: the phone speaker that
 /// carries callers' voices is one, and callers were not heard. After VIctory-xmem b69806a3
-/// (lobomfz). Off unless `VICTORY_DSP_PASS=1`: the title's stereo reverb streams are short
-/// convolutions too (0x800 floats), and they would be passed through five times louder as a
-/// dry copy; which streams carry the phone is not known yet.
+/// (lobomfz). Off unless `VICTORY_DSP_PASS=1`; which streams carry the phone is not known yet.
+/// Mono streams only: the title's stereo reverb streams are short convolutions too (0x800
+/// floats), and were passed through five times louder as a dry copy.
 const PASS_IR_FLOATS: u32 = 0x1_0000;
 
 /// How much louder a passed-through input is ([`PASS_IR_FLOATS`]), clamped to full scale.
@@ -197,7 +197,7 @@ pub extern "system" fn XDspActivate(
     } else {
         None
     };
-    let passes = pass_on() && convolver.is_none() && kind == CONVOLUTION && ir_floats <= PASS_IR_FLOATS;
+    let passes = pass_on() && convolver.is_none() && kind == CONVOLUTION && channels == 1 && ir_floats <= PASS_IR_FLOATS;
     tracing::debug!(
         kind,
         options,

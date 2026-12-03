@@ -503,8 +503,8 @@ fn neutral() -> Option<&'static ID3D12Resource> {
     neutral_of(Neutral::Flat)
 }
 
-/// The gray stand-in texture of `kind`, made once: colour 0x80, alpha just
-/// under a half (`VICTORY_NEUTRAL_ALPHA`, 0 to 255; unset: 127).
+/// The gray stand-in texture of `kind`, made once: colour 0x80, alpha a half
+/// (`VICTORY_NEUTRAL_ALPHA`, 0 to 255; unset: 128, as in 0.8.2).
 fn neutral_of(kind: Neutral) -> Option<&'static ID3D12Resource> {
     static TEXTURES: [std::sync::OnceLock<Option<ID3D12Resource>>; 4] = [const { std::sync::OnceLock::new() }; 4];
     TEXTURES[kind as usize].get_or_init(|| make_neutral(kind)).as_ref()
@@ -526,11 +526,13 @@ fn make_neutral(kind: Neutral) -> Option<ID3D12Resource> {
     // for before what it names goes.
     unsafe {
         // Colour 0x80 (the middle, for colour, normal and material textures alike);
-        // alpha 0x7F, just under a half, so that surfaces cut out by alpha (leaves,
-        // fences, wires) are discarded while their texture is not there, and not
-        // drawn as grey or stippled sheets. After VIctory-Belobug-AMD 803a301c
-        // (eikkapine). `VICTORY_NEUTRAL_ALPHA=128`: as before.
-        let alpha = std::env::var("VICTORY_NEUTRAL_ALPHA").ok().and_then(|v| v.trim().parse::<u8>().ok()).unwrap_or(0x7f);
+        // alpha 0x80, a half, as in 0.8.2. `VICTORY_NEUTRAL_ALPHA=127`: just under a
+        // half, so that surfaces cut out by alpha (leaves, fences, wires) are
+        // discarded while their texture is not there, and not drawn as grey or
+        // stippled sheets (after VIctory-Belobug-AMD 803a301c, eikkapine). 0.8.3 had
+        // that by default without a comparison; whole vehicles drawn with a cut-out
+        // test can vanish with it while their textures load, so it waits for one.
+        let alpha = std::env::var("VICTORY_NEUTRAL_ALPHA").ok().and_then(|v| v.trim().parse::<u8>().ok()).unwrap_or(0x80);
         for pixel in std::slice::from_raw_parts_mut(data, 256).chunks_exact_mut(4) {
             pixel.copy_from_slice(&[0x80, 0x80, 0x80, alpha]);
         }
@@ -599,6 +601,12 @@ fn make_neutral(kind: Neutral) -> Option<ID3D12Resource> {
     }
 }
 
+/// Whether DXGI format `format` is read as integers: the UINT and SINT formats
+/// and the stencil planes' views.
+fn integer_format(format: u32) -> bool {
+    matches!(format, 3 | 4 | 7 | 8 | 12 | 14 | 17 | 18 | 22 | 25 | 30 | 32 | 36 | 38 | 42 | 43 | 47 | 50 | 52 | 57 | 59 | 62 | 64)
+}
+
 /// Makes the descriptor of a gray stand-in ([`neutral_of`]) for a slot of
 /// `view` at `at`, if the view is a 2D texture's or an array's (with
 /// [`neutral_all_kinds`] also a 1D, 3D or cube texture's, of a stand-in of
@@ -611,11 +619,22 @@ fn neutral_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<ID3D12Res
     const TEXTURE3D: u32 = 8;
     const TEXTURECUBE: u32 = 9;
     const TEXTURECUBE_ARRAY: u32 = 10;
-    let dimension = match view {
-        View::Shader(_, Some(desc)) => desc[1],
-        View::Placed(false, resource, desc) if resource[0] != 1 => desc[1],
-        _ => 0,
+    let (dimension, format) = match view {
+        View::Shader(_, Some(desc)) => (desc[1], desc[0]),
+        View::Placed(false, resource, desc) if resource[0] != 1 => (desc[1], desc[0]),
+        _ => (0, 0),
     };
+    // A view read as integers (UINT, SINT, a stencil plane) takes the typed null: the
+    // stand-in's view is UNORM, and an integer read of it is undefined (float, UNORM, SNORM
+    // and block-compressed views read it as a half). Said once.
+    if integer_format(crate::resource::pc_format(format)) {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            tracing::info!(format, "a view read as integers gets a null view, not the gray stand-in (said once)");
+        });
+        null_for(view, at);
+        return None;
+    }
     let all = neutral_all_kinds();
     let srv = |dimension, anonymous| D3D12_SHADER_RESOURCE_VIEW_DESC {
         Format: DXGI_FORMAT_R8G8B8A8_UNORM,
@@ -1232,14 +1251,8 @@ pub(crate) fn page_written(at: usize, len: usize) {
         last.1 = end;
         return;
     }
-    if ranges.len() >= most {
-        if keep {
-            join(&mut ranges);
-        }
-        if ranges.len() >= most {
-            PAGE_WRITES[1].fetch_add(ranges.len() as u64, Relaxed);
-            ranges.clear();
-        }
+    if let Some(dropped) = make_room(&mut ranges, keep, most) {
+        PAGE_WRITES[1].fetch_add(dropped, Relaxed);
     }
     ranges.push((start, end));
 }
@@ -1384,19 +1397,35 @@ fn record_ranges(spans: impl IntoIterator<Item = (usize, usize)>) {
             last.1 = end;
             continue;
         }
-        if ranges.len() >= most {
-            if keep {
-                join(ranges);
-            }
-            if ranges.len() >= most {
-                // No pass runs (no shader that picks textures by index is bound):
-                // the slots there are looked at when they are due, as before.
-                STALE[2].fetch_add(ranges.len() as u64, Relaxed);
-                ranges.clear();
-            }
+        if let Some(dropped) = make_room(ranges, keep, most) {
+            // No pass runs (no shader that picks textures by index is bound):
+            // the slots there are looked at when they are due, as before.
+            STALE[2].fetch_add(dropped, Relaxed);
         }
         ranges.push((start, end));
     }
+}
+
+/// Room for one more range in a list kept for the texture pass that holds
+/// `most`: when full, joined ([`join`]) if `keep`; if that leaves less than
+/// an eighth of the list free, all of it is dropped, and how many is the
+/// answer. In 0.8.3 a join that freed a few entries left the list full
+/// again at the next push, and each push sorted all 131,072 under the
+/// runtime's locks; now each join is followed by at least an eighth of the
+/// list of pushes before the next.
+fn make_room(ranges: &mut Vec<(u64, u64)>, keep: bool, most: usize) -> Option<u64> {
+    if ranges.len() < most {
+        return None;
+    }
+    if keep {
+        join(ranges);
+    }
+    if ranges.len() < most - most / 8 {
+        return None;
+    }
+    let dropped = ranges.len() as u64;
+    ranges.clear();
+    Some(dropped)
 }
 
 /// Ranges of memory, those that touch made one (DexNom/VIctory 921d8d3b:
@@ -3307,6 +3336,16 @@ impl HostHeap {
                 } else {
                     u64::from(SLOT_STRIDES_COUNT) * 4
                 };
+                if addresses {
+                    // What the address table adds to the strides alone (0.8.3 made it default with
+                    // no switch in the notes), in memory the CPU maps.
+                    let extra = bytes - u64::from(SLOT_STRIDES_COUNT) * 4;
+                    tracing::info!(
+                        "the view heap's table of title addresses by slot: {:.1} MiB of shared memory beside the strides' {:.1} MiB (VICTORY_HEAP_VIEW_ADDRESSES=0 keeps the strides alone)",
+                        extra as f64 / f64::from(1u32 << 20),
+                        (u64::from(SLOT_STRIDES_COUNT) * 4) as f64 / f64::from(1u32 << 20)
+                    );
+                }
                 let (buffer, data) = host.upload_buffer(bytes)?;
                 if addresses && !data.cast::<AtomicU64>().is_aligned() {
                     return None;
@@ -3702,7 +3741,22 @@ impl HostHeap {
         }
         split.high.fetch_max(slot, Relaxed);
         let floor = (self.mirrored() - self.count) as usize;
-        let new_floor = ((slot - self.count) as usize + 1 + view_split_margin() as usize).min(self.dynamic as usize);
+        // The tables keep [`DYNAMIC`] slots (half of them at most): the heap's first sync finds
+        // pages written up to the heap's end, and the line rose over every dynamic slot, so that
+        // every draw that needs a table was dropped from then on.
+        let most = (self.dynamic - DYNAMIC.min(self.dynamic / 2)) as usize;
+        let wanted = (slot - self.count) as usize + 1 + view_split_margin() as usize;
+        if wanted > most {
+            static CAPPED: std::sync::Once = std::sync::Once::new();
+            CAPPED.call_once(|| {
+                tracing::info!(
+                    slot,
+                    line = self.count + most as u32,
+                    "the title wrote a view slot past what the per-draw tables can give up: the line stops there (VICTORY_VIEW_SPLIT_ADAPTIVE)"
+                )
+            });
+        }
+        let new_floor = wanted.min(most);
         if new_floor <= floor {
             return;
         }
@@ -7340,20 +7394,28 @@ pub(crate) static PAST_SHARE: [std::sync::atomic::AtomicU64; 3] = [const { std::
 /// `share`, the highest `highest`. A shader that reads one reads what the
 /// host heap holds there: our per-draw tables (`dynamic_slots`) up to the
 /// heap's end, the null slot past it, not the title's view: wrong or empty
-/// textures. Counted for the memory line and said once with the first
-/// slot. Log only.
+/// textures. Counted for the memory line. Log only. (Pages are counted
+/// whole: one that only straddles the share counts its slots past it, which
+/// need not hold anything; [`title_page_past_share`] says the first page
+/// wholly past it.)
 pub(crate) fn title_slots_past_share(n: u64, highest: u64, share: u32) {
     use std::sync::atomic::Ordering::Relaxed;
     PAST_SHARE[0].fetch_add(n, Relaxed);
     PAST_SHARE[1].fetch_max(highest, Relaxed);
     PAST_SHARE[2].store(u64::from(share), Relaxed);
+}
+
+/// The title wrote a page of view records wholly past the host heap's share (from slot `first`):
+/// said once a run. 0.8.3 said it for any page that reached past the share, which every start on
+/// a card with that share does at its edge, and advised a change of `VICTORY_DYNAMIC_SLOTS`, which
+/// takes the slots from our per-draw tables.
+pub(crate) fn title_page_past_share(first: u64, share: u32) {
     static SAID: std::sync::Once = std::sync::Once::new();
     SAID.call_once(|| {
         tracing::warn!(
-            highest,
+            first,
             share,
-            "the title wrote view slots past the host heap's share: shaders that read them get our per-draw tables or the null slot \
-             (VICTORY_DYNAMIC_SLOTS sets how many slots our tables take)"
+            "the title wrote a page of view slots wholly past the host heap's share: shaders that read those slots get our per-draw tables or the null slot, not the title's view"
         )
     });
 }
@@ -7423,7 +7485,12 @@ enum Kin {
     /// One of the same format and shape in another size: the same texture
     /// with more or fewer levels, as a title streams it.
     Sized,
-    /// A view of the same dimension, of another texture.
+    /// A view of the same dimension, of another texture, read the same way:
+    /// its format of the same family and the same component mapping, and
+    /// neither texture one that is drawn into (0.8.3 took any of the same
+    /// dimension, so that with `VICTORY_KEEP_SHOWN=2` a slot could go on
+    /// showing a render target or a texture of another format: wrong colours
+    /// while the new one loads).
     Other,
     /// A view no shader that reads the one can read.
     None,
@@ -7443,6 +7510,13 @@ impl Kin {
 
 /// [`Kin`] of the view `old`, which a slot shows, and `new`.
 fn kin(old: &View, new: &View) -> Kin {
+    /// `D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL`.
+    const TARGET: u32 = 0x3;
+    // (A view description's format is word 0, its component mapping word 2.)
+    let read_alike = |from: &[u32], to: &[u32]| {
+        crate::resource::family(crate::resource::pc_format(from[0])) == crate::resource::family(crate::resource::pc_format(to[0]))
+            && from[2] == to[2]
+    };
     if same_placed_texture(old, new) {
         return Kin::Same;
     }
@@ -7450,25 +7524,38 @@ fn kin(old: &View, new: &View) -> Kin {
         if a[0] == 1 || b[0] == 1 || from[1] != to[1] {
             return Kin::None;
         }
-        // (Width, 64 bits, height, depth and levels, format: words 4 to 8.)
+        // (Width, 64 bits, height, depth and levels, format: words 4 to 8;
+        // the flags word 12.)
         if a[0] == b[0] && a[2..13] == b[2..13] {
             return Kin::Moved;
         }
         let (wide, high) = ([a[4], b[4]].map(u64::from), [a[6], b[6]].map(u64::from));
         return if from[0] == to[0] && a[0] == b[0] && wide[0] * high[1] == wide[1] * high[0] {
             Kin::Sized
-        } else {
+        } else if read_alike(from, to) && (a[12] | b[12]) & TARGET == 0 {
             Kin::Other
+        } else {
+            Kin::None
         };
     }
-    let dimension = |view: &View| match view {
-        View::Placed(false, resource, desc) if resource[0] != 1 => desc[1],
-        View::Shader(r, Some(desc)) if crate::resource::buffer_bytes(*r as crate::object::This).is_none() => desc[1],
-        _ => 0,
+    // Dimension, the view's words, and whether its texture is drawn into.
+    let look = |view: &View| -> Option<(u32, [u32; 3], bool)> {
+        match view {
+            View::Placed(false, resource, desc) if resource[0] != 1 => {
+                Some((desc[1], [desc[0], desc[1], desc[2]], resource[12] & TARGET != 0))
+            }
+            View::Shader(r, Some(desc)) if crate::resource::buffer_bytes(*r as crate::object::This).is_none() => {
+                Some((desc[1], [desc[0], desc[1], desc[2]], crate::resource::drawn_into(*r as crate::object::This)))
+            }
+            _ => None,
+        }
     };
-    match (dimension(old), dimension(new)) {
-        (0, _) | (_, 0) => Kin::None,
-        (a, b) if a == b => Kin::Other,
+    match (look(old), look(new)) {
+        (Some((a, from, old_target)), Some((b, to, new_target)))
+            if a != 0 && a == b && read_alike(&from, &to) && !old_target && !new_target =>
+        {
+            Kin::Other
+        }
         _ => Kin::None,
     }
 }
@@ -7902,6 +7989,28 @@ fn null_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
 mod tests {
     use super::*;
 
+    /// A full list of kept ranges is joined; a join that frees less than an
+    /// eighth drops the list, so the next pushes do not sort it again each.
+    #[test]
+    fn a_full_range_list_is_joined_or_dropped_never_sorted_at_each_push() {
+        let most = 64;
+        // Disjoint ranges: the join frees nothing, so all is dropped.
+        let mut ranges: Vec<(u64, u64)> = (0..most as u64).map(|i| (i * 10, i * 10 + 1)).collect();
+        assert_eq!(make_room(&mut ranges, true, most), Some(most as u64));
+        assert!(ranges.is_empty());
+        // Half of them repeats: the join frees half, kept.
+        let mut ranges: Vec<(u64, u64)> = (0..most as u64).map(|i| ((i % 32) * 10, (i % 32) * 10 + 1)).collect();
+        assert_eq!(make_room(&mut ranges, true, most), None);
+        assert_eq!(ranges.len(), 32);
+        // Not full: untouched.
+        let mut ranges = vec![(5, 6), (1, 2)];
+        assert_eq!(make_room(&mut ranges, true, most), None);
+        assert_eq!(ranges, vec![(5, 6), (1, 2)]);
+        // Without the join: dropped when full, as before.
+        let mut ranges: Vec<(u64, u64)> = (0..most as u64).map(|i| (0, i)).collect();
+        assert_eq!(make_room(&mut ranges, false, most), Some(most as u64));
+    }
+
     fn rr(size: u64, offset: u64, len: u64) -> (Option<(u64, u32)>, Option<Cut>) {
         let (range, cut) = raw_range(size, offset, len);
         (range.map(|v| (v.first, v.elements)), cut)
@@ -8292,6 +8401,18 @@ mod tests {
         assert_eq!([read(1), read(2)], [second, 0]);
     }
 
+    /// Views read as integers get no gray stand-in; float, UNORM, SNORM and
+    /// block-compressed views do.
+    #[test]
+    fn integer_views_get_no_gray_stand_in() {
+        for format in [42, 43, 30, 62, 47, 22, 25] {
+            assert!(integer_format(format), "{format}");
+        }
+        for format in [2, 10, 26, 28, 29, 31, 41, 46, 61, 71, 83, 95, 98] {
+            assert!(!integer_format(format), "{format}");
+        }
+    }
+
     /// What may stand for a texture that is not there yet: one of its kind in
     /// another place or size; another one only if asked; nothing a shader
     /// cannot read in its place.
@@ -8314,7 +8435,18 @@ mod tests {
         assert_eq!(kin(&old, &view(texture, 98, 4, 0x2000_0000)), Kin::Moved);
         assert_eq!(kin(&old, &view(twice, 98, 4, 0x2000_0000)), Kin::Sized);
         assert_eq!(kin(&old, &view(square, 98, 4, 0x2000_0000)), Kin::Other);
-        assert_eq!(kin(&old, &view(twice, 83, 4, 0x2000_0000)), Kin::Other);
+        // Another texture stands in only if it is read the same way: a format of the same
+        // family (the sRGB view of 98 is 99), the same mapping, and not drawn into.
+        assert_eq!(kin(&old, &view(square, 99, 4, 0x2000_0000)), Kin::Other);
+        assert_eq!(kin(&old, &view(twice, 83, 4, 0x2000_0000)), Kin::None);
+        let mut swizzled = view(square, 98, 4, 0x2000_0000);
+        if let View::Placed(_, _, desc) = &mut swizzled {
+            desc[2] = 0x1688;
+        }
+        assert_eq!(kin(&old, &swizzled), Kin::None);
+        let mut target = square;
+        target[12] = 0x1;
+        assert_eq!(kin(&old, &view(target, 98, 4, 0x2000_0000)), Kin::None);
         assert_eq!(kin(&old, &view(texture, 98, 9, 0x2000_0000)), Kin::None);
         assert_eq!(kin(&old, &view(buffer, 98, 1, 0x2000_0000)), Kin::None);
         for (kin, kept) in [(Kin::Same, [true; 3]), (Kin::Moved, [false, true, true]), (Kin::Sized, [false, true, true]), (Kin::Other, [false, false, true]), (Kin::None, [false; 3])] {

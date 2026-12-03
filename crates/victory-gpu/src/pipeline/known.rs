@@ -17,6 +17,13 @@
 //! `known-pipelines.bin` (length, then the key, the shaders' stages and
 //! hashes, and the graphics state). They hold the title's own code: they stay
 //! in the cache folder.
+//!
+//! A first start has no record, so its pipelines were all compiled while it
+//! drew. A title profile may list them instead (its `pipelines` table, which
+//! [`list`] writes): entries as `known-pipelines.bin` has them, without the
+//! containers. [`Seed`] adds the listed entries the record lacks, their
+//! containers read from the game's own files, and `victory warm` then makes
+//! them before the first start as it makes those of earlier runs.
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::CString;
@@ -60,24 +67,7 @@ fn book() -> Option<&'static Mutex<Book>> {
     BOOK.get_or_init(|| {
         let dir = super::library::folder().filter(|_| on())?;
         std::fs::create_dir_all(&dir).ok()?;
-        let mut keys = HashSet::new();
-        let mut shaders = HashSet::new();
-        let ends = [
-            walk_shaders(&dir, |_, hash, _, _| {
-                shaders.insert(hash);
-            }),
-            walk_pipelines(&dir, |_, bytes| {
-                keys.extend(bytes.first_chunk::<16>().copied());
-            }),
-        ];
-        for (file, end) in [SHADERS, PIPELINES].iter().zip(ends) {
-            let path = dir.join(file);
-            if std::fs::metadata(&path).is_ok_and(|m| m.len() > end)
-                && let Ok(f) = std::fs::OpenOptions::new().write(true).open(&path)
-            {
-                let _ = f.set_len(end);
-            }
-        }
+        let (keys, shaders) = open_record(&dir);
         tracing::info!(pipelines = keys.len(), shaders = shaders.len(), "title pipelines known from earlier runs");
         let spawned = std::thread::Builder::new().name("victory-known".into()).spawn(|| {
             loop {
@@ -89,6 +79,30 @@ fn book() -> Option<&'static Mutex<Book>> {
         Some(Mutex::new(Book { dir, keys, shaders, new: Default::default(), added: 0 }))
     })
     .as_ref()
+}
+
+/// The keys and the shaders' hashes of the record in `dir`, a torn end of
+/// either file cut off (so that what is added after it is read).
+fn open_record(dir: &Path) -> (HashSet<[u8; 16]>, HashSet<[u8; 32]>) {
+    let mut keys = HashSet::new();
+    let mut shaders = HashSet::new();
+    let ends = [
+        walk_shaders(dir, |_, hash, _, _| {
+            shaders.insert(hash);
+        }),
+        walk_pipelines(dir, |_, bytes| {
+            keys.extend(bytes.first_chunk::<16>().copied());
+        }),
+    ];
+    for (file, end) in [SHADERS, PIPELINES].iter().zip(ends) {
+        let path = dir.join(file);
+        if std::fs::metadata(&path).is_ok_and(|m| m.len() > end)
+            && let Ok(f) = std::fs::OpenOptions::new().write(true).open(&path)
+        {
+            let _ = f.set_len(end);
+        }
+    }
+    (keys, shaders)
 }
 
 /// The title created a pipeline.
@@ -173,8 +187,12 @@ fn walk_shaders(dir: &Path, mut f: impl FnMut(u8, [u8; 32], u64, u32)) -> u64 {
 
 /// Calls `f` with each pipeline's number and entry; where the last whole one
 /// ends.
-fn walk_pipelines(dir: &Path, mut f: impl FnMut(usize, &[u8])) -> u64 {
-    let bytes = std::fs::read(dir.join(PIPELINES)).unwrap_or_default();
+fn walk_pipelines(dir: &Path, f: impl FnMut(usize, &[u8])) -> u64 {
+    walk_entries(&std::fs::read(dir.join(PIPELINES)).unwrap_or_default(), f) as u64
+}
+
+/// [`walk_pipelines`] over the file's bytes (or a title profile's list).
+fn walk_entries(bytes: &[u8], mut f: impl FnMut(usize, &[u8])) -> usize {
     let (mut at, mut n) = (0, 0);
     while let Some(head) = bytes.get(at..at + 4) {
         let size = u32::from_le_bytes([head[0], head[1], head[2], head[3]]) as usize;
@@ -182,7 +200,178 @@ fn walk_pipelines(dir: &Path, mut f: impl FnMut(usize, &[u8])) -> u64 {
         f(n, entry);
         (at, n) = (at + 4 + size, n + 1);
     }
-    at as u64
+    at
+}
+
+/// An entry's key and its shaders (stage, hash); `None` when it does not
+/// read whole (no shader, a stage not known, a graphics state cut short).
+fn entry_parts(entry: &[u8]) -> Option<([u8; 16], Vec<(u8, [u8; 32])>)> {
+    let key = *entry.first_chunk::<16>()?;
+    let (&count, mut rest) = entry.get(16..)?.split_first()?;
+    let mut shaders = Vec::new();
+    for _ in 0..count {
+        let (head, after) = rest.split_first_chunk::<33>()?;
+        rest = after;
+        if usize::from(head[0]) >= STAGES.len() {
+            return None;
+        }
+        let mut hash = [0; 32];
+        hash.copy_from_slice(&head[1..]);
+        shaders.push((head[0], hash));
+    }
+    let (&graphics, rest) = rest.split_first()?;
+    if shaders.is_empty() || (graphics != 0 && GraphicsState::get(rest).is_none()) {
+        return None;
+    }
+    Some((key, shaders))
+}
+
+/// The record in `dir` as a title profile's list of pipelines (its
+/// `pipelines` table): every entry whose shaders the record holds, those
+/// whose keys `first` has (the pipelines runs drew with) first, the others in
+/// the order they were met. With how many, and how many of them came first.
+pub fn list(dir: &Path, first: &HashSet<String>) -> (Vec<u8>, usize, usize) {
+    let mut held = HashSet::new();
+    walk_shaders(dir, |_, hash, _, _| {
+        held.insert(hash);
+    });
+    let (mut early, mut rest) = (Vec::new(), Vec::new());
+    let (mut n, mut drawn) = (0, 0);
+    walk_pipelines(dir, |_, entry| {
+        let Some((key, shaders)) = entry_parts(entry) else { return };
+        if !shaders.iter().all(|(_, hash)| held.contains(hash)) {
+            return;
+        }
+        let key: String = key.iter().map(|b| format!("{b:02x}")).collect();
+        let into = if first.contains(&key) {
+            drawn += 1;
+            &mut early
+        } else {
+            &mut rest
+        };
+        into.extend((entry.len() as u32).to_le_bytes());
+        into.extend(entry);
+        n += 1;
+    });
+    early.extend(rest);
+    (early, n, drawn)
+}
+
+/// What [`Seed::finish`] did with a list.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Seeded {
+    /// Entries listed (once each).
+    pub listed: usize,
+    /// Of those, the record had already.
+    pub there: usize,
+    /// Added to the record.
+    pub added: usize,
+    /// Not added: a shader of theirs was not in the game's files.
+    pub without_shaders: usize,
+    /// Entries of the list that do not read (not counted as listed).
+    pub malformed: usize,
+}
+
+/// A title profile's list of pipelines being added to the record in a
+/// folder: the containers its entries need are looked for in the game's
+/// files ([`Seed::wants`], [`Seed::add_shader`]), then the entries whose
+/// shaders are all there are added ([`Seed::finish`]). Containers go in
+/// first, so that an entry never names a shader the record lacks.
+pub struct Seed {
+    dir: PathBuf,
+    /// The listed entries the record lacks, and their shaders.
+    lacking: Vec<(Vec<u8>, Vec<[u8; 32]>)>,
+    /// The shaders those need that the record does not hold, and their stage.
+    wanted: HashMap<[u8; 32], u8>,
+    /// Those of `wanted` written to the record.
+    found: HashSet<[u8; 32]>,
+    there: usize,
+    malformed: usize,
+    shaders: Option<std::fs::File>,
+}
+
+impl Seed {
+    /// The list `list` against the record in `dir`.
+    pub fn open(dir: &Path, list: &[u8]) -> Seed {
+        let (keys, held) = open_record(dir);
+        let (mut lacking, mut wanted, mut there, mut malformed) = (Vec::new(), HashMap::new(), 0, 0);
+        let mut listed = HashSet::new();
+        walk_entries(list, |_, entry| match entry_parts(entry) {
+            None => malformed += 1,
+            // (Listed before.)
+            Some((key, _)) if !listed.insert(key) => {}
+            Some((key, _)) if keys.contains(&key) => there += 1,
+            Some((_, shaders)) => {
+                for &(stage, hash) in &shaders {
+                    if !held.contains(&hash) {
+                        wanted.insert(hash, stage);
+                    }
+                }
+                lacking.push((entry.to_vec(), shaders.into_iter().map(|(_, hash)| hash).collect()));
+            }
+        });
+        Seed { dir: dir.to_path_buf(), lacking, wanted, found: HashSet::new(), there, malformed, shaders: None }
+    }
+
+    /// How many shaders are looked for, and how many of them were found.
+    pub fn shaders(&self) -> (usize, usize) {
+        (self.wanted.len(), self.found.len())
+    }
+
+    /// Whether the container with this hash is looked for (and not found yet).
+    pub fn wants(&self, hash: &[u8; 32]) -> bool {
+        self.wanted.contains_key(hash) && !self.found.contains(hash)
+    }
+
+    /// Writes a container looked for to the record; `container` must hash
+    /// to `hash`.
+    pub fn add_shader(&mut self, hash: &[u8; 32], container: &[u8]) -> std::io::Result<()> {
+        let Some(&stage) = self.wanted.get(hash) else { return Ok(()) };
+        if self.found.contains(hash) {
+            return Ok(());
+        }
+        let len = u32::try_from(container.len()).map_err(std::io::Error::other)?;
+        let file = match &mut self.shaders {
+            Some(f) => f,
+            None => self
+                .shaders
+                .insert(std::fs::OpenOptions::new().create(true).append(true).open(self.dir.join(SHADERS))?),
+        };
+        let mut bytes = Vec::with_capacity(37 + container.len());
+        bytes.push(stage);
+        bytes.extend(hash);
+        bytes.extend(len.to_le_bytes());
+        bytes.extend(container);
+        file.write_all(&bytes)?;
+        self.found.insert(*hash);
+        Ok(())
+    }
+
+    /// Adds the lacking entries whose shaders the record now holds.
+    pub fn finish(self) -> std::io::Result<Seeded> {
+        drop(self.shaders);
+        let mut out = Vec::new();
+        let (mut added, mut without_shaders) = (0, 0);
+        for (entry, shaders) in &self.lacking {
+            if shaders.iter().all(|h| !self.wanted.contains_key(h) || self.found.contains(h)) {
+                out.extend((entry.len() as u32).to_le_bytes());
+                out.extend(entry);
+                added += 1;
+            } else {
+                without_shaders += 1;
+            }
+        }
+        if !out.is_empty() {
+            std::fs::OpenOptions::new().create(true).append(true).open(self.dir.join(PIPELINES))?.write_all(&out)?;
+        }
+        Ok(Seeded {
+            listed: self.there + self.lacking.len(),
+            there: self.there,
+            added,
+            without_shaders,
+            malformed: self.malformed,
+        })
+    }
 }
 
 /// How many pipelines are known in `dir`.
@@ -708,6 +897,92 @@ mod tests {
         assert_eq!(back.describe(), g.describe());
         assert!(GraphicsState::get(&bytes[..bytes.len() - 1]).is_none());
         assert!(GraphicsState::get(&bytes[..9]).is_none());
+    }
+
+    /// A compute pipeline's entry: its key's first byte and its shaders' (stage 5).
+    fn compute(key: u8, shaders: &[u8]) -> Vec<u8> {
+        let mut e = vec![key; 16];
+        e.push(shaders.len() as u8);
+        for &s in shaders {
+            e.push(5);
+            e.extend([s; 32]);
+        }
+        e.push(0);
+        let mut out = (e.len() as u32).to_le_bytes().to_vec();
+        out.extend(e);
+        out
+    }
+
+    fn container(n: u8) -> Vec<u8> {
+        vec![n; 3 + usize::from(n)]
+    }
+
+    /// A list against a record: what the record has stays, what the game's
+    /// files hold is added with its containers, what they lack is not, and a
+    /// malformed entry is counted apart.
+    #[test]
+    fn a_list_adds_what_the_record_lacks() {
+        let dir = tempfile::tempdir().unwrap();
+        // The record: pipeline 1 with shader 10.
+        let mut shaders = vec![5u8];
+        shaders.extend([10; 32]);
+        shaders.extend((container(10).len() as u32).to_le_bytes());
+        shaders.extend(container(10));
+        std::fs::write(dir.path().join(SHADERS), &shaders).unwrap();
+        std::fs::write(dir.path().join(PIPELINES), compute(1, &[10])).unwrap();
+        // The list: 1 again, 2 (10 and 11), 3 (12, not in the files), 2 again, one cut short.
+        let mut list = [compute(1, &[10]), compute(2, &[10, 11]), compute(3, &[12]), compute(2, &[10, 11])].concat();
+        list.extend(4u32.to_le_bytes());
+        list.extend([7u8; 4]);
+        let mut seed = Seed::open(dir.path(), &list);
+        assert_eq!(seed.shaders(), (2, 0));
+        assert!(seed.wants(&[11; 32]) && seed.wants(&[12; 32]) && !seed.wants(&[10; 32]));
+        seed.add_shader(&[11; 32], &container(11)).unwrap();
+        seed.add_shader(&[11; 32], &container(11)).unwrap();
+        seed.add_shader(&[13; 32], &container(13)).unwrap();
+        assert!(!seed.wants(&[11; 32]));
+        assert_eq!(
+            seed.finish().unwrap(),
+            Seeded { listed: 3, there: 1, added: 1, without_shaders: 1, malformed: 1 }
+        );
+        assert_eq!(keys(dir.path()), ["01".repeat(16), "02".repeat(16)]);
+        let mut held = Vec::new();
+        walk_shaders(dir.path(), |_, hash, _, len| held.push((hash[0], len)));
+        assert_eq!(held, [(10, 13), (11, 14)]);
+        // Made from the record, its shaders read back.
+        let entries: Vec<Vec<u8>> = {
+            let mut all = Vec::new();
+            walk_pipelines(dir.path(), |_, e| all.push(e.to_vec()));
+            all
+        };
+        assert_eq!(entry_parts(&entries[1]).unwrap().1, [(5, [10; 32]), (5, [11; 32])]);
+        // Again: everything there.
+        let seed = Seed::open(dir.path(), &list);
+        assert_eq!(seed.shaders(), (1, 0));
+        assert_eq!(seed.finish().unwrap(), Seeded { listed: 3, there: 2, added: 0, without_shaders: 1, malformed: 1 });
+    }
+
+    /// The list made from a record: entries whose shaders it holds, the
+    /// pipelines runs drew with first.
+    #[test]
+    fn the_list_puts_the_drawn_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut shaders = Vec::new();
+        for n in [10u8, 11] {
+            shaders.push(5);
+            shaders.extend([n; 32]);
+            shaders.extend((container(n).len() as u32).to_le_bytes());
+            shaders.extend(container(n));
+        }
+        std::fs::write(dir.path().join(SHADERS), &shaders).unwrap();
+        let record = [compute(1, &[10]), compute(2, &[11]), compute(3, &[12]), compute(4, &[10, 11])].concat();
+        std::fs::write(dir.path().join(PIPELINES), &record).unwrap();
+        let first: HashSet<String> = ["04".repeat(16), "03".repeat(16)].into_iter().collect();
+        let (list, n, drawn) = list(dir.path(), &first);
+        assert_eq!((n, drawn), (3, 1));
+        let mut order = Vec::new();
+        walk_entries(&list, |_, e| order.push(e[0]));
+        assert_eq!(order, [4, 1, 2]);
     }
 
     #[test]

@@ -60,6 +60,9 @@ Texture2D<float> depth : register(t0);
 // After the shares, the room's floor: the light the room was seen to send out (rgb), and how close
 // the view is now (a: 1 at a metre or less, 0 from three metres).
 #define FLOOR (SHARES + 25 * CELLS)
+// After the floor, how far the view is, as the resolve pass measured it from the scene's depth
+// (`distance`): the mean distance (x), the points nearer than 50 m (y), and 1 once measured (z).
+#define DISTANCE (FLOOR + 1)
 RWStructuredBuffer<float4> cells : register(u1);
 // The floor's counts for the host (memory it reads): frames, frames the floor rose over the room's
 // mean, the floor's luminance and the view's distance (as float bits), frames whose view had too
@@ -115,17 +118,12 @@ void mean() {
     float3 slow = was.a > 0.0 ? lerp(was.rgb, now, follow) : now;
     cells[CELLS] = float4(slow, 1.0);
     if (floor_share <= 0.0) return;
-    // How far the view is: the mean distance of 16x9 points of the scene (at most 50 m each).
-    float2 size = float2(width, height);
-    float zsum = 0.0;
-    uint zn = 0, there = 0;
-    for (uint y = 0; y < 9; y++) for (uint x = 0; x < 16; x++) {
-        float z = seen(int2((float2(x, y) + 0.5) * size / float2(16, 9)), size).z;
-        // (The sky and anything past 50 m count as 50 m: far.)
-        if (z > 0.0) { zsum += min(z, 50.0); zn++; }
-        if (z < 50.0) there++;
-    }
-    float dist = zn > 0 ? zsum / zn : 50.0;
+    // How far the view is, as the resolve pass last measured it from the scene's depth
+    // (`distance`). This pass has no depth: its table holds the light image, which 0.8.3 read as
+    // depth here, so a close view never read as close. Not measured yet: nothing known (held).
+    float4 measured = cells[DISTANCE];
+    float dist = measured.z > 0.0 ? measured.x : 50.0;
+    uint there = measured.z > 0.0 ? uint(measured.y) : 0;
     // The room as seen from three metres or more: the floor follows the slow mean, down as well
     // as up (a dark room, the night: a dark floor). Closer, the view sees too little of the room
     // to tell its light (a wall fills it): the floor keeps what it had, until a view is open
@@ -153,6 +151,23 @@ void place(uint3 at : SV_DispatchThreadID) {
     float2 size = float2(width, height);
     float3 p = seen(int2((float2(at.xy) + 0.5) * size / float2(CX, CY)), size);
     cells[CELLS + 1 + at.y * CX + at.x] = float4(p, p.z * p.z);
+}
+// How far the view is, for the room's floor (`VICTORY_AMBIENT_FLOOR`; the keep pass's `mean` reads
+// it): the mean distance of 16x9 points of the scene's depth (at most 50 m each), and how many of
+// them are nearer than 50 m.
+[RootSignature(RS)]
+[numthreads(1, 1, 1)]
+void distance() {
+    float2 size = float2(width, height);
+    float zsum = 0.0;
+    uint zn = 0, there = 0;
+    for (uint y = 0; y < 9; y++) for (uint x = 0; x < 16; x++) {
+        float z = seen(int2((float2(x, y) + 0.5) * size / float2(16, 9)), size).z;
+        // (The sky and anything past 50 m count as 50 m: far.)
+        if (z > 0.0) { zsum += min(z, 50.0); zn++; }
+        if (z < 50.0) there++;
+    }
+    cells[DISTANCE] = float4(zn > 0 ? zsum / zn : 50.0, float(there), 1.0, 0.0);
 }
 #endif
 
@@ -688,6 +703,8 @@ groupshared uint costs[64];
 groupshared uint fits[64];
 groupshared uint largest_asked;
 groupshared uint all_asked;
+// Mesh records of (n, 0, 0) or with another 0 that run as (n, 1, 1) (`ONE_DIM`), for the log.
+groupshared uint one_dim_rescued;
 [RootSignature(RS)]
 [numthreads(64, 1, 1)]
 void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
@@ -708,6 +725,7 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     if (gi == 0) {
         largest_asked = 0;
         all_asked = 0;
+        one_dim_rescued = 0;
     }
     if (active && kind <= 1) {
         // Draws: vertex or index count, then instances.
@@ -739,12 +757,17 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     } else if (active) {
 #if ONE_DIM
         // Mesh dispatches: the console supplies only X.
-        uint x = src_args.Load(src_at);
+        uint3 r = src_args.Load3(src_at);
+        uint x = r.x;
         // An unfilled slot has X above 65,535: leave it empty and uncharged.
         if (x <= 65535u) {
             asked = x;
             cost = x * 128u;
             groups = uint3(x, 1u, 1u);
+            if (x > 0 && (r.y == 0 || r.z == 0)) {
+                uint was_rescued;
+                InterlockedAdd(one_dim_rescued, 1u, was_rescued);
+            }
         }
 #else
         // As before (`VICTORY_MESH_ONE_DIM=0`): Y and Z as the record gives them, at most 1,
@@ -825,6 +848,9 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         uint was;
         budget.InterlockedMax(4, largest_asked, was);
         budget.InterlockedAdd(8, all_asked, was);
+        if (one_dim_rescued > 0) {
+            budget.InterlockedAdd(20, one_dim_rescued, was);
+        }
     }
     if (!active) {
         return;
@@ -875,6 +901,8 @@ groupshared uint mesh_asked[64];
 groupshared uint largest_asked;
 groupshared uint all_asked;
 #endif
+// Mesh records of (n, 0, 0) or with another 0 that run as (n, 1, 1) (`ONE_DIM`), for the log.
+groupshared uint one_dim_rescued;
 uint load(uint source, uint at) {
     if (source == 0) return src0.Load(at);
     if (source == 1) return src1.Load(at);
@@ -904,12 +932,14 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex
     uint asked = 0;
     uint kind = 0;
     uint words = 0;
-#ifndef BATCH_GPU_FAST
     if (gi == 0) {
+#ifndef BATCH_GPU_FAST
         largest_asked = 0;
         all_asked = 0;
-    }
 #endif
+        one_dim_rescued = 0;
+    }
+    GroupMemoryBarrierWithGroupSync();
     // As the clamp of one execution (`super::SOURCE`) bounds them.
     if (active) {
         job = jobs.Load4(16 + id.x * 16);
@@ -943,6 +973,10 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex
                 record[1] = 0;
                 record[2] = 0;
             } else {
+                if (record[0] > 0 && (record[1] == 0 || record[2] == 0)) {
+                    uint was_rescued;
+                    InterlockedAdd(one_dim_rescued, 1u, was_rescued);
+                }
                 record[1] = 1;
                 record[2] = 1;
             }
@@ -1029,6 +1063,9 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex
         uint was;
         budget.InterlockedMax(4, largest_asked, was);
         budget.InterlockedAdd(8, all_asked, was);
+        if (one_dim_rescued > 0) {
+            budget.InterlockedAdd(20, one_dim_rescued, was);
+        }
     }
     if (!active) {
         return;
@@ -1090,10 +1127,11 @@ void main(uint3 id : SV_DispatchThreadID) {
 
 /// The ambient passes: the `#define` that selects a pass's part of [`AMBIENT`], and its entry.
 #[allow(dead_code)]
-pub(crate) const AMBIENT_PASSES: [(&str, &str); 8] = [
+pub(crate) const AMBIENT_PASSES: [(&str, &str); 9] = [
     ("KEEP", "keep"),
     ("KEEP", "mean"),
     ("PLACE", "place"),
+    ("PLACE", "distance"),
     ("GATHER", "gather"),
     ("RAISE", "raise"),
     ("AIR", "clear_air"),

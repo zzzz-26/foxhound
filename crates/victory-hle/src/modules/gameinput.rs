@@ -573,6 +573,9 @@ pub struct Hub {
     source: Mutex<Box<dyn Source>>,
     /// The title sees one pad ([`one_pad`]).
     one_pad: bool,
+    /// The host slots that had a pad at the last poll: rumble for the one pad goes to them
+    /// without asking the host again under the source's lock.
+    present: [std::sync::atomic::AtomicBool; PADS],
     state: Mutex<State>,
     /// A device callback returned.
     returned: Condvar,
@@ -605,6 +608,7 @@ impl Hub {
             devices: std::array::from_fn(Device::new),
             source: Mutex::new(source),
             one_pad,
+            present: Default::default(),
             state: Mutex::new(State {
                 slots: Default::default(),
                 callbacks: Vec::new(),
@@ -648,6 +652,9 @@ impl Hub {
             let pads: [_; PADS] = std::array::from_fn(|slot| source.pad(slot));
             (pads, source.keys(), source.mouse(&c))
         };
+        for (present, pad) in self.present.iter().zip(&pads) {
+            present.store(pad.is_some(), std::sync::atomic::Ordering::Relaxed);
+        }
         let events = self.state().poll(&self.devices, self.one_pad, pads, keys, &mouse, &c);
         self.deliver(events);
     }
@@ -1179,9 +1186,10 @@ extern "system" fn set_rumble(this: *const Device, params: *const [f32; 4]) {
     let speed = |level: f32| (level.clamp(0.0, 1.0) * f32::from(u16::MAX)) as u16;
     let mut source = lock(&device.hub().source);
     if one_pad {
-        // The one pad is every host pad.
+        // The one pad is every host pad the last poll found (each slot was asked again here,
+        // under the lock the poll and the title's readings wait for).
         for slot in 0..PADS {
-            if source.pad(slot).is_some() {
+            if device.hub().present[slot].load(std::sync::atomic::Ordering::Relaxed) {
                 source.rumble(slot, speed(low), speed(high));
             }
         }
@@ -1397,6 +1405,8 @@ mod host {
         mouse: (f32, f32, Option<Instant>),
         /// Sony pads on raw HID, in the slots XInput leaves free.
         hid: hid::devices::Pads,
+        /// The slots XInput had a pad in at its last look.
+        xinput: [bool; PADS],
     }
 
     impl Host {
@@ -1405,6 +1415,22 @@ mod host {
         fn hid_pad(&mut self, slot: usize) -> Option<PadState> {
             static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
             if !*ON.get_or_init(|| std::env::var_os("VICTORY_HID_PADS").is_none_or(|v| v != "0")) {
+                return None;
+            }
+            // Not beside an XInput pad: a remapper (Steam Input, DS4Windows) shows a Sony pad as
+            // an XInput pad, and the raw one was read too in another slot, so remapped buttons
+            // still fired and rumble went twice. `VICTORY_HID_BESIDE_XINPUT=1` reads both (a Sony
+            // pad and an Xbox pad at once).
+            static BESIDE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            if self.xinput.iter().any(|&on| on)
+                && !*BESIDE.get_or_init(|| std::env::var_os("VICTORY_HID_BESIDE_XINPUT").is_some_and(|v| v == "1"))
+            {
+                static SAID: std::sync::Once = std::sync::Once::new();
+                SAID.call_once(|| {
+                    tracing::info!(
+                        "Sony pads on raw HID are not read while an XInput pad is connected (a remapper such as Steam Input or DS4Windows shows the same pad as both; VICTORY_HID_BESIDE_XINPUT=1 reads both)"
+                    )
+                });
                 return None;
             }
             let mut pad = self.hid.pad(slot)?;
@@ -1428,8 +1454,10 @@ mod host {
             // SAFETY: room for the state.
             if unsafe { XInputGetState(slot as u32, &mut state) } != 0 {
                 self.empty_until[slot] = Some(Instant::now() + EMPTY_SLOT_RECHECK);
+                self.xinput[slot] = false;
                 return self.hid_pad(slot);
             }
+            self.xinput[slot] = true;
             if self.empty_until[slot].take().is_some() {
                 self.hid.release_slot(slot);
             }

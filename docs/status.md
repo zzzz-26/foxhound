@@ -4,9 +4,11 @@ What has been measured, what is known to be wrong, and what changed recently. Th
 
 ## Measured
 
-Tested on a 12 GB RTX card with 32 GB RAM (Windows 11, an SSD); Series X profile,
+Tested on a 12 GB RTX card with 32 GB RAM (Windows 11, an SSD); Series X profile, with the title profile loaded,
 2560x1440 output, DLSS Quality, no Frame Generation, every pipeline compiled before the run (a second start, not
-a first). The program tested runs at a fixed 30 fps (33.3 ms a frame).
+a first). The program tested runs at a fixed 30 fps (33.3 ms a frame). **These figures are from a build of
+2026-11-28, before 0.8.2, and are not this version's**; without a title profile the same settings are not
+possible (the Series X profile then runs the program's own 4K output, with no DLSS).
 
 | | Measured (2026-11-28, one 26-minute run through the launcher) |
 |---|---|
@@ -32,17 +34,21 @@ What is known to be wrong:
 - **First run:** each pipeline is compiled by the driver the first time it is drawn: for about a minute per new
   scene the picture runs at a few frames a second and objects are missing. Once per scene. After an update of
   foxhound or of the graphics driver, or from a new folder, the driver compiles them all again on the loading
-  screen (16 minutes for 88,604 pipelines here; "Skip" starts without waiting).
+  screen (16 minutes for 88,604 pipelines here; "Skip" starts without waiting). A title profile with a pipeline
+  list has them compiled there before the first run too (see
+  [title-profile-format.md](title-profile-format.md#the-pipeline-list)).
 - **Start:** the picture stands still for 1 to 2 s at the first 3D frame, and the first frames can be too dark.
 - **Reported, not reproduced here:** all-white frames with only the HUD, objects that show or vanish for an
   instant, blocky faces, dark patches on water.
 - **Video textures** shown in bright surroundings are far too dark; which input differs from the console is not
   found yet.
 - **Left out:** two of the tested program's passes are left out when its title profile names them (role
-  `leave_out`): one smeared blocks of pixels, the other cost 5.6 ms of GPU a frame. **Without a title profile they
-  run**, so expect the smeared blocks and a slower frame; `VICTORY_LEAVE_OUT=<16-hex hash>,...` leaves out passes
-  by hash by hand. Other features that need the profile (the light estimate, the bake uploads, the picture without
-  the interface for frame generation, the water fixes' leave-out) are off without one; the log says so once each.
+  `leave_out`): one smeared blocks of pixels, the other cost 5.6 ms of GPU a frame. Without a title profile both
+  run (`VICTORY_LEAVE_OUT=<16-hex hash>,...` leaves programs out by hand). Without a profile the light estimate
+  and the bake uploads find their passes by rules that name no program, which may miss; the picture without the interface for frame generation is not
+  taken; the water fixes are not applied. The log names each.
+- **HUD at 1440p:** with a title profile older than 0.8.3.5's, the HUD and menus are drawn larger than on the
+  console, and menus can run past the screen. The 0.8.3.5 profile's interface canvas keeps their size.
 - **Frame rate:** see above. The launcher's 40 and 60 fps settings tell the program to run faster; the layer does
   not reach them. DLSS Frame Generation shows twice the frames the program renders.
 - **Also reported:** soft surface textures, flicker at the draw distance, objects that load only when near (with
@@ -57,6 +63,12 @@ rate drops into the mid 20s on a 12 GB card.
 
 Each release's notes ([Releases](https://github.com/readmet3xt-lab/foxhound/releases)) give the details and
 measurements. In short, since the first public build:
+
+- **0.8.3.5:** the title profile and its table file are found where players put them, and the launcher greys and names
+  what is lost without them; pipeline waits are back to 0.8.2's shape (0.8.3 held frames for seconds on a cold
+  cache); 0.8.2's defaults are back where 0.8.3 changed them without a comparison; a picture larger than the monitor
+  is scaled down in fullscreen; with the 0.8.3.5 profile the HUD keeps its console size at 1440p. The release notes
+  list every change.
 
 - **Shader translation:** four kinds of the console's float instructions (max, min, median of three and the
   "0 times anything is 0" multiply) are written as the card's own instructions where they give the console's

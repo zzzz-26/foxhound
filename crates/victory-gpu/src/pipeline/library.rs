@@ -505,7 +505,12 @@ const LIBRARY_FILE: &str = "host-pipelines.bin";
 /// had it mapped (a system that refuses to replace a mapped file): the next
 /// start renames it over the library first ([`Blob::of`]).
 const NEXT_FILE: &str = "host-pipelines.next";
+/// The title pipelines to start early, one key a line, as 0.8.2 reads it: kept beside
+/// [`EARLY_RUNS_FILE`] so that a 0.8.2 started on the same cache folder still finds them (0.8.3
+/// wrote "key run" lines here, which 0.8.2 matched to no pipeline).
 const EARLY_FILE: &str = "early-pipelines.txt";
+/// The same list with each key's last run ("key run"), read first ([`used`]).
+const EARLY_RUNS_FILE: &str = "early-pipelines-runs.txt";
 /// Title pipelines listed for an early start, at most.
 const EARLY_MAX: usize = 100_000;
 
@@ -589,11 +594,10 @@ fn open(device: &ID3D12Device1, blob: Blob) -> Option<Library> {
                     LOADED_AT.store(crate::host::now_ms(), Ordering::Relaxed);
                 }
                 let (entries, used) = DIR.get().map_or((0, 0), |d| read_counts(d));
-                // A warm run may select only a small subset of the known pipelines.
-                // Preserve cached entries outside that selection.
-                let fresh = (!WARMING.load(Ordering::Relaxed) && rebuild(entries, used))
-                    .then(|| empty_library(device).ok())
-                    .flatten();
+                // A library with no count beside it: one an earlier version saved (0.8.2 wrote
+                // none), whose entries are for that version's translations.
+                let uncounted = DIR.get().is_some_and(|d| !d.join(COUNT_FILE).exists()).then_some(bytes as u64);
+                let fresh = (!WARMING.load(Ordering::Relaxed) && rebuild(entries, used, uncounted)).then(|| empty_library(device).ok()).flatten();
                 if fresh.is_some() {
                     tracing::info!(
                         file_mb = bytes >> 20,
@@ -673,7 +677,10 @@ fn read_counts(dir: &std::path::Path) -> (u64, u64) {
 /// Whether this run builds a new library of the pipelines it loads or makes
 /// and saves that in the old one's place (`VICTORY_LIBRARY_REBUILD`: `1` this
 /// run, `0` never; unset: when the library holds at least [`REBUILD_RATIO`]
-/// times the pipelines the last run used, and at least [`REBUILD_LEAST`]).
+/// times the pipelines the last run used, and at least [`REBUILD_LEAST`]; or
+/// when it has no counts beside it (`uncounted`: its size) and is at least
+/// [`UNCOUNTED_LEAST`] bytes: one carried over from an earlier version was
+/// never rebuilt, its count starting from what the first run added).
 ///
 /// Why: the library is only ever added to. A host description that changes
 /// (a translator update, another switch) is a new name, and the old entry
@@ -686,7 +693,7 @@ fn read_counts(dir: &std::path::Path) -> (u64, u64) {
 /// uses in memory until it saves, and a pipeline of a place it did not visit
 /// is compiled again when that place is visited (the driver's own cache
 /// usually has it).
-fn rebuild(entries: u64, used: u64) -> bool {
+fn rebuild(entries: u64, used: u64, uncounted: Option<u64>) -> bool {
     static ASKED: OnceLock<Option<bool>> = OnceLock::new();
     match *ASKED.get_or_init(|| match std::env::var("VICTORY_LIBRARY_REBUILD").as_deref().map(str::trim) {
         Ok("1") => Some(true),
@@ -694,9 +701,12 @@ fn rebuild(entries: u64, used: u64) -> bool {
         _ => None,
     }) {
         Some(asked) => asked,
-        None => rebuild_by_counts(entries, used),
+        None => rebuild_by_counts(entries, used) || uncounted.is_some_and(|bytes| bytes >= UNCOUNTED_LEAST),
     }
 }
+
+/// A library without counts this large is rebuilt ([`rebuild`]).
+const UNCOUNTED_LEAST: u64 = 64 << 20;
 
 /// The library holds this many times what a run uses before it is rebuilt.
 const REBUILD_RATIO: u64 = 2;
@@ -910,7 +920,11 @@ pub(crate) fn save(now: bool) {
     }
     let slow: Vec<String> = slow_ones().iter().flatten().map(|(key, ms)| format!("{key} {ms}")).collect();
     let written = write_atomically(&dir.join(SLOW_FILE), slow.join("\n").as_bytes())
-        .and_then(|()| write_atomically(&dir.join(EARLY_FILE), used.join("\n").as_bytes()));
+        .and_then(|()| write_atomically(&dir.join(EARLY_RUNS_FILE), used.join("\n").as_bytes()))
+        .and_then(|()| {
+            let keys: Vec<&str> = used.iter().filter_map(|line| line.split(' ').next()).collect();
+            write_atomically(&dir.join(EARLY_FILE), keys.join("\n").as_bytes())
+        });
     match written {
         Ok(()) => tracing::info!(
             bytes,
@@ -1035,11 +1049,14 @@ pub(crate) fn slow(key: &str) -> bool {
 const BAD_FILE: &str = "warm-bad.txt";
 
 /// Whether the pipeline `key` is named in [`BAD_FILE`] under this translator and driver
-/// (`known::fingerprint`, which `victory warm` writes at the end of each line): such a pipeline
-/// is left out of live compilation too, which has no watchdog, so a compiler that hung on it would
-/// hold its worker for good. Lines of another translator or driver, or without a fingerprint,
-/// leave the pipeline to be tried again. Said once with the count; deleting the file tries them
-/// all again. `VICTORY_WARM_BAD_SKIP=0`: none left out. After pull request 412 by kwaadrat.
+/// (`known::fingerprint`, which `victory warm` writes at the end of each line) as one the
+/// compiler hung on, or as ending the warm worker twice: such a pipeline is left out of live
+/// compilation too, which has no watchdog, so a compiler that hung on it would hold its worker
+/// for good. One other failure (a worker ended once, for whatever reason) only makes warm-up skip
+/// it; in play it is made as any other. Lines of another translator or driver, or without a
+/// fingerprint, leave the pipeline to be tried again. Said once with the count; deleting the file
+/// tries them all again. `VICTORY_WARM_BAD_SKIP=0`: none left out. After pull request 412 by
+/// kwaadrat.
 pub(crate) fn bad(key: &str) -> bool {
     static BAD: OnceLock<std::collections::HashSet<String>> = OnceLock::new();
     BAD.get_or_init(|| {
@@ -1060,15 +1077,19 @@ pub(crate) fn bad(key: &str) -> bool {
 }
 
 /// The keys of `listed` ([`BAD_FILE`]'s lines: key, reason, `fingerprint=<f>` last) written under
-/// `fingerprint`.
+/// `fingerprint` that a compiler hung on (the reason starts `hung`), or that are named twice.
 pub fn bad_under(listed: &str, fingerprint: &str) -> std::collections::HashSet<String> {
     let mark = format!("fingerprint={fingerprint}");
-    listed
-        .lines()
-        .filter(|l| l.split_whitespace().last() == Some(mark.as_str()))
-        .filter_map(|l| l.split_whitespace().next())
-        .map(str::to_owned)
-        .collect()
+    let mut seen: std::collections::HashMap<&str, (bool, u32)> = std::collections::HashMap::new();
+    for line in listed.lines().filter(|l| l.split_whitespace().last() == Some(mark.as_str())) {
+        let mut words = line.split_whitespace();
+        let Some(key) = words.next() else { continue };
+        let hung = words.next() == Some("hung");
+        let entry = seen.entry(key).or_default();
+        entry.0 |= hung;
+        entry.1 += 1;
+    }
+    seen.into_iter().filter(|(_, (hung, n))| *hung || *n >= 2).map(|(key, _)| key.to_owned()).collect()
 }
 
 #[cfg(test)]
@@ -1086,6 +1107,15 @@ cc33 hung
         assert!(set.contains("aa11"));
         assert!(!set.contains("bb22") && !set.contains("cc33"));
         assert_eq!(set.len(), 1);
+    }
+
+    /// A worker that ended once on a pipeline leaves it to be made in play; twice, it is left out.
+    #[test]
+    fn one_other_failure_does_not_leave_a_pipeline_out() {
+        let once = "dd44 exit code: 0xc0000005 fingerprint=f00d\n";
+        assert!(super::bad_under(once, "f00d").is_empty());
+        let twice = format!("{once}{once}");
+        assert!(super::bad_under(&twice, "f00d").contains("dd44"));
     }
 }
 
@@ -1171,9 +1201,14 @@ pub(crate) fn cold_start() -> bool {
 fn used() -> std::sync::MutexGuard<'static, Option<Used>> {
     let mut used = USED.lock().unwrap_or_else(|e| e.into_inner());
     if used.is_none() {
-        let listed = DIR
-            .get()
-            .and_then(|d| std::fs::read_to_string(d.join(EARLY_FILE)).ok())
+        // The list with runs; without it (the first start of this version on the folder) the
+        // plain one an earlier version wrote, whose keys still start early. That start is
+        // counted as a first start all the same ([`cold_start`]): every host pipeline is made
+        // again for this version's translations, and the first-start hold applies.
+        let runs = DIR.get().and_then(|d| std::fs::read_to_string(d.join(EARLY_RUNS_FILE)).ok());
+        let upgraded = runs.is_none();
+        let listed = runs
+            .or_else(|| DIR.get().and_then(|d| std::fs::read_to_string(d.join(EARLY_FILE)).ok()))
             .unwrap_or_default();
         let list = parse_used(&listed);
         let keep = keep_runs();
@@ -1183,9 +1218,10 @@ fn used() -> std::sync::MutexGuard<'static, Option<Used>> {
             asked_for_lately = kept,
             run = list.run,
             keep_runs = keep,
+            first_of_this_version = upgraded && !list.keys.is_empty(),
             "title pipelines to start early (VICTORY_EARLY_KEEP_RUNS: runs a pipeline no run asks for stays listed)"
         );
-        let _ = COLD.set(list.keys.is_empty());
+        let _ = COLD.set(list.keys.is_empty() || upgraded);
         *used = Some(list);
     }
     used

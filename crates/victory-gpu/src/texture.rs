@@ -182,7 +182,8 @@ pub(crate) static PARTIAL: [std::sync::atomic::AtomicU64; 10] = [const { std::sy
 const TURN_FIRST: u8 = 3;
 
 /// The longest interval of a guarded texture's turns, as a shift (`VICTORY_TEXTURE_TURN_MAX=<frames>`, a power
-/// of two from 8 to 1024; 64 by default; 8: every eighth frame for all, as before).
+/// of two from 8 to 1024; 8 by default: every eighth frame for all, as in 0.8.2; 64: the backed-off turns below,
+/// 0.8.3's default, which its comparison starts did not show better and which then waits for another).
 ///
 /// A turn hashes the whole texture to find a write the guard cannot see (through another view of its
 /// pages). In the world those turns read about 30 MB a frame and found nothing changed in a whole run
@@ -194,7 +195,7 @@ const TURN_FIRST: u8 = 3;
 fn turn_max() -> u8 {
     static MAX: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
     *MAX.get_or_init(|| {
-        let frames = std::env::var("VICTORY_TEXTURE_TURN_MAX").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(64);
+        let frames = std::env::var("VICTORY_TEXTURE_TURN_MAX").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(8);
         (frames.clamp(8, 1024).ilog2() as u8).max(TURN_FIRST)
     })
 }
@@ -991,7 +992,7 @@ pub(crate) struct Digest(u128);
 /// Whether `list` has recorded [`upload_from`]'s upload of `resource`
 /// from level `first` (or been asked to: see [`UPLOAD_STAGED`]).
 pub(crate) fn upload_listed(list: &HostList, resource: This, first: u32) -> bool {
-    let first = if crate::resource::held_only() { first } else { 0 };
+    let first = if crate::resource::held_for(resource) { first } else { 0 };
     list.used(upload_key(resource, first))
 }
 
@@ -1017,7 +1018,8 @@ fn seen_first() -> bool {
 }
 
 pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
-    let first = if crate::resource::held_only() { first } else { 0 };
+    // (Per texture: a copy given its levels on demand uploads every level.)
+    let first = if crate::resource::held_for(resource) { first } else { 0 };
     // (Seen in this list: nothing to do, whatever HOST_WRITTEN says; `list.used` asks without
     // marking, so the order below is unchanged for a key not seen yet.)
     if seen_first() && list.used(upload_key(resource, first)) {

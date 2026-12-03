@@ -436,6 +436,8 @@ pub(crate) fn run(r: Replay) -> Result<()> {
 /// Translates the capture's shaders into `into`.
 fn retranslate(folder: &std::path::Path, into: &std::path::Path, view_limit: u32, raw_views: u32) -> Result<()> {
     use std::sync::atomic::{AtomicUsize, Ordering};
+    // The same title profile as the run: its roles decide translations.
+    crate::title_profile::load_configured(&[]);
     let wanted = play::title_shaders(folder)?;
     let kept = play::find(folder)?.with_file_name("containers");
     std::fs::create_dir_all(&kept)?;

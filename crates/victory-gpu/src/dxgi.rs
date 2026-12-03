@@ -232,10 +232,15 @@ const _: () = assert!(size_of::<Mode>() == 32);
 /// Series X on a 1080p set lists a 1080p mode), else 3840x2160.
 /// shortcut: not yet the host display's own size by default; make it so
 /// once a title is seen to render for the mode it is given.
+/// `VICTORY_DISPLAY_MODE=monitor`: the primary display's mode in pixels (a
+/// test of just that, for the program's own output).
 fn display_size() -> (u32, u32) {
     static SIZE: std::sync::OnceLock<(u32, u32)> = std::sync::OnceLock::new();
     *SIZE.get_or_init(|| {
         let asked = std::env::var("VICTORY_DISPLAY_MODE").ok().and_then(|v| {
+            if v.trim().eq_ignore_ascii_case("monitor") {
+                return primary_mode();
+            }
             let (w, h) = v.trim().split_once(['x', 'X'])?;
             Some((w.trim().parse::<u32>().ok()?, h.trim().parse::<u32>().ok()?))
         });
@@ -246,6 +251,17 @@ fn display_size() -> (u32, u32) {
         tracing::info!(width = size.0, height = size.1, "display mode reported to the title");
         size
     })
+}
+
+/// The primary display's current mode in pixels (`EnumDisplaySettingsW`: not
+/// scaled by Windows' display scale).
+fn primary_mode() -> Option<(u32, u32)> {
+    use windows::Win32::Graphics::Gdi::{DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW};
+    let mut mode = DEVMODEW { dmSize: std::mem::size_of::<DEVMODEW>() as u16, ..Default::default() };
+    // SAFETY: fills a correctly sized structure of ours; no device name: the
+    // primary display.
+    let ok = unsafe { EnumDisplaySettingsW(windows::core::PCWSTR::null(), ENUM_CURRENT_SETTINGS, &mut mode) }.as_bool();
+    (ok && mode.dmPelsWidth > 0 && mode.dmPelsHeight > 0).then_some((mode.dmPelsWidth, mode.dmPelsHeight))
 }
 
 /// The refresh rates the mode list offers: 60 Hz, and with

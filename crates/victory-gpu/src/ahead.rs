@@ -168,7 +168,40 @@ fn fill() {
             recovering = false;
             continue;
         }
-        let shared = SHARED.lock().unwrap_or_else(|e| e.into_inner()).len();
+        // With commit close to running out the store of buffers the CPU maps
+        // is not filled again and is cut to [`SHARED_PRESSURE_FLOOR`], with
+        // commit critically short to none (MiniVI 4c9282361, Androtim,
+        // GPL-3.0, which did so under any "host memory pressure": a 32 GB PC
+        // is under it for all of play; `VICTORY_AHEAD_PRESSURE=0`: never).
+        let (pressured, critical) = if ahead_pressure() {
+            (crate::residency::commit_close(), crate::residency::critical_commit())
+        } else {
+            (false, false)
+        };
+        let shared = {
+            let mut pool = SHARED.lock().unwrap_or_else(|e| e.into_inner());
+            let target = shared_trim_len(pool.len(), pressured, critical);
+            let dropped: Vec<_> = if target < pool.len() { pool.drain(target..).collect() } else { Vec::new() };
+            let len = pool.len();
+            drop(pool);
+            // Said: 0.8.3 trimmed the store without a word (counted; the first eight
+            // trims, then at powers of two).
+            if !dropped.is_empty() {
+                static TRIMS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                let n = TRIMS.fetch_add(1, Ordering::Relaxed) + 1;
+                if n <= 8 || n.is_power_of_two() {
+                    tracing::info!(
+                        trims = n,
+                        let_go = dropped.len(),
+                        kept = len,
+                        critical,
+                        "buffers made ahead let go: commit close to running out (VICTORY_AHEAD_PRESSURE=0: kept)"
+                    );
+                }
+            }
+            drop(dropped);
+            len
+        };
         let card = CARD.lock().unwrap_or_else(|e| e.into_inner()).len();
         let card_wanted = CARD_WANTED.load(Ordering::Relaxed);
         // On the card only while it has room to spare: a store there must not take what
@@ -181,7 +214,7 @@ fn fill() {
         if (crate::residency::trim_speculative() || crate::residency::unified_growth()) && card > 0 && video.is_some_and(|[budget, used, ..]| used >= budget / 100 * 80) {
             trim_stock(&CARD, 0);
         }
-        let (more_shared, more_card) = (shared < want, card < want && card_room);
+        let (more_shared, more_card) = (shared < want && !pressured && !critical, card < want && card_room && !critical);
         if !more_shared && !more_card {
             if !said && shared >= want && (card >= want || !card_room) && card_wanted {
                 said = true;

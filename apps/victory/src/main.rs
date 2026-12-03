@@ -40,6 +40,12 @@ enum ProfileAction {
     Status { exe: PathBuf },
     /// Install a chosen profile for the executable.
     Install { profile: PathBuf, exe: PathBuf },
+    /// Write the pipelines of the record in the cache folder (runs with
+    /// `VICTORY_PIPELINE_BOOK=1` write it) to `out` as a profile's `pipelines`
+    /// table, without their shaders: those runs drew with first. Prints the
+    /// `[[table]]` lines that name it.
+    #[cfg(windows)]
+    Pipelines { out: PathBuf },
 }
 
 #[derive(Subcommand)]
@@ -178,10 +184,11 @@ enum Command {
     /// Show the resolved configuration and check it.
     Config,
     /// The title profile for an executable (or its folder): `status` prints
-    /// one line, `loaded <folder>`, `other-version <folder>`, `refused
-    /// <folder>: <why>` or `not-loaded`; `install <profile.toml>` checks the
-    /// chosen profile against the executable and copies it and its tables to
-    /// %LOCALAPPDATA%\foxhound\profiles\<hash> (docs/title-profile-format.md).
+    /// one line starting `PROFILE loaded`, `PROFILE not-loaded` or `PROFILE
+    /// refused`, with the groups, tables, roles and BCPack table file found;
+    /// `install <profile.toml>` checks the chosen profile and its tables and
+    /// copies them to %LOCALAPPDATA%\foxhound\profiles\<hash>, then prints the
+    /// same line (docs/title-profile-format.md).
     TitleProfile {
         #[command(subcommand)]
         action: ProfileAction,
@@ -193,12 +200,26 @@ enum Command {
     GetD3d12,
     /// The shader translations of other builds in the cache folder: listed with
     /// their size, and with --delete removed. This build's, the pipelines, the
-    /// patched images and the data folder (saves) are never touched.
+    /// patched images and the data folder (saves) are never touched. With
+    /// --start-over, what the preparation made instead, so that it is done again.
     #[cfg(windows)]
     Caches {
         /// Remove them (without it, only list them).
         #[arg(long)]
         delete: bool,
+        /// Also the folders of the builds before 0.8.3 (0.8.2 and earlier still read them: such
+        /// a build started again translates everything again).
+        #[arg(long)]
+        older: bool,
+        /// This build's translated shaders and the pipelines made from the record of the title's
+        /// pipelines (the host library, which were made and which failed): the next preparation
+        /// translates and makes them all again. The record is kept.
+        #[arg(long, conflicts_with = "older")]
+        start_over: bool,
+        /// With --start-over: also the record, every build's translated shaders and the patched
+        /// images. The next start is a first start.
+        #[arg(long, requires = "start_over")]
+        everything: bool,
     },
     /// Check NVIDIA Streamline, DLSS and DLSS Frame Generation on this PC
     /// without the title (`VICTORY_STREAMLINE_DIR`, `VICTORY_DLSS_MODE`,
@@ -314,7 +335,7 @@ fn main() -> Result<()> {
         #[cfg(windows)]
         Command::GetD3d12 => agility::get_d3d12(),
         #[cfg(windows)]
-        Command::Caches { delete } => caches::run(delete),
+        Command::Caches { delete, older, start_over, everything } => caches::run(delete, older, start_over, everything),
         #[cfg(windows)]
         Command::UpscalerCheck { output, device, present } => {
             let size = output

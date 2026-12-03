@@ -858,7 +858,7 @@ impl Module {
             // (RDNA4) crashes making the pipeline of some compute programs when one
             // `getDimensions` serves the uses of another below it. After VIctory-Belobug-AMD
             // 2b88c2e8 (eikkapine); other hosts merge them as before, so their translations stay.
-            Op::Call(f, _) if crate::emit::lower::host_is_amd() && self.funcs[*f as usize].name == "dx.op.getDimensions" => {
+            Op::Call(f, _) if crate::emit::lower::amd_dims_apart() && self.funcs[*f as usize].name == "dx.op.getDimensions" => {
                 return None;
             }
             Op::Call(f, args) => Key::Call(*f, args.clone()),

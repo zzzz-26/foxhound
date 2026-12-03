@@ -126,6 +126,7 @@ pub(crate) fn present(swap_chain: &IDXGISwapChain3, tearing: &mut bool, presenti
     // SAFETY: our swap chain; its back buffer's copy is on the queue.
     unsafe {
         let shown = swap_chain.Present(0, if *tearing { DXGI_PRESENT_ALLOW_TEARING } else { DXGI_PRESENT(0) });
+        answered(shown.0 as u32);
         if shown.is_err() && *tearing {
             // Refused (full screen, say): at the next refresh from here on.
             tracing::warn!(error = ?shown, "a present shown at once was refused: frames wait for the refresh from here on");
@@ -146,6 +147,31 @@ pub(crate) fn present(swap_chain: &IDXGISwapChain3, tearing: &mut bool, presenti
     }
     crate::streamline::present_returned(called);
     crate::streamline::present_ends(presenting);
+}
+
+/// What Present answered, said when it changes (the first 64 times): its status codes are
+/// success codes and were never seen, `0x087a0001` (DXGI_STATUS_OCCLUDED: the window is
+/// covered or minimized, nothing is shown) among them. A picture that stops while the sound
+/// goes on is told by it.
+fn answered(code: u32) {
+    use std::sync::atomic::{AtomicU32, AtomicU64};
+    static LAST: AtomicU32 = AtomicU32::new(0);
+    static SAID: AtomicU64 = AtomicU64::new(0);
+    let was = LAST.swap(code, Ordering::Relaxed);
+    if was == code || SAID.fetch_add(1, Ordering::Relaxed) >= 64 {
+        return;
+    }
+    let name = match code {
+        0 => "S_OK",
+        0x087a_0001 => "DXGI_STATUS_OCCLUDED",
+        0x087a_0007 => "DXGI_STATUS_MODE_CHANGED",
+        0x087a_0008 => "DXGI_STATUS_MODE_CHANGE_IN_PROGRESS",
+        0x887a_0005 => "DXGI_ERROR_DEVICE_REMOVED",
+        0x887a_0007 => "DXGI_ERROR_DEVICE_RESET",
+        0x887a_0001 => "DXGI_ERROR_INVALID_CALL",
+        _ => "another code",
+    };
+    tracing::info!(code = format_args!("{code:#010x}"), was = format_args!("{was:#010x}"), name, frame = crate::frame::current(), "Present's answer changed");
 }
 
 #[cfg(test)]

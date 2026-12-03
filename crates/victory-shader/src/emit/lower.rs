@@ -1658,14 +1658,31 @@ fn own_bits_on() -> bool {
 /// it writes for the console's own hardware, and whether atomic subtractions
 /// are loops ([`super::atomic_sub_loops`]: the host's vendor decides it,
 /// `VICTORY_ATOMIC_SUB_LOOP` overrides it).
-pub fn host_settings() -> [u32; 5] {
+pub fn host_settings() -> [u32; 6] {
     [
         host_max_wave(),
         super::shader::view_heap_limit(),
         super::shader::raw_views(),
         host_rdna(),
         u32::from(super::atomic_sub_loops()),
+        host_hw_rt(),
     ]
+}
+
+/// What the host decided about hardware ray tracing ([`set_host_hw_rt`]): 0 not told (a tool
+/// with no device: the switches alone decide), 1 off (asked for, but the card cannot), 2 on.
+static HOST_HW_RT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Tells the translator whether the host runs hardware ray tracing (asked for and the card has
+/// the tier): programs lift their queries to it only then. Part of the cache key through
+/// [`host_settings`].
+pub fn set_host_hw_rt(on: bool) {
+    HOST_HW_RT.store(if on { 2 } else { 1 }, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// [`HOST_HW_RT`].
+pub(in crate::emit) fn host_hw_rt() -> u32 {
+    HOST_HW_RT.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 static HOST_RDNA: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -1690,11 +1707,28 @@ thread_local! {
     pub(super) static TEST_RDNA: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
 }
 
-/// The bits of [`super::rdna`] that count on this host.
-/// Whether the host's shaders run on AMD hardware ([`HOST_RDNA`]): the optimizer keeps
-/// size queries apart there (`bitcode::opt`). Part of the cache key through [`host_settings`].
+/// Whether the host's shaders run on AMD hardware ([`HOST_RDNA`]). Part of the cache key through
+/// [`host_settings`].
 pub(in crate::emit) fn host_is_amd() -> bool {
     HOST_RDNA.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// On an AMD host, whether the optimizer keeps each size query apart (`bitcode::opt`): AMD's
+/// compiler (RDNA4) crashed making some pipelines with one serving another's uses. On unless
+/// `VICTORY_AMD_DIMS_APART=0` (merged as on other hosts); tested on no AMD card. Part of the
+/// translation: the shader cache keys on it.
+pub(in crate::emit) fn amd_dims_apart() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    host_is_amd() && *ON.get_or_init(|| std::env::var_os("VICTORY_AMD_DIMS_APART").is_none_or(|v| v != "0"))
+}
+
+/// On an AMD host, whether a bit count or bit reversal of a constant is folded by the translator
+/// ([`Lower::bits`]): AMD's compiler (RDNA4) folded a reversal of a constant's bit count wrongly.
+/// On unless `VICTORY_AMD_FOLD_BITS=0` (emitted as on other hosts); tested on no AMD card. Part of
+/// the translation: the shader cache keys on it.
+pub(in crate::emit) fn amd_fold_bits() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    host_is_amd() && *ON.get_or_init(|| std::env::var_os("VICTORY_AMD_FOLD_BITS").is_none_or(|v| v != "0"))
 }
 
 /// Whether the host's shaders run on NVIDIA hardware ([`set_host_nvidia`]): atomic subtractions
@@ -1704,6 +1738,7 @@ pub(in crate::emit) fn host_is_nvidia() -> bool {
     HOST_NVIDIA.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// The bits of [`super::rdna`] that count on this host.
 pub(super) fn host_rdna() -> u32 {
     #[cfg(test)]
     if let Some(bits) = TEST_RDNA.get() {
@@ -4817,7 +4852,7 @@ impl<'a> Lower<'a> {
     /// hosts emit it as before, so their translations stay. After xcl e5aa419b3 (Diskuss;
     /// GPL-3.0-or-later).
     fn bits(&mut self, c: usize, code: u32, a: V) -> V {
-        if host_is_amd() && let Some(x) = self.s.m.int_value(a) {
+        if amd_fold_bits() && let Some(x) = self.s.m.int_value(a) {
             let x = x as u32;
             return self.s.m.i32(if code == 30 { x.reverse_bits() } else { x.count_ones() });
         }
@@ -12448,8 +12483,11 @@ impl<'a> Lower<'a> {
                 .iter()
                 .find(|i| i.row == attribute.row && i.fp16)
                 .map(|i| {
+                    // The console's whole signature, as `packed_half`'s layout below: with a
+                    // linked mesh stage `s.inputs` is pruned to what that stage writes, and
+                    // partners found in it could disagree with the layout.
                     let packs = if i.pack2 {
-                        input_packs(&self.x.native.io, &self.s.inputs)
+                        input_packs(&self.x.native.io, &self.x.inputs)
                     } else {
                         Vec::new()
                     };
@@ -13824,6 +13862,9 @@ impl<'a> Lower<'a> {
         if let Some(x) = extra {
             off = self.s.m.bin(c, Bin::Add, off, x);
         }
+        // The offset so far: with no vector offset and no constant one, the scalar register's and
+        // the built base's alone (a full-width typed store's guard below).
+        let base_only = off;
         // A buffer the program picks from the view heap by an index it
         // computes: no used-resource entry gives its stride, the host's
         // table by heap slot does; the access becomes a raw one at the
@@ -14098,9 +14139,32 @@ impl<'a> Lower<'a> {
                 return self
                     .partial_typed_buffer_store(site, src, u, h, element, &vals, count, guard);
             }
+            // A full-width typed store whose offset comes from a scalar register or the
+            // descriptor's built base alone: 0.8.2 translated it and left that offset out (another
+            // element was written where it was not 0), 0.8.3 refused the whole program. Translated
+            // again, and stored only where that offset is 0 at run time.
+            // (`VICTORY_TYPED_STORE_BASE=0`: refused, as in 0.8.3.)
+            static BASE_GUARD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            let base_guard = typed
+                && has_base_off
+                && !*offen
+                && *offset == 0
+                && self.root_address(src).is_none()
+                && *BASE_GUARD.get_or_init(|| std::env::var_os("VICTORY_TYPED_STORE_BASE").is_none_or(|v| v != "0"));
+            let guard = if base_guard {
+                super::note(|n| n.typed_stores_at_base += 1);
+                let zero = self.s.m.i32(0);
+                let at_start = self.s.m.cmp(c, pred::EQ, base_only, zero);
+                Some(match guard {
+                    Some(g) => self.s.m.bin(c, Bin::And, g, at_start),
+                    None => at_start,
+                })
+            } else {
+                guard
+            };
             let mut args = Vec::new();
             let (op, name) = if typed {
-                if *offen || *offset != 0 || has_base_off {
+                if *offen || *offset != 0 || (has_base_off && !base_guard) {
                     return Err("a typed buffer store at an offset");
                 }
                 args.push(self.handle(site, src, false, (10 | u, 0x409))?);
@@ -14763,12 +14827,23 @@ impl<'a> Lower<'a> {
         // pixel program's loops of 256 and 512 samples were cut to 128
         // (VIctory-NVIDIA #3844). A limit the switch names still wins.
         let own = self.trips.get(&to).copied().unwrap_or(0);
+        let cap = if self.s.pixel {
+            1 << 7
+        } else if self.s.mesh.is_some() || self.s.threads.is_none() {
+            1 << 8
+        } else {
+            1 << 12
+        };
         let limit = match super::loop_limit() {
-            LOOP_LIMIT if self.s.pixel => own.max(1 << 7),
-            LOOP_LIMIT if self.s.mesh.is_some() || self.s.threads.is_none() => own.max(1 << 8),
-            LOOP_LIMIT => own.max(1 << 12),
+            LOOP_LIMIT => own.max(cap),
             named => named,
         };
+        if super::loop_limit() == LOOP_LIMIT && own > cap {
+            super::note(|n| {
+                n.loops_raised += 1;
+                n.most_trips = n.most_trips.max(own);
+            });
+        }
         let limit = self.s.m.i32(limit);
         self.counters
             .get_mut(&to)
@@ -14793,9 +14868,15 @@ impl<'a> Lower<'a> {
     /// at a loop's unconditional back edge ([`Lower::abort_block`]), and in a walk over title
     /// memory a lane leaving a loop through its exit because of the limit (`exit`). Other
     /// programs are left as they are (no buffer is added for it). Not in pixel programs, whose
-    /// stopped lanes discard.
+    /// stopped lanes discard. `VICTORY_CUT_LANE_COUNT=0`: no program counts them (0.8.3 added the
+    /// count with no switch; an atomic at each such exit). Part of the translation: the shader
+    /// cache keys on it.
     fn count_cut_lanes(&mut self) -> bool {
         use super::shader::{FAULTS_CUT_LANES, SLOT_FAULTS};
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !*ON.get_or_init(|| std::env::var_os("VICTORY_CUT_LANE_COUNT").is_none_or(|v| v != "0")) {
+            return false;
+        }
         let blocks: Vec<usize> = self.abort.into_iter().chain(self.cut_exits.iter().copied()).collect();
         if blocks.is_empty() || self.s.pixel || !self.s.root_uavs.iter().any(|r| r.0 == SLOT_FAULTS) {
             return false;

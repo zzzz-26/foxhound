@@ -467,6 +467,15 @@ fn ml(ffx: &Ffx, device: *mut c_void) -> Option<(u64, u64)> {
     })
 }
 
+/// FidelityFX refused the FSR 4 swap chain the driver offered, and FSR 3 frame generation made one
+/// ([`swap_chain`]): the generator is FSR 3's too ([`ml_in_use`]).
+static ML_REFUSED: AtomicBool = AtomicBool::new(false);
+
+/// [`ml`], unless FSR 4's swap chain was refused and FSR 3's runs.
+fn ml_in_use(ffx: &Ffx, device: *mut c_void) -> Option<(u64, u64)> {
+    ml(ffx, device).filter(|_| !ML_REFUSED.load(Acquire))
+}
+
 /// Whether the title's upscalings are to be noted for us: the DLLs are in and
 /// DLSS Frame Generation does not have the presents.
 pub(crate) fn noting() -> bool {
@@ -526,20 +535,37 @@ pub(crate) fn swap_chain(
         device
     };
     let device = device.as_ref().map_or(std::ptr::null_mut(), |d| d.as_raw());
-    let ml = ml(ffx, device);
-    let mut proxy = OverrideVersion { header: Header::new(OVERRIDE_VERSION), id: ml.map_or(0, |(_, p)| p) };
-    for v in SWAPCHAIN_VERSIONS {
-        let mut version = Version { header: Header::new(CREATE_SWAPCHAIN_VERSION_DX12), version: v };
-        create.header.next = (&raw mut version).cast();
-        if ml.is_some() {
-            proxy.header.next = (&raw mut version).cast();
-            create.header.next = (&raw mut proxy).cast();
+    let ml = ml_in_use(ffx, device);
+    // FSR 4's swap chain where the driver offers it; refused, FSR 3's (a refusal left frame
+    // generation off for the session; `VICTORY_FSR_FRAMEGEN_VERSION=3` asks for FSR 3 from the
+    // start).
+    let tries: &[Option<u64>] = if let Some((_, p)) = ml { &[Some(p), None] } else { &[None] };
+    for &proxy_id in tries {
+        let mut proxy = OverrideVersion { header: Header::new(OVERRIDE_VERSION), id: proxy_id.unwrap_or(0) };
+        for v in SWAPCHAIN_VERSIONS {
+            let mut version = Version { header: Header::new(CREATE_SWAPCHAIN_VERSION_DX12), version: v };
+            create.header.next = (&raw mut version).cast();
+            if proxy_id.is_some() {
+                proxy.header.next = (&raw mut version).cast();
+                create.header.next = (&raw mut proxy).cast();
+            }
+            // SAFETY: filled descriptions that live through the call.
+            code = unsafe { (ffx.create)(&mut *context, (&raw mut create).cast(), std::ptr::null()) };
+            api = v;
+            if code != ERROR_PARAMETER {
+                break;
+            }
         }
-        // SAFETY: filled descriptions that live through the call.
-        code = unsafe { (ffx.create)(&mut *context, (&raw mut create).cast(), std::ptr::null()) };
-        api = v;
-        if code != ERROR_PARAMETER {
+        if code == OK && !made.is_null() {
             break;
+        }
+        if proxy_id.is_some() {
+            tracing::warn!(code, "FSR frame generation: FidelityFX refused the FSR 4 swap chain; trying FSR 3 frame generation");
+            ML_REFUSED.store(true, Release);
+            // SAFETY: the slot `create` points at, which FidelityFX writes; left empty for the
+            // next try.
+            unsafe { create.swap_chain.write(std::ptr::null_mut()) };
+            context = Box::new(std::ptr::null_mut());
         }
     }
     if code != OK || made.is_null() {
@@ -853,7 +879,7 @@ fn create_context(
     version.header.next = first_after_version;
     create.header.next = (&raw mut version).cast();
     let mut generator = OverrideVersion { header: Header::new(OVERRIDE_VERSION), id: 0 };
-    if let Some((g, _)) = ml(ffx, device.as_raw()) {
+    if let Some((g, _)) = ml_in_use(ffx, device.as_raw()) {
         generator.id = g;
         generator.header.next = (&raw mut version).cast();
         create.header.next = (&raw mut generator).cast();

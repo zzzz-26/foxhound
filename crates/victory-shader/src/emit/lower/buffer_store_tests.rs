@@ -106,6 +106,38 @@ fn typed_buffer_store_refuses_nonzero_soffset() {
     ));
 }
 
+/// A full-width typed store at a scalar offset translates again (0.8.2 did, leaving the offset
+/// out; 0.8.3 refused the program), stored only where that offset is 0, and is noted for the log.
+#[test]
+fn full_width_typed_store_at_soffset_is_guarded_not_refused() {
+    let _ = crate::emit::take_notes();
+    let words = [
+        0xBE84_0300, // s_mov_b32 s4, s0
+        0xBE85_0380, // s_mov_b32 s5, 0
+        0xF408_0202,
+        0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], 0x0
+        0x7E02_02F2, // v_mov_b32 v1, 1.0
+        0x7E04_02F0, // v_mov_b32 v2, 0.5
+        0x7E06_0280, // v_mov_b32 v3, 0
+        0x7E08_0280, // v_mov_b32 v4, 0
+        0xBF8C_C07F, // s_waitcnt lgkmcnt(0)
+        0xE000_2000 | (0x007 << 18),
+        0x8402_0100, // buffer_store_format_xyzw v[1:4], v0, s[8:11], 4 idxen
+        S_ENDPGM,
+    ];
+    let emitted = lower_with(&words, table_uav_layout(), table_uav_used(0))
+        .unwrap_or_else(|e| panic!("full-width typed store at soffset: {e}"));
+    assert!(!emitted.dxil.is_empty());
+    assert_eq!(crate::emit::take_notes().typed_stores_at_base, 1);
+    #[cfg(windows)]
+    if let Ok(mut v) = crate::emit::validator::Validator::load(
+        crate::emit::validator::Validator::default_path().as_deref(),
+    ) {
+        v.validate(&mut emitted.dxil.clone())
+            .unwrap_or_else(|e| panic!("full-width typed store at soffset invalid DXIL: {e}"));
+    }
+}
+
 #[test]
 fn straddling_half_and_soffset_structured_stores_lower_and_validate() {
     let layout = table_uav_layout();

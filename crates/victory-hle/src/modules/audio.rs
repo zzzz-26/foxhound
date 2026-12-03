@@ -683,29 +683,31 @@ fn dump_input(index: u32, context: Context) {
 }
 
 /// The decoding thread's priority (`VICTORY_XMA_PRIORITY`, a thread priority
-/// from -2 to 2; 2, highest, unless set; `none`: left as it is, normal, as
-/// before).
+/// from -2 to 2; `none`: left as it is, normal, as in 0.8.2). Unset: the
+/// layer's helpers' priority (`VICTORY_HELPER_PRIORITY`, else 1, above
+/// normal). 0.8.3 raised it to 2, the highest, on a guess (#350's cause was
+/// not shown).
 ///
 /// Why: a ring of output blocks lasts tens of milliseconds, and the thread
 /// that fills it ran at normal priority, below the layer's own helpers (above
 /// normal, `VICTORY_HELPER_PRIORITY=1` in the launcher), which spin while a
 /// submission is prepared. On a CPU the frame keeps busy (10 to 20 fps on six
 /// cores, #350) a ring could run dry before the decoder had its turn: the
-/// sound crackled in play and not in a menu. The work is small (a pass of
-/// every voice takes well under a millisecond), so above the helpers it takes
-/// little from them.
+/// sound crackled in play and not in a menu. Level with the helpers it is not
+/// below them; `VICTORY_XMA_PRIORITY=2` puts it above them.
 fn decoder_priority() {
     let asked = std::env::var("VICTORY_XMA_PRIORITY").ok();
+    let helpers = || std::env::var("VICTORY_HELPER_PRIORITY").ok().and_then(|v| v.trim().parse::<i32>().ok()).map_or(1, |p| p.clamp(-2, 2));
     let priority = match asked.as_deref().map(str::trim) {
         Some("none") => return,
         Some(v) => v.parse::<i32>().map_or(2, |p| p.clamp(-2, 2)),
-        None => 2,
+        None => helpers(),
     };
     // SAFETY: this thread's own handle.
     let set = unsafe {
         windows_sys::Win32::System::Threading::SetThreadPriority(windows_sys::Win32::System::Threading::GetCurrentThread(), priority)
     } != 0;
-    tracing::info!(priority, set, "the audio decoding thread's priority (VICTORY_XMA_PRIORITY; none: normal, as before)");
+    tracing::info!(priority, set, "the audio decoding thread's priority (VICTORY_XMA_PRIORITY; unset: the helpers'; none: normal)");
 }
 
 /// Starts the decoding thread on the first enabled voice, and has it fill

@@ -33,18 +33,21 @@ use crate::resource::BvhNodes;
 
 /// Whether the shadow-ray programs' node tests answer from the hardware query
 /// (`VICTORY_HW_RT=1` with `VICTORY_HW_RT_LIFT=shadows`; off): the virtual
-/// one-node walk ([`Lower::lift_query`]). Part of the translation: the shader
-/// cache keys on both.
+/// one-node walk ([`Lower::lift_query`]). Not where the host found the card without the
+/// ray-tracing tier and turned its route off ([`super::set_host_hw_rt`]): a lifted query
+/// there made pipelines the card refuses. Part of the translation: the shader cache keys on both
+/// switches and on the host's decision.
 fn lift_shadows() -> bool {
     #[cfg(test)]
     if let Some(on) = LIFT_TEST.get() {
         return on;
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
+    let asked = *ON.get_or_init(|| {
         std::env::var_os("VICTORY_HW_RT").is_some_and(|v| v == "1")
             && std::env::var("VICTORY_HW_RT_LIFT").is_ok_and(|v| v.trim() == "shadows")
-    })
+    });
+    asked && super::host_hw_rt() != 1
 }
 
 #[cfg(test)]
@@ -258,6 +261,8 @@ impl<'a> Lower<'a> {
         };
         let c = self.cur;
         if OCCLUSION.get() {
+            // (Said in the host's log, with its switch: 0.8.3 gave no sign of it.)
+            crate::emit::note(|n| n.shadow_rays_occluded = true);
             // Shadow rays without structures: occluded, as the title's own structures would have
             // them in shade. A box enters one child, a triangle that every triangle test hits just
             // short of the ray's end; instances and procedural nodes are missed. Nothing is read.

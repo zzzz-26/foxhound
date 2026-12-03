@@ -342,8 +342,12 @@ struct BakeSync {
 /// (shared by every permutation, catching pixel shaders the profile does not
 /// list). Without a profile, none.
 fn bake_shader(shader: &crate::pipeline::Shader) -> bool {
+    // A pixel program a draw of a bake's shape used (`Shader::mark_bake`), named or not.
+    if shader.shape_bake() {
+        return true;
+    }
     static ANY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if !*ANY.get_or_init(|| crate::title::has("bake", "bake uploads")) {
+    if !*ANY.get_or_init(|| crate::title::has_any(&["bake", "bake_geometry"], "bake uploads")) {
         return false;
     }
     let h = shader.hash.as_str();
@@ -3041,7 +3045,7 @@ impl State {
                 #[cfg(feature = "diagnostics")]
                 crate::host::wide_write(a, len, pipeline);
                 crate::host::hash_producer(len, true);
-                s.gpu_writes(list, a, len);
+                s.shader_writes(list, a, len);
             }
         };
         if !crate::pipeline::host::bounded_root_srvs() {
@@ -3426,13 +3430,20 @@ impl State {
         if p.stages.iter().any(|s| bake_shader(&s.shader)) {
             return true;
         }
-        self.depth == 0
+        let shape = self.depth == 0
             && self.targets.len() >= 4
             && self
                 .targets
                 .first()
                 .and_then(|&t| crate::resource::texture_kind(t as This))
-                .is_some_and(|(w, h, _)| w >= 512 && w == u64::from(h))
+                .is_some_and(|(w, h, _)| w >= 512 && w == u64::from(h));
+        // Its pixel program is marked: binds of it are then known as a bake's before any
+        // draw (`bake_pipeline`), and its later pipelines start at creation (without a
+        // profile no bake was known so).
+        if shape && let Some(ps) = p.stages.iter().find(|s| s.shader.stage == "pixel") {
+            ps.shader.mark_bake();
+        }
+        shape
     }
 
     /// The title slots a draw of the title's bake can pick textures from.
@@ -4152,9 +4163,14 @@ impl State {
         // records the frame, and making and staging 192 MB of textures took
         // 1.6-2.2 s of each of the world's first twenty frames (run 20).
         // The rest waits for the next frames, as it does past the bytes.
+        // `VICTORY_TEXTURE_STAGE_MS`, 16 by default: the value the launcher
+        // and the play script set in 0.8.2 (0.8.3's launcher set 24); the
+        // engine holds it now, so every start gets it.
         static SPAN_MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
         let span = std::time::Duration::from_millis(*SPAN_MS.get_or_init(|| {
-            std::env::var("VICTORY_TEXTURE_STAGE_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(250)
+            let ms = std::env::var("VICTORY_TEXTURE_STAGE_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(16);
+            tracing::info!("texture passes stop after {ms} ms a frame (VICTORY_TEXTURE_STAGE_MS; 0.8.2's 16 by default)");
+            ms
         }));
         // A backlog (a scene's first minutes: 22,000 slots due, 2-3 minutes of black
         // surfaces at 192 MB a frame) gets three times the bytes and the time until it
@@ -5056,10 +5072,24 @@ impl State {
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
         if let Some(role) = p.stages.first().and_then(|s| s.shader.ambient)
             && crate::ambient::on()
-            && self.ambient(list, p, role)
+            && crate::ambient::follows(role)
         {
-            self.host_pipeline = 0;
-            self.host_roots[1] = 0;
+            let ran = self.ambient(list, p, role);
+            self.after_miss_depth(role);
+            if ran {
+                self.host_pipeline = 0;
+                self.host_roots[1] = 0;
+            }
+        }
+    }
+
+    /// After the stand-in for reflections (`Role::Miss`): it may have put the depth-stencil target
+    /// in a read state to read the picture's depth (`ambient`'s `frame_depth`), which the state
+    /// kept for the target did not know, so the next draw wrote depth in that read state. The next
+    /// draw now moves the target back.
+    fn after_miss_depth(&mut self, role: crate::ambient::Role) {
+        if role == crate::ambient::Role::Miss {
+            self.last_depth_state = 0;
         }
     }
 
@@ -6266,10 +6296,16 @@ impl State {
     /// 3840x2160 canvas; for that draw the viewport is the canvas, so that
     /// the projection lands on the output target. The scissor and target
     /// stay at the output size. From DexNom's fork
-    /// (`State::native_frontend_viewport`, GPL-3.0-or-later).
+    /// (`State::native_frontend_viewport`, GPL-3.0-or-later). Not while the
+    /// interface keeps its 4K canvas (`VICTORY_INTERFACE_CANVAS=1`, set by the
+    /// runner when it patches the image for it): the program then lays its
+    /// interface out on the canvas and scales it to the output itself, and a
+    /// 4K viewport here would draw the composite past the output's scissor.
     fn native_frontend_viewport(&self) -> Option<D3D12_VIEWPORT> {
         static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if !*ENABLED.get_or_init(|| std::env::var("VICTORY_NATIVE_1440P").as_deref() == Ok("1"))
+        if !*ENABLED.get_or_init(|| {
+            std::env::var("VICTORY_NATIVE_1440P").as_deref() == Ok("1") && std::env::var("VICTORY_INTERFACE_CANVAS").as_deref() != Ok("1")
+        })
             || self.depth != 0
         {
             return None;
@@ -6842,7 +6878,9 @@ impl State {
             && crate::ambient::on()
         {
             unsettle_indirect(list);
-            if self.ambient(list, p, role) {
+            let ran = self.ambient(list, p, role);
+            self.after_miss_depth(role);
+            if ran {
                 self.host_pipeline = 0;
                 self.host_roots[1] = 0;
             }
@@ -7197,7 +7235,7 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
                 #[cfg(feature = "diagnostics")]
                 crate::host::wide_write(address, len, 0);
                 crate::host::hash_producer(len, false);
-                shadow.gpu_writes(list, address, len);
+                shadow.shader_writes(list, address, len);
             } else {
                 #[cfg(feature = "diagnostics")]
                 {

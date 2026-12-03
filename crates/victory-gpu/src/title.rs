@@ -63,6 +63,14 @@ pub(crate) fn hashes(role: &str) -> &'static [String] {
     table().get(role).map_or(&[], |r| r.hashes.as_slice())
 }
 
+/// Whether every shader the profile names by hash for `role` is among
+/// those `holds` says yes to. A role with no hashes (none, or names only)
+/// holds for nothing: an empty list matches no pipeline, never every one.
+pub(crate) fn all_held(role: &str, holds: impl Fn(&str) -> bool) -> bool {
+    let hashes = hashes(role);
+    !hashes.is_empty() && hashes.iter().all(|h| holds(h))
+}
+
 /// The name the profile gives for `role` (the first, if it gives several).
 pub(crate) fn name(role: &str) -> Option<crate::ambient::Name> {
     table().get(role).and_then(|r| r.names.first().copied())
@@ -81,9 +89,25 @@ pub(crate) fn without(feature: &'static str) {
 /// Whether the profile names any shader for `role`; if not, says once (from
 /// the caller's `OnceLock`) that `feature` is off.
 pub(crate) fn has(role: &str, feature: &'static str) -> bool {
-    let any = table().get(role).is_some_and(|r| !r.ids.is_empty() || !r.names.is_empty());
+    has_any(&[role], feature)
+}
+
+/// Whether the profile names any shader for one of `roles`; if not, says
+/// once (from the caller's `OnceLock`) that `feature` is off.
+pub(crate) fn has_any(roles: &[&str], feature: &'static str) -> bool {
+    let any = roles.iter().any(|role| table().get(*role).is_some_and(|r| !r.ids.is_empty() || !r.names.is_empty()));
     if !any {
         without(feature);
     }
     any
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn without_a_profile_a_role_holds_for_no_pipeline() {
+        // (No profile is installed in this crate's tests.)
+        assert!(!super::all_held("interface_composite", |_| true));
+        assert!(!super::plays("0123456789abcdef", "bake"));
+    }
 }

@@ -125,15 +125,177 @@ fn title_names() -> &'static Names {
             miss: crate::title::name("ambient.miss"),
         };
         if names.resolve.is_none() && names.radiance.is_none() && names.air.is_none() && names.miss.is_none() {
-            crate::title::without("the stand-in for indirect light and reflections");
+            if shape_on() {
+                tracing::info!(
+                    profile = victory_profile::get().is_some(),
+                    "the stand-in for indirect light: the title profile names none of its programs; they are looked for by the places their tables bind (VICTORY_AMBIENT_SHAPE=1; the reflections' stand-in stays off)"
+                );
+            } else {
+                crate::title::without("the stand-in for indirect light and reflections");
+            }
         }
         names
     })
 }
 
-/// The program's part in this, by its name in the container.
+/// The program's part in this, by its name in the container; without the
+/// profile's names, by the places its tables bind ([`shape_role`]).
 pub(crate) fn role(container: &[u8]) -> Option<Role> {
-    role_in(container, title_names())
+    let role = find_role(container);
+    if role.is_some() {
+        FOUND_ANY.store(true, AtomicOrdering::Relaxed);
+    } else {
+        none_found();
+    }
+    role
+}
+
+/// Whether any program has been given a part ([`role`]).
+static FOUND_ANY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// With a stand-in asked for (`VICTORY_AMBIENT`, `VICTORY_AMBIENT_SPECULAR`): a warning, once,
+/// when some 1,800 frames have gone by (half a minute at 60) and no program has been found for
+/// it, by the profile's names or by the places it binds: the stand-in then does nothing, and
+/// rooms stay dark where no lamp reaches (0.8.3 said nothing).
+fn none_found() {
+    static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if FOUND_ANY.load(AtomicOrdering::Relaxed) || SAID.load(AtomicOrdering::Relaxed) || crate::frame::current() < 1800 {
+        return;
+    }
+    if on() && !SAID.swap(true, AtomicOrdering::Relaxed) {
+        tracing::warn!(
+            profile = victory_profile::get().is_some(),
+            by_shape = shape_on(),
+            "the indirect light's stand-in is asked for but no program of the title has been found for it (by the profile's names or the places its tables bind): it does nothing"
+        );
+    }
+}
+
+fn find_role(container: &[u8]) -> Option<Role> {
+    let names = title_names();
+    let named = names.resolve.is_some() || names.radiance.is_some() || names.air.is_some() || names.miss.is_some();
+    if named {
+        let role = role_in(container, names);
+        if shape_on() {
+            compare_shape(container, role);
+        }
+        return role;
+    }
+    if !shape_on() {
+        return None;
+    }
+    let role = shape_role(container)?;
+    let mut found = BY_SHAPE.lock().unwrap_or_else(|e| e.into_inner());
+    let at = role as usize;
+    let key = *blake3::hash(container).as_bytes();
+    if !found[at].contains(&key) {
+        found[at].push(key);
+        let n = found[at].len();
+        if n <= 4 || n.is_power_of_two() {
+            tracing::info!(
+                ?role,
+                programs = n,
+                followed = n == 1 || !weak(role),
+                "indirect light's stand-in: a program found by the places its tables bind (no title profile names them)"
+            );
+        }
+    }
+    Some(role)
+}
+
+/// Whether the stand-in follows `role` now: always by the profile's names; by
+/// binding shape, the resolve always (its hook checks a 32-bit 2D image and a
+/// depth of its size before it records), the radiance and the air only while
+/// one program alone has their shape (one bound place each: with two, either
+/// could be another of the title's passes, and the estimate would be made of
+/// the wrong light).
+pub(crate) fn follows(role: Role) -> bool {
+    let names = title_names();
+    if names.resolve.is_some() || names.radiance.is_some() || names.air.is_some() || names.miss.is_some() {
+        return true;
+    }
+    !weak(role) || BY_SHAPE.lock().unwrap_or_else(|e| e.into_inner())[role as usize].len() <= 1
+}
+
+/// A role whose shape is one bound place.
+fn weak(role: Role) -> bool {
+    matches!(role, Role::Radiance | Role::Air)
+}
+
+/// The programs found by shape, by role ([`Role`] as an index): their
+/// containers' hashes.
+static BY_SHAPE: Mutex<[Vec<[u8; 32]>; 4]> = Mutex::new([Vec::new(), Vec::new(), Vec::new(), Vec::new()]);
+
+/// Whether programs are looked for by the places their tables bind
+/// (`VICTORY_AMBIENT_SHAPE=1`; off by default, so the stand-in needs the
+/// profile). Off since a run with the profile compared the rule with the
+/// profile's names: it gave the radiance and air parts to programs the
+/// profile does not name in every one of 48 checks, and found none of the
+/// named ones.
+fn shape_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_AMBIENT_SHAPE").is_some_and(|v| v == "1"))
+}
+
+/// A compute program's part by the places its tables bind, those the hooks
+/// read ([`LIGHT`], [`DEPTH`], [`RADIANCE`], [`AIR`]): an unordered view at
+/// [`LIGHT`] and a shader view at [`DEPTH`] is the resolve; one at
+/// [`RADIANCE`] and none at [`AIR`] the radiance; one at [`AIR`] and none at
+/// [`RADIANCE`] the air. The miss programs are not looked for so: their
+/// variants bind the rays' image at other places. A rule that names no title,
+/// standing in where the title profile names no programs (without a profile
+/// rooms were left black).
+fn shape_role(container: &[u8]) -> Option<Role> {
+    use victory_shader::{Container, FourCC};
+    let c = Container::parse(container).ok()?;
+    let programs = victory_shader::native_programs(c.part(FourCC::DXIL)?.data).ok()?;
+    let [p] = programs.as_slice() else { return None };
+    shape_of(p)
+}
+
+/// [`shape_role`] for one native program.
+fn shape_of(p: &victory_shader::NativeProgram) -> Option<Role> {
+    use victory_shader::{HwStage, ResourceType, RootType};
+    if p.stage != HwStage::Cs {
+        return None;
+    }
+    let has = |kind: ResourceType, (slot, offset): (u8, u32)| {
+        p.used.iter().any(|u| u.kind == kind && u.root == RootType::Table && (u.slot, u.table_offset_dwords) == (slot, offset))
+    };
+    let (light, depth) = (has(ResourceType::Uav, LIGHT), has(ResourceType::Srv, DEPTH));
+    let (radiance, air) = (has(ResourceType::Uav, RADIANCE), has(ResourceType::Uav, AIR));
+    if light && depth {
+        Some(Role::Resolve)
+    } else if radiance && !air && !light {
+        Some(Role::Radiance)
+    } else if air && !radiance && !light {
+        Some(Role::Air)
+    } else {
+        None
+    }
+}
+
+/// With the profile's names: whether the shape rule finds the same, said for
+/// the first programs either finds (a run with the profile tells how far the
+/// rule can be trusted without one).
+fn compare_shape(container: &[u8], named: Option<Role>) {
+    static SAID: AtomicU64 = AtomicU64::new(0);
+    if SAID.load(AtomicOrdering::Relaxed) >= 48 {
+        return;
+    }
+    let shaped = shape_role(container);
+    if named.is_none() && shaped.is_none() {
+        return;
+    }
+    let n = SAID.fetch_add(1, AtomicOrdering::Relaxed);
+    if n < 48 {
+        tracing::info!(
+            ?named,
+            ?shaped,
+            agree = named == shaped,
+            "indirect light's stand-in: the profile's name and the places the program binds (a check of the rule used without a profile)"
+        );
+    }
 }
 
 fn role_in(container: &[u8], names: &Names) -> Option<Role> {
@@ -273,14 +435,15 @@ fn air() -> f32 {
 }
 
 /// Which colours of what the probes' memory held are taken as garbage and dropped
-/// (`VICTORY_AMBIENT_FILTER`): 0 none; 1 magenta and deep blue, as before; 2 (unset) neon green
+/// (`VICTORY_AMBIENT_FILTER`): 0 none; 1 (unset) magenta and deep blue, as in 0.8.2; 2 neon green
 /// too. The green clause after VIctory-xmem 5a60834 (lobomfz; ported there from coastingVI by
-/// way of dfmbrollins/victory-linux-nvidia; GPL-3.0-or-later, as this).
+/// way of dfmbrollins/victory-linux-nvidia; GPL-3.0-or-later, as this). 0.8.3 made 2 the default
+/// with no comparison: probe light that is green on its own could be dropped with it.
 fn garbage() -> u32 {
     static SET: OnceLock<u32> = OnceLock::new();
     *SET.get_or_init(|| {
         let set = std::env::var("VICTORY_AMBIENT_FILTER").unwrap_or_default();
-        let kinds = set.trim().parse().ok().filter(|v: &u32| *v <= 2).unwrap_or(2);
+        let kinds = set.trim().parse().ok().filter(|v: &u32| *v <= 2).unwrap_or(1);
         tracing::info!(kinds, "probe colours taken as garbage: 0 none, 1 magenta and deep blue, 2 neon green too (VICTORY_AMBIENT_FILTER)");
         kinds
     })
@@ -304,17 +467,19 @@ fn shade() -> [f32; 2] {
 
 /// Bytes of the cells' buffer and of the points'.
 const CELLS: u64 = 64 * 36;
-const CELL_BYTES: u64 = (2 * CELLS + 1 + 25 * CELLS + 1) * 16;
+const CELL_BYTES: u64 = (2 * CELLS + 1 + 25 * CELLS + 2) * 16;
 const POINT_BYTES: u64 = 160 * 90 * 48;
-/// Bytes of the depth kept: a float a texel, up to 2560x1440 (a larger depth
-/// is not kept, and the reflections read the frame's own alone, as before).
-const DEPTH_BYTES: u64 = 2560 * 1440 * 4;
+/// Bytes of the depth kept: a float a texel, up to 3840x2160 (a larger depth is not kept, and the
+/// reflections read the frame's own alone, as before). 0.8.3 kept up to 2560x1440: renders of
+/// 3440x1440 and 4K went without it.
+const DEPTH_BYTES: u64 = 3840 * 2160 * 4;
 
 struct Pass {
     root: ID3D12RootSignature,
     keep: ID3D12PipelineState,
     mean: ID3D12PipelineState,
     place: ID3D12PipelineState,
+    distance: ID3D12PipelineState,
     gather: ID3D12PipelineState,
     raise: ID3D12PipelineState,
     air: ID3D12PipelineState,
@@ -352,6 +517,7 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
     let keep = pipeline("KEEP", s!("keep"))?;
     let mean = pipeline("KEEP", s!("mean"))?;
     let place = pipeline("PLACE", s!("place"))?;
+    let distance = pipeline("PLACE", s!("distance"))?;
     let gather = pipeline("GATHER", s!("gather"))?;
     let raise = pipeline("RAISE", s!("raise"))?;
     let air = pipeline("AIR", s!("clear_air"))?;
@@ -363,6 +529,7 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
         keep,
         mean,
         place,
+        distance,
         gather,
         raise,
         air,
@@ -407,9 +574,10 @@ const STATS_BYTES: u64 = 24;
 /// (a close view at a wall turned dark, grainy and blue, its figure black). The floor follows the
 /// room's slow mean while the view is three metres or more deep, down as well as up (a dark room,
 /// the night: a dark floor); closer, it keeps what it had until a view is open again, never under
-/// the slow mean. A view with too little depth to tell (under a quarter of 144 points: a close shot
-/// whose depth this pass does not see read as all sky, 50 m deep) keeps the floor and how close
-/// the view was. A cut straight from a bright place into a close view of a dark one keeps the
+/// the slow mean. How far the view is comes from the scene's depth in the resolve pass
+/// (`distance`; 0.8.3 read the keep pass's light image as depth, so a close view never read as
+/// close). A view with too little depth to tell (under a quarter of 144 points nearer than 50 m, or
+/// none measured yet) keeps the floor and how close the view was. A cut straight from a bright place into a close view of a dark one keeps the
 /// bright floor until the view opens.
 ///
 /// `VICTORY_AMBIENT_FLOOR=<share>,<least>`: in a close view the light is not under `least` either,
@@ -524,6 +692,15 @@ struct Said {
     last_frame: AtomicU64,
     /// Bit 0 opaque surfaces, 1 alpha, 2 water, 3 others.
     layers: AtomicU64,
+    /// Of the dispatches followed: those that read the depth kept, and those that did not because
+    /// the kept one is of another size (the last pair of sizes, as width << 32 | height), was kept
+    /// more than two frames before, or the depth kept is off (`VICTORY_AMBIENT_MISS_DEPTH=usual`).
+    kept: AtomicU64,
+    kept_size: AtomicU64,
+    kept_stale: AtomicU64,
+    kept_off: AtomicU64,
+    size_held: AtomicU64,
+    size_asked: AtomicU64,
 }
 
 static SAID_MISS: Said = Said {
@@ -533,6 +710,12 @@ static SAID_MISS: Said = Said {
     not_ready: AtomicU64::new(0),
     last_frame: AtomicU64::new(u64::MAX),
     layers: AtomicU64::new(0),
+    kept: AtomicU64::new(0),
+    kept_size: AtomicU64::new(0),
+    kept_stale: AtomicU64::new(0),
+    kept_off: AtomicU64::new(0),
+    size_held: AtomicU64::new(0),
+    size_asked: AtomicU64::new(0),
 };
 
 /// What came of a dispatch of the miss program, counted for the line.
@@ -664,7 +847,8 @@ pub(crate) fn note_miss(note: MissNote) {
         "a stand-in for reflections (VICTORY_AMBIENT_SPECULAR={share},{sky}) in the last {:.0} s: \
          {} frames, {} dispatches of the miss program followed (surfaces: {}), each by an estimate along \
          the reflected direction put in right after it (before the screen-space resolve); {} of layers it does not \
-         follow ({}) and {} before a frame's light was kept left as the title had them",
+         follow ({}) and {} before a frame's light was kept left as the title had them; the depth kept read by {} \
+         of those followed (not by {} where it is of another size: kept {}, asked {}; {} kept too long ago; {} with it off)",
         now.duration_since(since).as_secs_f32(),
         s.frames.swap(0, Relaxed),
         s.ran.swap(0, Relaxed),
@@ -672,7 +856,18 @@ pub(crate) fn note_miss(note: MissNote) {
         s.left.swap(0, Relaxed),
         if by_layer.is_empty() { "-".to_owned() } else { by_layer.join(", ") },
         s.not_ready.swap(0, Relaxed),
+        s.kept.swap(0, Relaxed),
+        s.kept_size.swap(0, Relaxed),
+        size_text(s.size_held.load(Relaxed)),
+        size_text(s.size_asked.load(Relaxed)),
+        s.kept_stale.swap(0, Relaxed),
+        s.kept_off.swap(0, Relaxed),
     );
+}
+
+/// A size word (width << 32 | height) as `<width>x<height>`; `-` for none.
+fn size_text(word: u64) -> String {
+    if word == 0 { "-".to_owned() } else { format!("{}x{}", word >> 32, word & 0xffff_ffff) }
 }
 
 /// By the title's program followed (resolve, radiance, air, miss): how often
@@ -776,10 +971,25 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     let size_word = u64::from(views.depth_size[0]) << 32 | u64::from(views.depth_size[1]);
     let frame = crate::frame::current();
     // The depth kept, if it is of this size and of this frame or the two before.
-    let kept = role == Role::Miss
-        && kept_depth()
-        && DEPTH_KEPT.load(Ordering::Relaxed) == size_word
-        && frame.wrapping_sub(DEPTH_KEPT_IN.load(Ordering::Relaxed)) <= 2;
+    let kept = role == Role::Miss && {
+        let said = &SAID_MISS;
+        let held = DEPTH_KEPT.load(Ordering::Relaxed);
+        if !kept_depth() {
+            said.kept_off.fetch_add(1, Ordering::Relaxed);
+            false
+        } else if held != size_word {
+            said.kept_size.fetch_add(1, Ordering::Relaxed);
+            said.size_held.store(held, Ordering::Relaxed);
+            said.size_asked.store(size_word, Ordering::Relaxed);
+            false
+        } else if frame.wrapping_sub(DEPTH_KEPT_IN.load(Ordering::Relaxed)) > 2 {
+            said.kept_stale.fetch_add(1, Ordering::Relaxed);
+            false
+        } else {
+            said.kept.fetch_add(1, Ordering::Relaxed);
+            true
+        }
+    };
     let [strength, radius] = shade();
     let floats = [level, constant, strength, radius, 0.1, 0.45];
     let mut words = [0u32; 16];
@@ -835,6 +1045,10 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
                 if constant == 0.0 {
                     run(&pass.place, 8, 9, 1);
                     run(&pass.gather, 20, 45, 1);
+                }
+                // How far the view is, from the scene's depth, for the floor's next `mean`.
+                if floor > 0.0 {
+                    run(&pass.distance, 1, 1, 1);
                 }
                 run(&pass.raise, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
                 if u64::from(views.depth_size[0]) * u64::from(views.depth_size[1]) * 4 <= DEPTH_BYTES {
@@ -898,6 +1112,45 @@ mod tests {
         assert_eq!(role(b"..CS_TestMiss_Extra_00000005_Wrapped.."), None);
         assert_eq!(role(b"..CS_Other_TestMiss_00000006_Wrapped.."), None);
         assert_eq!(role(b"..CS_TestMiss_0000000"), None);
+    }
+
+    /// Without the profile's names: a compute program's part by the places its
+    /// tables bind; a pixel program, or one with an ambiguous set, has none.
+    #[test]
+    fn roles_by_the_places_their_tables_bind() {
+        use victory_shader::native::{ComputeIo, StageIo};
+        use victory_shader::{HwStage, NativeProgram, ResourceType, RootType, UsedResource};
+        let program = |stage: HwStage, at: &[(ResourceType, (u8, u32))]| NativeProgram {
+            stage,
+            wave64: false,
+            vgprs: 4,
+            layout: Vec::new(),
+            used: at
+                .iter()
+                .map(|&(kind, (slot, offset))| UsedResource {
+                    kind,
+                    root: RootType::Table,
+                    table_offset_dwords: offset,
+                    lower_bound: 0,
+                    stride: 8,
+                    dwords: 8,
+                    user_data: 0,
+                    slot,
+                })
+                .collect(),
+            io: StageIo::Cs(ComputeIo { rsrc2: 0, threads: [8, 8, 1] }),
+            code: Vec::new(),
+        };
+        let (uav, srv) = (ResourceType::Uav, ResourceType::Srv);
+        let cs = HwStage::Cs;
+        assert_eq!(shape_of(&program(cs, &[(uav, LIGHT), (srv, DEPTH)])), Some(Role::Resolve));
+        assert_eq!(shape_of(&program(cs, &[(uav, LIGHT)])), None);
+        assert_eq!(shape_of(&program(cs, &[(srv, LIGHT), (srv, DEPTH)])), None);
+        assert_eq!(shape_of(&program(cs, &[(uav, RADIANCE), (srv, (0, 8))])), Some(Role::Radiance));
+        assert_eq!(shape_of(&program(cs, &[(uav, AIR)])), Some(Role::Air));
+        assert_eq!(shape_of(&program(cs, &[(uav, AIR), (uav, RADIANCE)])), None);
+        assert_eq!(shape_of(&program(cs, &[(uav, MISS_LIGHT), (srv, MISS_DEPTH)])), None);
+        assert_eq!(shape_of(&program(HwStage::Ps, &[(uav, LIGHT), (srv, DEPTH)])), None);
     }
 
     #[test]

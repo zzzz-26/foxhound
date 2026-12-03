@@ -296,10 +296,27 @@ impl Worker {
                 }
             }
             value += 1;
-            if let Err(e) = self.copy(&jobs, value) {
-                tracing::warn!(error = %e, "uploads ahead did not run");
+            // Once more if the batch did not run (its allocator is reset again); then its
+            // textures are the lists' to upload, and nothing is shown from them here.
+            let ran = match self.copy(&jobs, value) {
+                Ok(()) => true,
+                Err(first) => {
+                    value += 1;
+                    match self.copy(&jobs, value) {
+                        Ok(()) => true,
+                        Err(e) => {
+                            let n = FAILED.fetch_add(jobs.len() as u64, Relaxed) + jobs.len() as u64;
+                            tracing::warn!(error = %e, %first, textures = jobs.len(), failed = n, "uploads ahead did not run, twice: the lists upload these textures");
+                            false
+                        }
+                    }
+                }
+            };
+            if ran {
+                finish(jobs);
+            } else {
+                give_back(jobs);
             }
-            finish(jobs);
         }
     }
 
@@ -349,6 +366,36 @@ impl Job {
             unsafe { list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
         }
     }
+}
+
+/// Textures whose upload here did not run ([`give_back`]), since the start.
+static FAILED: AtomicU64 = AtomicU64::new(0);
+
+/// The jobs' copies did not run: their textures are not marked uploaded (0.8.3 marked
+/// them so, and their slots then showed textures nothing had filled), their staging
+/// stays to be uploaded, and they are the lists' from now on (`LISTED`: none is taken
+/// here again). What waited for them is let go uncalled: their slots keep what they
+/// show until a list's upload of them.
+fn give_back(jobs: Vec<Arc<Job>>) {
+    for job in &jobs {
+        job.staging.dirty.store(true, Relaxed);
+        job.copy.ahead.store(LISTED, Relaxed);
+        BYTES.fetch_sub(job.staging.read as u64, Relaxed);
+        // Emptied, not taken: a caller that found the job a moment ago and asks it
+        // afterwards ([`Job::then`]) must not be called at once as if it had run.
+        if let Some(waiting) = job.then.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            waiting.clear();
+        }
+    }
+    {
+        let mut way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
+        way.retain(|(serial, _)| !jobs.iter().any(|job| job.copy.serial == *serial));
+        IN_FLIGHT.store(way.len(), std::sync::atomic::Ordering::Release);
+        LANDED.notify_all();
+    }
+    let mut out = OUT.0.lock().unwrap_or_else(|e| e.into_inner());
+    *out = out.saturating_sub(jobs.len() as u64);
+    OUT.1.notify_all();
 }
 
 /// The jobs' copies have run.

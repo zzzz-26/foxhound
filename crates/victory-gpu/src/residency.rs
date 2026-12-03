@@ -361,7 +361,30 @@ pub(crate) fn physical_critical() -> bool {
     sample_commit(crate::host::coarse_ms());
     AVAILABLE_PHYSICAL.load(Ordering::Relaxed) < 256 << 20
 }
+
+/// What is left under the commit limit of the moment (`ullAvailPageFile`),
+/// and what the pagefiles may still grow by, at the last sample.
+static REAL_COMMIT: AtomicU64 = AtomicU64::new(u64::MAX);
+static COMMIT_GROWTH: AtomicU64 = AtomicU64::new(0);
 static RETRY_UPLOAD_AT: AtomicU64 = AtomicU64::new(0);
+
+/// The commit safeguards' floors are divided by this ([`floors_divisor`])
+/// while the pagefiles may still grow by 2 GiB or more.
+const GROWTH_GRADES: u64 = 2 * GIB;
+
+/// The commit safeguards ([`has_upload_reserve`], [`has_growth_reserve`],
+/// [`critical_commit`]) judge what is left under the commit limit of the
+/// moment, as in 0.8.2; what the pagefiles may still grow by only grades
+/// them: with 2 GiB of growth or more their floors are halved. In 0.8.3 the
+/// growth was added to what is left once 512 MiB or more was, so every floor
+/// acted only in the last 512 MiB and all tripped and cleared together
+/// (pressure entered at 343-509 MiB in six logs and cleared a second later,
+/// when Windows grew the pagefile). Counting no growth at all held texture
+/// prefetch to 16 MB a frame on a PC with 23 GB of RAM free (PR #277): the
+/// halved floors leave that PC its uploads above 768 MiB.
+fn floors_divisor(growth: u64) -> u64 {
+    if growth >= GROWTH_GRADES { 2 } else { 1 }
+}
 
 pub(crate) fn allocation_error(error: &windows::core::Error) {
     if error.code() == windows::Win32::Foundation::E_OUTOFMEMORY {
@@ -385,7 +408,10 @@ pub(crate) fn upload_refused() -> bool {
     crate::host::coarse_ms() < RETRY_UPLOAD_AT.load(Ordering::Relaxed)
 }
 
-fn sample_commit(now: u64) -> u64 {
+/// What is left to commit with the growth ([`available_commit`], for the
+/// pressure and the caches), what is left under the limit of the moment, and
+/// the growth: sampled at most every 32 ms.
+fn sample_commit(now: u64) -> (u64, u64, u64) {
     let next = NEXT_COMMIT_SAMPLE.load(Ordering::Relaxed);
     if now >= next
         && NEXT_COMMIT_SAMPLE
@@ -393,24 +419,32 @@ fn sample_commit(now: u64) -> u64 {
             .is_ok()
         && let Some(status) = memory_status()
     {
-        AVAILABLE_COMMIT.store(status.ullAvailPageFile, Ordering::Relaxed);
+        AVAILABLE_COMMIT.store(available_commit(&status), Ordering::Relaxed);
+        REAL_COMMIT.store(status.ullAvailPageFile, Ordering::Relaxed);
+        COMMIT_GROWTH.store(commit_growth(&status), Ordering::Relaxed);
         note_physical(status.ullAvailPhys);
     }
-    AVAILABLE_COMMIT.load(Ordering::Relaxed)
+    (
+        AVAILABLE_COMMIT.load(Ordering::Relaxed),
+        REAL_COMMIT.load(Ordering::Relaxed),
+        COMMIT_GROWTH.load(Ordering::Relaxed),
+    )
 }
 
-fn has_upload_reserve(commit: u64, bake: bool) -> bool {
+/// `real`: what is left under the commit limit of the moment; `growth`: what
+/// the pagefiles may still grow by ([`floors_divisor`]).
+fn has_upload_reserve(real: u64, growth: u64, bake: bool) -> bool {
     // Keep a protective floor against Rust/game OOM aborts without starving
     // bindless world textures or one-shot character decoration bakes when steady-state
     // commit headroom sits in the 1-4 GiB range on 32 GiB hosts.
-    commit >= if bake { 256 * MIB } else { 512 * MIB }
+    real >= if bake { 256 * MIB } else { 512 * MIB } / floors_divisor(growth)
 }
 
-fn has_growth_reserve(commit: u64, bake: bool) -> bool {
+fn has_growth_reserve(real: u64, growth: u64, bake: bool) -> bool {
     // Growing a fresh 64 MiB upload block for speculative bindless prefetch
     // requires more headroom than reusing slices already committed inside the
     // staging pool.
-    commit >= if bake { 256 * MIB } else { 1024 * MIB }
+    real >= if bake { 256 * MIB } else { 1024 * MIB } / floors_divisor(growth)
 }
 
 /// Leave commit for game allocations and submissions already in flight while
@@ -420,7 +454,8 @@ pub(crate) fn admit_texture_pass(bake: bool) -> bool {
     if now < RETRY_UPLOAD_AT.load(Ordering::Relaxed) {
         return false;
     }
-    has_upload_reserve(sample_commit(now), bake)
+    let (_, real, growth) = sample_commit(now);
+    has_upload_reserve(real, growth, bake)
 }
 
 /// Whether the staging allocator may commit a brand-new OS upload buffer
@@ -431,7 +466,8 @@ pub(crate) fn allow_staging_growth(bake: bool) -> bool {
     if now < RETRY_UPLOAD_AT.load(Ordering::Relaxed) {
         return false;
     }
-    has_growth_reserve(sample_commit(now), bake)
+    let (_, real, growth) = sample_commit(now);
+    has_growth_reserve(real, growth, bake)
 }
 
 /// The budgets of a smaller PC: with 32 GiB of RAM or less, or forced with
@@ -468,10 +504,13 @@ pub(crate) fn pressure_relative() -> bool {
 /// the commit limit): entered at a headroom of max(3 GB, 8 % of the commit
 /// limit) or less, left at 1.5 times that. Physical memory second, by the
 /// PC's RAM (the page file takes the rest): entered at 6 % of it free or
-/// less, left at 10 %. Either enters; both must clear to leave.
+/// less, never under 1.5 GiB, left at 10 %, never under 2.5 GiB (it was
+/// measured on a 32 GB PC only, where the floors do not bind: without them
+/// a 20 GB PC entered at 1.2 GB free). Either enters; both must clear to
+/// leave.
 fn next_pressure_relative(was: bool, physical: u64, commit: u64, total_physical: u64, commit_limit: u64) -> bool {
     let commit_line = (3 * GIB).max(commit_limit / 100 * 8);
-    let (physical_in, physical_out) = (total_physical / 100 * 6, total_physical / 10);
+    let (physical_in, physical_out) = ((total_physical / 100 * 6).max(1536 * MIB), (total_physical / 10).max(2560 * MIB));
     if was {
         commit < commit_line / 2 * 3 || physical < physical_out
     } else {
@@ -552,12 +591,13 @@ pub(crate) fn refresh() {
             WINDOW[0].store(now, Ordering::Relaxed);
             let (seen, under) = (seen / 1000, under / 1000);
             tracing::info!(
-                "host memory pressure in the last {seen} s: {under} s (physical free {} MB of {} MB, commit left {} MB of {} MB; \
-                 VICTORY_PRESSURE_RELATIVE={})",
+                "host memory pressure in the last {seen} s: {under} s (physical free {} MB of {} MB, commit left {} MB under the \
+                 limit of {} MB, which the pagefiles may grow by {} MB more; VICTORY_PRESSURE_RELATIVE={})",
                 physical >> 20,
                 status.ullTotalPhys >> 20,
-                commit >> 20,
+                status.ullAvailPageFile >> 20,
                 status.ullTotalPageFile >> 20,
+                commit_growth(&status) >> 20,
                 u8::from(pressure_relative()),
             );
         }
@@ -571,6 +611,7 @@ pub(crate) fn refresh() {
                 physical_free_mib = physical >> 20,
                 available_commit_mib = commit >> 20,
                 under_commit_limit_mib = status.ullAvailPageFile >> 20,
+                pagefile_growth_mib = commit_growth(&status) >> 20,
                 buffer_mirror_span_mib = crate::shadow::live_span_bytes() >> 20,
                 texture_staging_mib = crate::texture::live_staging_bytes() >> 20,
                 spare_scratch_mib = crate::host::ALIVE[4].load(Ordering::Relaxed) >> 20,
@@ -600,19 +641,26 @@ pub(crate) fn trim_speculative() -> bool {
     *ON.get_or_init(|| crate::switch::on("VICTORY_PRESSURE_TRIM"))
 }
 
-/// True when OS commit headroom is critically low (< 1.5 GiB) or an allocation
-/// just failed with `E_OUTOFMEMORY`, requiring emergency throttling.
-pub(crate) fn commit_close() -> bool {
-    commit_headroom() <= 4 * GIB || critical_commit()
-}
-
 pub(crate) fn commit_headroom() -> u64 {
-    sample_commit(crate::host::coarse_ms())
+    sample_commit(crate::host::coarse_ms()).1
 }
 
+/// True when commit is close to running out: 4 GiB or less of it left, or
+/// [`critical_commit`]. Not "host memory pressure" ([`pressured`]), which a
+/// PC of 32 GB is under for all of play; for caches whose absence costs
+/// time on every frame (`shadow::snapshot_pool_cap`, `ahead`).
+pub(crate) fn commit_close() -> bool {
+    sample_commit(crate::host::coarse_ms()).0 <= 4 * GIB || critical_commit()
+}
+
+/// True when OS commit headroom is critically low (under 1.5 GiB left under
+/// the limit of the moment, 768 MiB while the pagefiles may grow:
+/// [`floors_divisor`]) or an allocation just failed with `E_OUTOFMEMORY`,
+/// requiring emergency throttling.
 pub(crate) fn critical_commit() -> bool {
     let now = crate::host::coarse_ms();
-    now < RETRY_UPLOAD_AT.load(Ordering::Relaxed) || sample_commit(now) < 1536 * MIB
+    let (_, real, growth) = sample_commit(now);
+    now < RETRY_UPLOAD_AT.load(Ordering::Relaxed) || real < 1536 * MIB / floors_divisor(growth)
 }
 
 /// A soft per-frame admission limit. A single texture can cross it. The
@@ -712,10 +760,22 @@ mod tests {
             (768 * MIB, true, true, false),
             (1024 * MIB, true, true, true),
         ] {
-            assert_eq!(has_upload_reserve(commit, true), bake);
-            assert_eq!(has_upload_reserve(commit, false), lookahead);
-            assert_eq!(has_growth_reserve(commit, false), growth);
+            assert_eq!(has_upload_reserve(commit, 0, true), bake);
+            assert_eq!(has_upload_reserve(commit, 0, false), lookahead);
+            assert_eq!(has_growth_reserve(commit, 0, false), growth);
         }
+    }
+
+    /// The floors judge what is left under the limit of the moment; a
+    /// pagefile that may grow by 2 GiB or more halves them, and no growth
+    /// lifts what is left over them.
+    #[test]
+    fn growth_grades_the_floors_and_is_not_counted_as_room() {
+        assert!(!has_upload_reserve(200 * MIB, 64 * GIB, false), "200 MiB left: under the halved floor, 256");
+        assert!(has_upload_reserve(300 * MIB, 64 * GIB, false), "300 MiB left: over 256");
+        assert!(!has_upload_reserve(400 * MIB, GIB, false), "little growth: the whole floor of 512");
+        assert!(has_growth_reserve(600 * MIB, 2 * GIB, false));
+        assert!(!has_growth_reserve(600 * MIB, 2 * GIB - 1, false));
     }
 
     /// The relative rule: this PC's street (32 GB, 2.5 GB free, 26 GB of commit left of 64 GB) is
@@ -731,8 +791,11 @@ mod tests {
         assert!(r(true, 3 * GIB, 26 * GIB, 32 * GIB, 64 * GIB), "physical not yet back to 10 %");
         assert!(!r(true, 4 * GIB, 26 * GIB, 32 * GIB, 64 * GIB), "both clear");
         assert!(r(true, 8 * GIB, 7 * GIB, 32 * GIB, 64 * GIB), "commit not yet 1.5 times its line");
-        // 16 GB RAM, 32 GB commit limit: commit line 3 GB; physical 0.96 / 1.6 GB.
-        assert!(!r(false, 1200 * MIB, 10 * GIB, 16 * GIB, 32 * GIB), "a 16 GB PC with 1.2 GB free and commit to spare");
+        // 16 GB RAM, 32 GB commit limit: commit line 3 GB; physical 0.96 / 1.6 GB, held to the
+        // floors of 1.5 / 2.5 GB.
+        assert!(!r(false, 1600 * MIB, 10 * GIB, 16 * GIB, 32 * GIB), "a 16 GB PC with 1.6 GB free and commit to spare");
+        assert!(r(false, 1200 * MIB, 10 * GIB, 16 * GIB, 32 * GIB), "under the floor of 1.5 GB");
+        assert!(r(true, 2 * GIB, 10 * GIB, 16 * GIB, 32 * GIB), "not yet back to 2.5 GB");
         assert!(r(false, 900 * MIB, 10 * GIB, 16 * GIB, 32 * GIB));
         assert!(r(false, 4 * GIB, 3 * GIB, 16 * GIB, 32 * GIB));
         // Graded cut (with the switch read as it is in this process: off unless set).

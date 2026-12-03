@@ -191,6 +191,21 @@ impl Wide {
     fn ptr(&self) -> *const u16 {
         self.1.as_ref().map_or(self.0, |p| p.as_ptr())
     }
+
+    /// The path as text, for the lines and the flag rules; empty for no
+    /// path (a null one is passed on to Windows, which refuses it, and is
+    /// never read here).
+    fn shown(&self) -> String {
+        let ptr = self.ptr();
+        if ptr.is_null() {
+            return String::new();
+        }
+        // SAFETY: a NUL-terminated wide path (the host path, or the title's).
+        unsafe {
+            let len = (0..).take_while(|&i| *ptr.add(i) != 0).count();
+            String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len))
+        }
+    }
 }
 
 fn wide(path: *const u16) -> Wide {
@@ -375,13 +390,7 @@ pub extern "system" fn CreateFileW(
     template: Handle,
 ) -> Handle {
     let p = wide(path);
-    // SAFETY: a NUL-terminated wide path (the host path, or the title's).
-    let shown = unsafe {
-        let ptr = p.ptr();
-        let len = (0..).take_while(|&i| *ptr.add(i) != 0).count();
-        String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len))
-    };
-    let flags = title_io::flags(&shown, access, flags);
+    let flags = title_io::flags(&p.shown(), access, flags);
     host!("kernel32.dll", "CreateFileW": extern "system" fn(*const u16, u32, u32, *const c_void, u32, u32, Handle) -> Handle)(
         p.ptr(),
         access,
@@ -463,13 +472,7 @@ pub extern "system" fn CreateFile2(
             // SAFETY: as above, `size` bytes of it.
             unsafe { std::ptr::copy_nonoverlapping(params as *const u8, copy.as_mut_ptr(), size) };
             let flags = u32::from_le_bytes([copy[8], copy[9], copy[10], copy[11]]);
-            // SAFETY: a NUL-terminated wide path.
-            let shown = unsafe {
-                let ptr = p.ptr();
-                let len = (0..).take_while(|&i| *ptr.add(i) != 0).count();
-                String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len))
-            };
-            let sent = title_io::flags(&shown, access, flags);
+            let sent = title_io::flags(&p.shown(), access, flags);
             if sent != flags {
                 copy[8..12].copy_from_slice(&sent.to_le_bytes());
                 params = copy.as_ptr() as *const c_void;

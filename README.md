@@ -17,8 +17,9 @@ processor, and the layer stands in for the console platform around it:
 Status: the layer has been developed and tested against one program so far, on NVIDIA RTX cards first. Much of the
 platform is implemented only as far as that program uses it. What the layer needs to know about one program (where
 its patches go, which of its shaders play which role, the tables its texture format needs) lives in a **title
-profile** kept outside this repository (see *Title profiles*). Without one the layer still runs, with the features
-that need a profile off, and the log says so. Measurements and known faults: [docs/status.md](docs/status.md).
+profile** kept outside this repository (see *Title profiles*). Without one the layer still runs, with less: the
+launcher greys the choices that need one, Play names them before it starts, and the log lists what is off.
+Measurements and known faults: [docs/status.md](docs/status.md).
 
 > **This repository contains no game files, code or assets**, and none are distributed with its releases. The layer
 > runs only files you already have the right to use. foxhound is not affiliated with or endorsed by Microsoft/Xbox,
@@ -67,28 +68,39 @@ No tools and no build: about 10 minutes.
    AMD's signed `amd_fidelityfx_upscaler_dx12.dll` (FSR upscaling), `amd_fidelityfx_loader_dx12.dll` and
    `amd_fidelityfx_framegeneration_dx12.dll` (FSR frame generation). Without the launcher, put them in a folder named
    `fidelityfx` beside `victory.exe`, or name their folder in `VICTORY_FIDELITYFX_DIR`.
-6. **Load your title profile** (see *Title profiles*): press **Load title profile…** and choose its `profile.toml`.
+6. **Load the title profile** (see *Title profiles*). It is two files, `profile.toml` and `bcpack-tables.bin`: keep
+   them together. Press **Load title profile…** and choose `profile.toml`, or put both files beside `Foxhound.exe`
+   or the program's `.exe`, where they are found as they are. The profile row then says **Loaded**. Without it the
+   1440p output, DLSS, FSR and frame generation are off, packed textures are flat colour, and lit places flood with
+   white glare (the light estimate needs the profile). A copy installed with
+   the button wins over files placed beside the programs: after an update, load the new profile with the button.
 7. **Choose your settings** (see *Recommended settings* and *Upscaling and frame generation*) and press **Play**.
    The **Ray tracing** row is Off by default; *Software* is experimental, costs frame rate, and re-prepares shaders
    once when changed.
 8. **The "Getting ready" window** comes up before the first start and after updates: it translates the program's
    shaders (a few minutes, once per version of foxhound and set of switches) and compiles the pipelines earlier runs
-   used (seconds; minutes after an update of foxhound or of the graphics driver). **Let it finish.** It has no close
-   box; "Cancel" asks first and keeps what is done. During pipeline compiling, **"Skip: compile while playing"**
-   starts at once, with a slow picture in new scenes at first.
+   used (seconds; minutes after an update of foxhound or of the graphics driver). With a title profile that lists
+   the program's pipelines (0.8.3.5's does), the first time compiles all of them ahead: many minutes, once (16 minutes
+   for 88,604 pipelines on the PC it was measured on), those drawn first first. **Let it finish.** It has
+   no close box; "Cancel" asks first and keeps what is done. During pipeline compiling, **"Skip: compile while
+   playing"** starts at once, with a slow picture in new scenes at first.
 9. **While playing, F1** opens the settings. Each one says whether it takes effect "at once" or "after restart";
-   "Restart the game" and "Quit the game" are in the same menu. With "Statistics on screen" (off by default) the
-   upper left corner shows the frame rate; F3 hides and shows it.
+   "Restart the game" and "Quit the game" are in the same menu. The **Frame-rate counter** row shows a small
+   counter in the upper left corner; "Statistics on screen" (off by default) shows a box of numbers there instead,
+   which F3 hides and shows.
 
-**The very first run is slow, once.** A scene shown for the first time on your PC compiles its pipelines while you
-play: for about a minute the picture runs at a few frames a second and objects are missing. Every pipeline is
-written down; from the next start on, the "Getting ready" window compiles them ahead.
+**Without a pipeline list, the very first run is slow, once.** A scene shown for the first time on your PC compiles
+its pipelines while you play: for about a minute the picture runs at a few frames a second and objects are missing.
+Every pipeline is written down; from the next start on, the "Getting ready" window compiles them ahead. A title
+profile with a pipeline list (0.8.3.5's) has them compiled before the first start instead.
 
 ## Recommended settings
 
-What the launcher's **Recommended settings** button picks, by card memory and RAM (version 0.8.3). **Only one PC
-was measured: a 12 GB NVIDIA RTX card with 32 GB of RAM.** Every other row follows the button's rules and how much
-memory the program uses, not a test on that hardware; testers' reports are welcome (see *Reporting a problem*).
+What the launcher's **Recommended settings** button picks, by card memory and RAM (version 0.8.3.5). **Only one PC
+was measured: a 12 GB NVIDIA RTX card with 32 GB of RAM, with the title profile loaded.** Every other row follows
+the button's rules and how much memory the program uses, not a test on that hardware; testers' reports are welcome
+(see *Reporting a problem*). Every row assumes the title profile: without it, the Series X profile runs the
+program's own 4K output with no upscaler and no frame generation (see *Title profiles*).
 
 | Card memory | RAM | Console profile and output | Upscaler: NVIDIA RTX / AMD | Card memory limit | Frame generation | Tested | What to expect |
 |---|---|---|---|---|---|---|---|
@@ -97,7 +109,7 @@ memory the program uses, not a test on that hardware; testers' reports are welco
 | 8 GB | 16 GB | Series S (1080p class) | DLSS Performance / FSR Performance | Auto | Off | No | Laptop cards: **under 30 fps** at any mode. Desktop cards: borderline, the low to mid 20s in busy scenes. Page file of at least 40 GB on an SSD |
 | 8 GB | 32 GB | Series S (1080p class) | DLSS Performance / FSR Performance | Auto | Off | No | As above, without the page-file note |
 | 12 GB | 16 GB | Series S: under 20 GB of RAM the button picks Series S whatever the card | DLSS Balanced / FSR Balanced | Auto | Off | No | Paging and stutter likely: the program holds 22 to 25 GB even as Series S. Page file of at least 40 GB on an SSD |
-| 12 GB | 32 GB | **Series X, 2560x1440** | **DLSS Balanced** / FSR Balanced | Auto | Off unless 30 fps are rendered steadily without it | **Yes** | Short drives: about 25 fps median, the slowest tenth of seconds about 19; indoors about 31. A steady 30 is not reached in busy outdoor scenes |
+| 12 GB | 32 GB | **Series X, 2560x1440** | **DLSS Balanced** / FSR Balanced | Auto | Off unless 30 fps are rendered steadily without it | **Yes**, with the title profile | Short drives on a 0.8.3 test build with these defaults: about 20 fps median, the slowest tenth of seconds about 17. A steady 30 is not reached in busy outdoor scenes |
 | 16 GB | 16 GB | Series S | DLSS Balanced / FSR Balanced | Auto | Off | No | As 12 GB with 16 GB of RAM |
 | 16 GB | 32 GB | Series X, 2560x1440; 4K output on a 4K monitor | DLSS Balanced (4K: Performance) / FSR the same | Auto | Off unless 30 fps are rendered steadily without it | No | At least the 12 GB figures; 4K is untested |
 | 20 GB and more | 32 GB | as 16 GB | DLSS Quality (4K: Balanced) / FSR the same | Auto | as 16 GB | No | As 16 GB |
@@ -115,9 +127,9 @@ memory the program uses, not a test on that hardware; testers' reports are welco
 DLSS Performance, the program's own card work alone is about 22 to 23 ms a frame on the 12 GB test card, which is
 roughly 45 to 70 ms on those cards. Ultra Performance renders far fewer pixels but saves under 1 ms of that work,
 which does not depend on the render size, and it makes thin detail flicker, so the button does not pick it. An
-optional memory saver for these cards, in the launcher's **Further switches**: `WINDOW_KB=1024`, `WINDOW_TAILS=1`,
-`STREAM_BOUND=1`, `LOOSE_READ=1` (about 280 MB less card memory on the tested PC, the same frame rate; off by
-default).
+optional memory saver: the **PC memory** row's *Save PC memory* choice (`WINDOW_KB=1024`, `WINDOW_TAILS=1`,
+`STREAM_BOUND=1`, `LOOSE_READ=1`; about 280 MB less card memory on the tested PC, the same frame rate; off by
+default, and an experiment).
 
 **AMD cards:** no DLSS. Choose FSR upscaling (FSR 4 where the driver offers it, else FSR 3.1); FSR 3 frame
 generation follows the same rule as above and needs FSR upscaling on. Both need AMD's FidelityFX DLLs (see *Quick
@@ -125,31 +137,42 @@ start*, step 5). The same profile and memory rules apply. No AMD card has been t
 
 **PCs with 16 GB of RAM:**
 
-- The button picks the Series S profile, and the launcher makes the layer's copies of the program's memory smaller
-  (`WINDOW_KB=1024`, `WINDOW_TAILS=1`).
+- The button picks the Series S profile. The **PC memory** row's *Save PC memory* choice makes the layer's copies
+  of the program's memory smaller (an experiment, off by default; 0.8.3 turned two of its four settings on for every
+  PC with 16 GB, which was never measured as it shipped).
 - The program uses about 48 GB of memory in all (RAM plus page file), so the page file has to cover what RAM does
   not: **a page file of at least 40 GB on an SSD**, or one that Windows manages on a drive with that much room. A
   16 GB player reported that this cured out-of-memory crashes.
 - Close other programs while playing.
-- A source build started with `scripts/play-foxhound.ps1` does not get these two settings: add them with `-More`.
+- A source build started with `scripts/play-foxhound.ps1` gets the saver with `-More`.
 
-**New defaults in 0.8.3, and how to turn each back** (in **Further switches**, one per line):
+**0.8.3.5 goes back to 0.8.2's defaults** where 0.8.3 changed them without a comparison on more than one PC. Each
+0.8.3 value can still be set in **Further switches** (one per line):
 
-| Default | What it does | Turn back with | Note |
-|---|---|---|---|
-| `KEEP_SHOWN=2` | a texture slot that gets a new texture keeps showing the old one until the new one is up, instead of grey | `KEEP_SHOWN=1` | |
-| `QUEUE_SNAPSHOT=1` | the texture pass works through a copy of its queue, so the program's threads do not wait for it | `QUEUE_SNAPSHOT=0` | |
-| `TEXTURE_STAGE_MS=24` | the texture pass may take 24 ms a frame instead of 16 | `TEXTURE_STAGE_MS=16` | on a PC whose processor is the limit, try 16 if streaming feels heavier, and tell us |
-| `PRESSURE_RELATIVE=1` | memory pressure judged by the PC's own size; set by the launcher **only with more than 16 GB of RAM** | `PRESSURE_RELATIVE=0` | measured with 32 GB only; 16 GB PCs keep the old rule. A 16 GB tester can try `PRESSURE_RELATIVE=1` and tell us |
+| 0.8.3.5, as 0.8.2 | 0.8.3's value | What it does |
+|---|---|---|
+| `KEEP_SHOWN=1` | `KEEP_SHOWN=2` | `2`: a texture slot that gets a new texture shows the old one until the new one is up. 0.8.3.5's `2` does so only when both are read the same way, so wrong colours no longer show while a texture loads |
+| `NEUTRAL_ALPHA=128` | `NEUTRAL_ALPHA=127` | the alpha of the stand-in shown before a texture is up |
+| `QUEUE_SNAPSHOT=0` | `QUEUE_SNAPSHOT=1` | the texture pass works through a copy of its queue |
+| `TEXTURE_STAGE_MS=16` | `TEXTURE_STAGE_MS=24` | the texture pass's time a frame (the 8 ms cap of `TEXSPK_PASS_MS` bound in most frames anyway) |
+| `TEXTURE_TURN_MAX=8` | `TEXTURE_TURN_MAX=64` | guarded textures are hashed every this many frames at most |
+| `PRESSURE_RELATIVE` off | `PRESSURE_RELATIVE=1` | memory pressure judged by the PC's own size (the launcher set it above 16 GB of RAM) |
+| `PIPELINE_WAIT_ALL` off, `PIPELINE_WAIT_MS=500` | `PIPELINE_WAIT_ALL=1`, `PIPELINE_WAIT_MS=100` | 0.8.3 let every draw wait for its pipeline: a cold cache ran at under 1 fps for minutes |
+| `THIN_THREADS=8` | `THIN_THREADS=6` (or `4`) | list translator threads on processors with fewer than 16 logical processors |
+| `ASK_PRIORITY` at the helpers' | `ASK_PRIORITY=2` | the write-watch asking thread's priority |
+| `AMBIENT_FILTER=1` | `AMBIENT_FILTER=2` | the light estimate's probe filter (`2` also drops neon green) |
 
-Together they took short drives at the Recommended settings on the tested PC from about 20 fps median (slowest tenth
-17) to about 25 (slowest tenth 19).
+0.8.3's notes said the first four took short drives from about 20 to 25 fps median. Those runs had different numbers
+of draws: compared at the same number of draws, they showed no clear gain. Two 0.8.3 defaults that were measured
+stay on, with their guards fixed: `GPU_RO_SKIP` and `PLACED_WAIT=narrow`. More in [docs/commands.md](docs/commands.md).
 
 ## Upscaling and frame generation
 
 - **Series X and Series S profiles.** The layer can present the program as either console. **Series X** renders
   more (tested at 2560x1440 output, about 11.6 GB of video memory): for 12 GB cards and up with 32 GB of RAM.
   **Series S** renders less (1080p-class output) and needs less video memory; it still holds 22 to 25 GB of RAM.
+- **On the Series X profile, DLSS, FSR and frame generation need the title profile** (its upscaler route). Without
+  it the launcher greys them, and the program runs its own upscaler at its own 4K output.
 - **DLSS Super Resolution** (NVIDIA RTX, Streamline folder set): takes the place of the program's own FidelityFX
   upscaler, from the program's own motion vectors and depth. Quality (67 %), Balanced (58 %, the default),
   Performance (50 %) and Ultra Performance (33 %) render fewer pixels and upscale; **DLAA** renders at full size and
@@ -157,14 +180,18 @@ Together they took short drives at the Recommended settings on the tested PC fro
   button still picks Performance for 6 and 8 GB cards until it has been measured there.
 - **FSR upscaling** (any card, `fidelityfx` folder set): AMD's PC upscaler in the same place, **used only when DLSS
   is off**. "FSR" takes FSR 4 where the driver offers it (Radeon RX 9000 with a current driver), else FSR 3.1;
-  "FSR 3.1" always takes 3.1.
+  "FSR 3.1" always takes 3.1. The **FSR quality** row sets the scene's size, as DLSS's modes do; Recommended sets it
+  by card memory on cards without DLSS.
 - **DLSS frame generation:** RTX 40 or later, with DLSS on. 3x to 6x on RTX 50 cards (untested here). About 0.5 to
   1.4 GB more video memory.
 - **FSR frame generation (2x):** any card, but it **needs an upscaler of ours: DLSS (not DLAA) or FSR upscaling.**
   Without one the program runs its own upscaler beside frame generation, which stopped on its own check in tests, so
   the layer keeps FSR frame generation off and the launcher asks to turn FSR upscaling on.
 - With FSR or Lossless Scaling frame generation, DLSS Quality and DLAA froze a test PC and Balanced did not;
-  the launcher offers Balanced.
+  the launcher offers Balanced. With FSR frame generation in fullscreen the picture is stretched to the monitor
+  instead of getting black bars.
+- **"Frame generation: off under 30 fps"** (`VICTORY_FRAMEGEN_MIN_FPS=30`) is a choice, not the default: by default
+  frame generation always runs once it is on.
 - Frame generation shows more frames than the program renders; it does not make the program itself faster. More in
   [docs/dlss.md](docs/dlss.md) and [docs/multi-frame-generation.md](docs/multi-frame-generation.md).
 
@@ -175,13 +202,29 @@ program (where its patches go, which of its shaders play which role, the constan
 is in a **title profile**: a folder with `profile.toml` and the table files it names. This repository and its
 releases hold none (see [docs/asset-policy.md](docs/asset-policy.md)); a profile is obtained separately.
 
+- **What it is:** two files, `profile.toml` and the BCPack table file `bcpack-tables.bin`. **Keep them together.**
+  A renamed download (`profile (1).toml`, `bcpack-tables (1).bin`) is found too.
 - **Loading one:** the launcher's **Load title profile…** button. Choose the `profile.toml`; the layer checks it
-  against your program's executable and installs it under `%LOCALAPPDATA%\foxhound\profiles`. A profile for another
-  version of the program is refused and the launcher says so.
-- **Without one** the layer runs, but options that need a profile are greyed, and textures in the console's packed
-  format (BCPack) are not decoded (the log says so once).
-- For developers: `VICTORY_TITLE_PROFILE_DIR` names a profile folder, and `VICTORY_BCPACK_TABLES` a table file (it
-  wins over the profile's). The format is in [docs/title-profile-format.md](docs/title-profile-format.md).
+  against your program's executable and installs it, with its table file, under `%LOCALAPPDATA%\foxhound\profiles`.
+  Or put both files beside `Foxhound.exe`, `victory.exe` or the program's `.exe` (or one folder below one of them):
+  they are found there and used as they are. A profile left in Downloads or on the desktop is offered for install.
+  The profile row then says **Loaded** and the folder it came from. It also says when the table file is missing,
+  when another copy was found and not used, and when the profile was made for another copy of the program's
+  executable (then its shader fixes are used and its patches are not).
+- **The profile handed out with 0.8.3.5** adds the interface canvas: at 1440p the HUD and menus keep the console's size.
+  The 0.8.3 profile still works, with the HUD and menus drawn larger at 1440p; the profile row says so.
+- **Without one** the layer runs, with less, and the launcher greys what needs a profile and names it at Play:
+  - the Series X profile runs the program's own 4K output: no 1440p or 3440x1440, no DLSS or FSR, no frame
+    generation, no frame rate above 30, and the water choices are not passed;
+  - without the table file, textures in the console's packed format (BCPack) are flat colour instead of decoded
+    (a line counts them about once a minute);
+  - the light estimate ("Dark areas") finds its passes by a rule that names no program, which may miss them;
+  - on cards whose waves are 32 lanes (AMD), some programs the profile would widen are refused; the log counts them.
+  The log's first lines give the profile's state, every folder searched, and each choice that was not passed.
+- For developers: `VICTORY_TITLE_PROFILE_DIR` names a profile folder, and `VICTORY_BCPACK_TABLES` a table file (it is
+  checked first; a file that is not a table file is passed by for the profile's). Both work in **Further switches**
+  and in Windows' environment. `victory title-profile status <exe>` prints what is found. The format is in
+  [docs/title-profile-format.md](docs/title-profile-format.md).
 
 ## Troubleshooting
 
@@ -198,31 +241,42 @@ releases hold none (see [docs/asset-policy.md](docs/asset-policy.md)); a profile
   Microsoft signed it) into a `D3D12` folder beside `victory.exe`. `scripts\get-d3d12.ps1 -Dir <folder of victory.exe>`
   does the same by hand.
 - **Linux with Proton or Wine.** Not tested by us; testers run it through vkd3d-proton. The launcher recognises Wine
-  and skips the Windows 10 question; if it still asks, set `VICTORY_D3D12_CHECK=0`. Compiled pipelines are kept
-  between starts. **A black screen under Proton:** the layer builds a few small shaders of its own at start with
-  Windows' shader compiler, and Proton's built-in one refuses them (the log says "composer not made … 0x80004005").
-  Install the native compiler into the prefix (`protontricks <appid> d3dcompiler_47`, or winetricks), then start
-  again. A later build ships these shaders precompiled.
+  and skips the Windows 10 question; if it still asks, set `VICTORY_D3D12_CHECK=0` in **Further switches**. Compiled
+  pipelines are kept between starts. The layer's own small shaders are precompiled, so Proton's shader compiler is
+  not needed (builds before 0.8.3 needed `d3dcompiler_47` in the prefix).
+- **The HUD and menus are too large at 1440p.** Load the title profile handed out with 0.8.3.5 (see *Title
+  profiles*). With it the log says `interface      on the console's 3840x2160 canvas`.
+- **Under 1 fps for minutes in a new scene.** 0.8.3 let every draw wait for its pipeline; 0.8.3.5 waits as 0.8.2 did.
+  While pipelines are being made, the frame-rate counter shows `MAKING` and how many.
 - **I closed the "Getting ready" window (or pressed Cancel).** Nothing is lost: what was done is kept and the rest is
   done at the next start. "Skip" starts at once and compiles pipelines while you play (slow at first in new scenes).
 - **Slow first start, stutter in every new scene.** That is shader translation and pipeline compiling, once per
   version of foxhound, graphics driver and folder (the NVIDIA driver keeps its pipelines per program path). The second
-  start is the one to judge. Start through the launcher: other scripts set other switches and translate again.
+  start is the one to judge. Start through the launcher: other scripts set other switches and translate again. With
+  a title profile that lists the pipelines, the first "Getting ready" compiles them ahead; if it was skipped,
+  the next one goes on where it stopped.
+- **Wrong picture or frame rate after an update, or caches that seem damaged.** All settings, Folders,
+  **Caches…**: "Prepare again" removes this version's translated shaders and compiled pipelines, and the next Play
+  makes them all again; "Start fresh" also removes the list of pipelines and the patched copies, as before a first
+  start; "Clear old builds" removes other versions' translated shaders. Saves and settings are never touched.
 - **Out of video memory, or DLSS stops with "out of VRAM".** The layer lowers its budget by itself when DLSS
   reports it (`VICTORY_DLSS_SHED`) and keeps room for frame generation (`VICTORY_FRAMEGEN_RESERVE_MB`). If it goes on:
   a lower "VRAM limit", DLSS Performance, frame generation off, or the Series S profile.
 - **Crashes after a long session.** Look in the newest log (see *Reporting a problem*) for `host GPU device removed`,
   `a present failed hresult=0x887a0005` (device removed; `0x887a0006` hung, `0x887a0007` reset), `Failed to allocate
   upload buffer` (Windows ran out of commit: let Windows manage the page file, or make it larger) or `DLSS is out of
-  the card's memory`. Close other programs; with under 3 GB of RAM free the layer slows its texture loading.
+  the card's memory`. A removed device's lines name the address it faulted on, or say there was no page fault (a
+  hang or a reset): include them. Close other programs; with under 3 GB of RAM free the layer slows its texture
+  loading.
 - **Frame-generation unlockers and other mods.** Proxy DLLs placed beside the program's `.exe` (`winmm.dll`,
   `version.dll`, `dxgi.dll`, `d3d12.dll`) load before the layer and can break it ("Failed to allocate upload
   buffer"). Put mods in `%LOCALAPPDATA%\victory\mods` instead: every `.dll` there is loaded in name order just
   before the program starts, and named in the log. A mod runs with full access: only use ones you trust, and remove
   them before reporting a problem. See [docs/multi-frame-generation.md](docs/multi-frame-generation.md).
-- **Very wide monitors.** In fullscreen the picture keeps its shape with black bars when the monitor's shape differs.
-  3440x1440 has its own setting that fills the screen. If the picture stays black at a very wide resolution, try
-  "borderless window", or `VICTORY_FIT_BARS=0` (no bars), and report it with the log.
+- **Very wide monitors.** In fullscreen the picture keeps its shape with black bars when the monitor's shape differs
+  (with FSR frame generation it is stretched instead). 3440x1440 has its own setting that fills the screen. If the
+  picture stays black at a very wide resolution, try "borderless window", or `VICTORY_FIT_BARS=0` (no bars), and
+  report it with the log.
 - **10 to 15 fps on a 12 GB card or better.** Judge the second start; start through the launcher (it sets the
   switches that make this fork fast); under 32 GB of RAM or 12 GB of video memory choose the Series S profile.
 - **Everything runs in slow motion.** A program that advances its world by a fixed step per frame runs slower than
@@ -240,7 +294,7 @@ releases hold none (see [docs/asset-policy.md](docs/asset-policy.md)); a profile
    switches).
 3. Say what happened, after how long, and whether it happens again on the next start. Remove mods and unlockers
    first, and say whether it also happens without them.
-4. Open an [issue](https://github.com/readmet3xt-lab/foxhound/issues). Never attach game files, shader dumps or data
+4. Open an [issue](https://github.com/readmet3xt-lab/foxhound/issues). Never attach game files, saved shaders or data
    extracted from a game.
 
 ## Reference
@@ -257,18 +311,19 @@ releases hold none (see [docs/asset-policy.md](docs/asset-policy.md)); a profile
 ### Switches
 
 Every `VICTORY_...` switch is described in a comment where the code reads it. The launcher's full set is in
-`scripts/play-foxhound.ps1`; these are the ones foxhound added or changed:
+`scripts/play-foxhound.ps1`; these are the ones foxhound added or changed. Those 0.8.3 and 0.8.3.5 added or changed,
+the translator's among them, are in [docs/commands.md](docs/commands.md):
 
 | Switch | Launcher | What |
 |---|---|---|
 | `VICTORY_DLSS`, `VICTORY_DLSS_MODE` | `balanced` | DLSS Super Resolution in place of the program's own upscaler (`off`, `dlaa`, `quality`, `balanced`, `performance`, `ultraperformance`) |
 | `VICTORY_FRAMEGEN` | off (`-FrameGen`) | DLSS Frame Generation, with the picture before the HUD tagged |
-| `VICTORY_NATIVE_1440P` | on | Series X renders and outputs 2560x1440 (a title profile's patch group; without a profile, the program's own output) |
+| `VICTORY_NATIVE_1440P` | on | Series X renders and outputs 2560x1440 (a title profile's patch group; with its `interface_canvas` group the interface keeps the console's 4K canvas, `VICTORY_INTERFACE_CANVAS=0` lays it out at 1440p; without a profile, the program's own output) |
 | `VICTORY_NATIVE_ULTRAWIDE` | off (launcher: Resolution 3440) | Series X outputs 3440x1440 (same 1440p-tall output, wider; without an upscaler the scene is drawn at 0.7 of it, 2408x1008, and the program's own temporal pass scales it up; a title profile's patch group; without a profile, the program's own output) |
 | `VICTORY_NATIVE_OUTPUT` | off | `1920x1200`: experimental and not working yet (the program keeps its 1440p window, and the start stalls); not offered in the launcher |
 | `VICTORY_SOFT_VIEWS` | `copies` | the program's tiled-heap page mappings kept without Windows views: no freezes at scene cuts |
 | `VICTORY_WC_NO_BACK`, `_MIN_KB` | `1`, `1024` | shader writes into big write-combined copies are not copied back |
-| `VICTORY_GPU_RO_SKIP`, `_GUARD`, `_CHECK` | skip and guard on (`0` turns each off), check off (`1` turns it on) | shader writes leave out memory the program asked for with a read-only GPU protection (`PAGE_GRAPHICS_*`); the guard keeps one such range in 64 whole and turns the skip off for the run if the compare finds read-only memory changed; `_CHECK=1` keeps all ranges whole (no skip) and warns for each change |
+| `VICTORY_GPU_RO_SKIP`, `_GUARD`, `_CHECK` | skip and guard on (`0` turns each off), check off (`1` turns it on) | shader writes leave out memory the program asked for with a read-only GPU protection (`PAGE_GRAPHICS_*`). The skip acts only on copies in the card's memory that keep a twin to compare with, and only with `VICTORY_SOFT_VIEWS`. The guard keeps one such range in 64 whole and turns the skip off for the rest of the run if the compare finds read-only memory changed: it bounds a loss, it does not undo one. `_CHECK=1` keeps all ranges whole (no skip) and warns for each change |
 | `VICTORY_CARD_WORDS_KEPT` | off (`1` turns it on) | copies whose shader writes stay on the card get only the dwords the program changed, so those writes are not overwritten (`0`: whole pages; `2`: copies of 128 MiB and more too) |
 | `VICTORY_AMBIENT`, `VICTORY_AMBIENT_SPECULAR` | `0.8`, `1` | estimates of indirect light and of reflections (no ray tracing) |
 | `VICTORY_EARLY_DEPTH` | on | pixel programs keep the console's early depth test |
@@ -278,10 +333,11 @@ Every `VICTORY_...` switch is described in a comment where the code reads it. Th
 | `VICTORY_PLACED_READS` | off | experimental: a fill of constants that reads what a buffer copy earlier in the same submission wrote is done on the card out of that copy's source, instead of waiting about 30 ms for the card. Faster in tests, but it caused picture faults in some runs; a guard for the cause found is in, not tested enough to be on |
 | `VICTORY_BUFFERS_AHEAD` | 4096 (in the code) | buffers of 64 KiB made by a background thread before the program asks for thousands of them in one frame (`0`: each made when asked for) |
 | `VICTORY_VRAM_BUDGET_MB` | launcher: "VRAM limit" | the most video memory the layer plans with (not given: what Windows reports, less frame generation's share while it is on) |
-| `VICTORY_FRAMEGEN_RESERVE_MB` | a sixteenth of the budget, 256 to 512 (in the code) | video memory left free while frame generation is on and no VRAM limit is given, against DLSS answering "out of VRAM" after some 20 to 30 minutes (#106, #169, #202); `0`: none |
-| `VICTORY_DLSS_SHED` | on (in the code) | when DLSS answers "out of VRAM" for 30 upscalings in a row, the budget of video memory is taken 512 MB lower (2048 MB at most), so textures leave the card and DLSS works again; `0`: the failures are only logged |
+| `VICTORY_FRAMEGEN_RESERVE_MB` | a sixteenth of the budget, 256 to 512 (in the code) | video memory left free while frame generation is on and no VRAM limit is given, against DLSS answering "out of VRAM" after some 20 to 30 minutes (#106, #169, #202); `0`: none. With what `VICTORY_DLSS_SHED` takes off, at most a quarter of the budget |
+| `VICTORY_DLSS_SHED` | on (in the code) | when DLSS answers "out of VRAM" for 30 of 120 upscalings, the budget of video memory is taken 512 MB lower (2048 MB at most), so textures leave the card and DLSS works again; `0`: the failures are only logged |
 | `VICTORY_MEMORY_MAP` | off | `1`: once a minute the log says what the process has committed by kind (the program's own memory, memory shared with the card, the layer's and the driver's allocations), for reports of high memory use; the walk can cost one long frame each time |
 | `VICTORY_PANEL` | launcher: "Statistics on screen" | `1`: a box of numbers in the upper left corner (frame rate, longest frame, draws, memory); F3 hides and shows it (#170) |
+| `VICTORY_FPS_OVERLAY`, `VICTORY_FPS_SCALE` | launcher: "Frame-rate counter" | `1`: a small frame-rate counter in the upper left corner (the upper right while the statistics box is shown); its scale is 1 up to 1440p and 2 from 2160p, or `VICTORY_FPS_SCALE=1` to `4` |
 | `VICTORY_LDS_BOUNDS` | on (in the code) | compute programs' reads outside their shared memory give 0 and writes are dropped, as on the console (`0`: as before) |
 | `VICTORY_RAW_VIEW_CLAMP` | on (in the code) | raw buffer views stay inside their buffer (from fxceless/victory-fork) |
 | `VICTORY_LDS_LOOP_ATOMICS` | on (in the code) | shared-memory atomics in loops do not wait for the whole thread group (`0`: they do, as before); without it a sort can lose entries |
@@ -311,7 +367,7 @@ Every `VICTORY_...` switch is described in a comment where the code reads it. Th
 | `VICTORY_SPLIT_SUBMIT` | off | `N`: a submission goes to the card as one call per N runs instead of one call; against device losses near a full card on AMD RDNA2 (PR #30, by Ingenioeren, after Belobug) |
 | `VICTORY_RESIDENCY_LIMITED` | RAM test | `1`: the memory budgets of a PC with 32 GB or less, whatever the RAM (`0`: never); against device losses as the world streams in on AMD RDNA2 (PR #31, by Ingenioeren, after Belobug) |
 | `VICTORY_FSR_RESET` | off | `1`: the program's own FidelityFX upscaling runs with its history reset every frame, against trails behind moving people on that path (PR #32, by Ingenioeren) |
-| `VICTORY_HID_PADS` | launcher: "PlayStation pads" | `0`: gamepads from XInput only; on, DualShock 4, DualSense and DualSense Edge are also read over raw HID (USB and Bluetooth) in the slots XInput leaves free (PR #59, by hatefulpineapple) |
+| `VICTORY_HID_PADS` | launcher: "PlayStation pads" | `0`: gamepads from XInput only; on, DualShock 4, DualSense and DualSense Edge are also read over raw HID (USB and Bluetooth) in the slots XInput leaves free (PR #59, by hatefulpineapple). Not while an XInput pad is connected: a remapper (Steam Input, DS4Windows) shows the same pad as both, and it was read twice. `VICTORY_HID_BESIDE_XINPUT=1` reads both |
 | `VICTORY_KEEP_AWAKE` | on | `0`: Windows may sleep while the game runs (a gamepad does not reset its idle timer) |
 | `VICTORY_HDR_INFO`, `VICTORY_HDR_ENABLED` | off | tests only: fill the program's HDR display information, or answer that HDR is on (the picture is still SDR) |
 | `VICTORY_ASK_HOLD_ALL` | off | `1`: a write-watch asking holds all memory, as before |
@@ -328,8 +384,9 @@ Every `VICTORY_...` switch is described in a comment where the code reads it. Th
 | `VICTORY_MARK_KEY` | on | F8 while playing saves the shown frame to `%LOCALAPPDATA%\foxhound\marks` and writes a MARK line in the log, for reporting what looks wrong; `=0` turns the key off |
 | `VICTORY_TEXTURE_AGES`, `VICTORY_QUERY_COUNT` | off | diagnostics only, for measuring: how long view slots show the neutral texture and why; the queries the program begins and resolves. `VICTORY_TEXTURE_AGES=1` costs a great deal of frame rate (measured: about half), so a start with it says nothing about speed |
 | `VICTORY_FRAME_INTERVAL_MS` | off | experimental: the program's own 30 fps setting patched to a higher rate |
+| `VICTORY_MAX_STEP_MS` | 250 (with a title profile that has the `max_step` group) | the longest step the program's timers take, in milliseconds (67 to 1000). The program's own limit is 1/15 s, so below 15 fps it ran slower than real time (at 12 fps, at 80 % of its speed); with 250 it keeps its speed down to 4 fps. Frames longer than the limit, such as loading hitches, still slow it down rather than jump it ahead. `off`: the program's own limit |
 | `VICTORY_BVH_BUILDER` | off (launcher: "Ray tracing", Software) | experimental: the program's own ray tracing, run as translated shaders on any card; costs frame rate, and moving objects can show wrong shadows or light for a moment (a translation change) |
-| `VICTORY_FACE_SHAPES_FIRST_USE` | on | the pipelines of the title profile's `face_shapes` programs are made at their first use, waited for whole; `=0` within the frame's wait budget, as other pipelines |
+| `VICTORY_FACE_SHAPES_FIRST_USE` | on | the pipelines of the title profile's `face_shapes` programs are made at their first use, waited for up to `VICTORY_FACE_SHAPES_WAIT_MS` (10 s); `=0` within the frame's wait budget, as other pipelines |
 | `VICTORY_LDS_UNBOUNDED` | on | the title profile's `lds_unbounded` programs translate without the shared-memory bound; `=0` bounded as every other (a translation change) |
 | `VICTORY_FSR_UPSCALE` | launcher: "FSR upscaling" | AMD's FidelityFX upscaler in place of the program's own, any card, when DLSS is off |
 | `VICTORY_FSR_FRAMEGEN` | launcher: "Frame Generation" FSR | FSR frame generation; needs DLSS (not DLAA) or FSR upscaling |
@@ -343,8 +400,9 @@ Every `VICTORY_...` switch is described in a comment where the code reads it. Th
 | `VICTORY_SHAPE_CACHE`, `VICTORY_MAP_ONCE`, `VICTORY_CARD_STEPS_ASIDE` | off | experimental speed-ups, off until measured |
 | `VICTORY_DSTORAGE_SAME` | off | experimental fallback for streamed reads the program asks for again |
 | `VICTORY_RESIDENCY_PRIORITY` | off | memory the card uses every frame marked high priority, on PCs of 24 GB and more |
-| `VICTORY_TITLE_PROFILE_DIR`, `VICTORY_BCPACK_TABLES` | not set | developers: a title profile folder; a BCPack table file |
-| `VICTORY_D3D12_CHECK` | on | `0`: no Windows 10 Direct3D 12 question (see *Troubleshooting*, Linux) |
+| `VICTORY_TITLE_PROFILE_DIR`, `VICTORY_BCPACK_TABLES` | not set | developers: a title profile folder; a BCPack table file (in Further switches or Windows' environment) |
+| `VICTORY_TITLE_PROFILE` | not set | `off`: no title profile and no table file is looked for, as for a player who has none (to compare a start without one while one is installed; a translation change) |
+| `VICTORY_D3D12_CHECK` | on | `0`: no Windows 10 Direct3D 12 question (see *Troubleshooting*, Linux); works in Further switches |
 
 ## Building from source
 
@@ -381,7 +439,7 @@ Check DLSS without a program: `target\release\victory.exe upscaler-check --devic
 
 ## Contributing
 
-Issues and pull requests are welcome. Never attach or commit anything from a game: files, shader dumps or
+Issues and pull requests are welcome. Never attach or commit anything from a game: files, saved shaders or
 extracted data. Describe faults technically. `cargo xtask policy` (also the pre-commit hook in `.githooks/`)
 checks the asset policy.
 

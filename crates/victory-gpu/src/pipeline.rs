@@ -66,6 +66,15 @@ pub(crate) struct Shader {
     pub(crate) ambient: Option<crate::ambient::Role>,
     #[cfg(windows)]
     translated: OnceLock<Option<Translated>>,
+    /// Whether it is a compute program that walks ray-tracing structures
+    /// ([`Shader::walks_structures`]), once asked.
+    #[cfg(windows)]
+    walks: OnceLock<bool>,
+    /// A pixel program a draw of a bake's shape has used
+    /// ([`Shader::mark_bake`]): its later pipelines start at creation and its
+    /// binds are translated in order, as the profile's `bake` role has them.
+    #[cfg(windows)]
+    shape_bake: std::sync::atomic::AtomicBool,
 }
 
 impl std::fmt::Debug for Shader {
@@ -118,9 +127,61 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
                 ambient: (stage == "compute").then(|| crate::ambient::role(bytes)).flatten(),
                 #[cfg(windows)]
                 translated: OnceLock::new(),
+                #[cfg(windows)]
+                walks: OnceLock::new(),
+                #[cfg(windows)]
+                shape_bake: std::sync::atomic::AtomicBool::new(false),
             })
         })
         .clone()
+}
+
+#[cfg(windows)]
+impl Shader {
+    /// Marks a pixel program a draw of a bake's shape used (depth-less, four or more
+    /// targets, the first square and at least 512 wide: `crate::draw` `is_bake_draw`), which
+    /// the profile's `bake` role does not name: without a profile, every bake. Its pipelines
+    /// made from now on start at creation, and binds of them are translated in order under
+    /// `VICTORY_THIN` (`crate::list::thin`), as for the bakes the profile names; the early
+    /// list keeps them for the next start once used. Said for the first few.
+    pub(crate) fn mark_bake(&self) {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        if self.stage != "pixel" || self.shape_bake.swap(true, Ordering::Relaxed) {
+            return;
+        }
+        static MARKED: AtomicU64 = AtomicU64::new(0);
+        let n = MARKED.fetch_add(1, Ordering::Relaxed) + 1;
+        if n <= 8 || n.is_power_of_two() {
+            tracing::info!(
+                hash = %self.hash,
+                marked = n,
+                profile_names_it = crate::title::plays(&self.hash, "bake"),
+                "a pixel program drew a bake's shape: its pipelines start early and are translated in order from now on"
+            );
+        }
+    }
+
+    /// Whether [`Shader::mark_bake`] marked it.
+    pub(crate) fn shape_bake(&self) -> bool {
+        self.shape_bake.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+#[cfg(windows)]
+impl Shader {
+    /// Whether this is a compute program that tests ray-tracing structure
+    /// nodes ([`victory_shader::bvh::walks_structures`]): its code decoded
+    /// once, at its first pipeline, without translating it.
+    pub(crate) fn walks_structures(&self) -> bool {
+        *self.walks.get_or_init(|| {
+            use victory_shader::{Container, FourCC};
+            self.stage == "compute"
+                && Container::parse(&self.container)
+                    .ok()
+                    .and_then(|c| c.part(FourCC::DXIL).and_then(|part| victory_shader::native_programs(part.data).ok()))
+                    .is_some_and(|programs| programs.iter().any(victory_shader::bvh::walks_structures))
+        })
+    }
 }
 
 /// A translated shader and the console resources its code reads.
@@ -206,12 +267,15 @@ impl Shader {
                         samplers = t.host.samplers.len(),
                         "shader translated"
                     ),
-                    Err(e) => tracing::warn!(
-                        stage = self.stage,
-                        hash = %self.hash,
-                        error = %e,
-                        "shader does not translate; its pipelines' draws are dropped"
-                    ),
+                    Err(e) => {
+                        tracing::warn!(
+                            stage = self.stage,
+                            hash = %self.hash,
+                            error = %e,
+                            "shader does not translate; its pipelines' draws are dropped"
+                        );
+                        wave64_refused(e);
+                    }
                 }
                 done.ok()
             })
@@ -261,6 +325,35 @@ impl Shader {
         let c = Container::parse(&self.container).ok()?;
         let part = c.part(FourCC::DXIL).or(c.part(FourCC::ACCC))?;
         victory_shader::native_programs(part.data).ok()
+    }
+}
+
+/// A wave64 program refused on a host of 32-lane waves. Without a title
+/// profile the translator's roles that give such programs a wave-wide form
+/// play no part, so programs the profile would have had translated are
+/// refused (their dispatches dropped every frame): one line says so, with
+/// the count at 1, 2, 4, 8 and so on.
+#[cfg(windows)]
+fn wave64_refused(error: &str) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static REFUSED: AtomicU64 = AtomicU64::new(0);
+    if !error.contains("no wave32 lowering for this wave64 program") {
+        return;
+    }
+    let n = REFUSED.fetch_add(1, Ordering::Relaxed) + 1;
+    if !n.is_power_of_two() {
+        return;
+    }
+    if victory_profile::get().is_none() {
+        tracing::warn!(
+            refused = n,
+            generic = victory_shader::emit::wave_wide_generic(),
+            "wave64 programs refused on this card's 32-lane waves: no title profile is loaded, so the roles that \
+             give them a wave-wide form (scene_kernel_64, wave_wide, wave_wide_refused, meet_lowering) are off \
+             (VICTORY_WAVE_WIDE_GENERIC=1 tries that form on every such program; untested, off by default)"
+        );
+    } else {
+        tracing::info!(refused = n, "wave64 programs refused on this card's 32-lane waves (a title profile is loaded)");
     }
 }
 
@@ -541,6 +634,8 @@ impl Shader {
             container: Vec::new(),
             ambient: None,
             translated: cell,
+            walks: OnceLock::new(),
+            shape_bake: std::sync::atomic::AtomicBool::new(false),
         })
     }
 }
@@ -755,10 +850,12 @@ pub(crate) fn hold_present() -> bool {
 }
 
 /// Draws and dispatches asked of pipelines left out on purpose since the last
-/// call (ray-tracing passes without the structure builder).
+/// call (ray-tracing passes without the structure builder), and the builder's
+/// own stages dropped while it is off ([`note_builder_off`]; the frame line
+/// counted those as dropped alone).
 #[cfg(windows)]
 pub(crate) fn take_left_out() -> u64 {
-    make::take_left_out()
+    make::take_left_out() + BUILDER_OFF_LINE.swap(0, std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Draws and dispatches dropped since the last [`take_drops`], by reason
@@ -821,11 +918,13 @@ pub(crate) fn note_drop(this: This) {
     #[cfg(not(feature = "diagnostics"))]
     if !drops_each() {
         let frame = crate::frame::current();
+        // `Some(true)`: a new frame, this drop not counted yet; `Some(false)`:
+        // 256 counted, this one among them; `None`: counted, no flush.
         let flush = LOCAL_DROPS.with(|local| {
             let mut local = local.borrow_mut();
             if local.frame != frame {
                 local.frame = frame;
-                return true;
+                return Some(true);
             }
             match local.counts.iter_mut().find(|(p, _, _)| *p == this as usize) {
                 Some((_, _, n)) => *n += 1,
@@ -835,13 +934,20 @@ pub(crate) fn note_drop(this: This) {
                 }
             }
             local.calls += 1;
-            local.calls >= 256
+            (local.calls >= 256).then_some(false)
         });
-        if flush {
+        if let Some(new_frame) = flush {
             flush_local_drops();
-            // The first drop of a new frame, counted after the flush.
-            let why = drop_reason(this);
-            LOCAL_DROPS.with(|local| local.borrow_mut().counts.push((this as usize, why, 1)));
+            if new_frame {
+                // The first drop of a new frame, counted after the flush
+                // (a flush at 256 has counted this one already).
+                let why = drop_reason(this);
+                LOCAL_DROPS.with(|local| {
+                    let mut local = local.borrow_mut();
+                    local.counts.push((this as usize, why, 1));
+                    local.calls += 1;
+                });
+            }
         }
         return;
     }
@@ -919,6 +1025,10 @@ pub(crate) fn note_why(why: String) {
 #[cfg(windows)]
 static BUILDER_OFF: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// [`BUILDER_OFF`] since the frame line's last [`take_left_out`].
+#[cfg(windows)]
+static BUILDER_OFF_LINE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Why [`BUILDER_OFF`]'s dispatches were dropped, as the log says it.
 #[cfg(windows)]
 const BUILDER_OFF_WHY: &str = "a stage of the ray-tracing structure builder, which is off";
@@ -929,6 +1039,7 @@ pub(crate) fn note_builder_off() {
     #[cfg(feature = "diagnostics")]
     crate::capture::op(0, || format!("DROPPED {BUILDER_OFF_WHY}"));
     BUILDER_OFF.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    BUILDER_OFF_LINE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// The drops counted since the last call, most first.
@@ -1190,9 +1301,11 @@ pub fn use_pipeline_cache(dir: std::path::PathBuf) {
 #[cfg(windows)]
 mod journal;
 
-/// Saves the pipeline cache now if anything was added (at the end of a run).
+/// Saves the pipeline cache now if anything was added (at the end of a run), and tells the
+/// pipeline journal the run ends on purpose.
 #[cfg(windows)]
 pub fn save_pipeline_cache() {
+    journal::ending();
     library::save(true);
 }
 

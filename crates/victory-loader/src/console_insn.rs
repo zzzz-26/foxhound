@@ -584,12 +584,20 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
     match what {
         Insn::Ud2 => return 0,
         // The PC's memory is coherent: a write-back has nothing to do. Replaced at this place by
-        // a no-op of its length, so that it does not fault here again; stepped over if not.
+        // a no-op of its length, so that it does not fault here again. Where it cannot be (it
+        // crosses a 16-byte boundary, or `VICTORY_PATCH_CLWB=0`) it is left to the crash
+        // module's handler, which runs a whole write-back loop in one exception (stepping over
+        // one here cost an exception for every cache line of a loop).
         Insn::Clwb => {
+            let nop = clwb_nop(&code[..len]);
+            // (`patch_bytes`' own conditions: one aligned 16 bytes, stored in one go.)
+            if !patches_clwb() || nop.is_none() || (rip & 15) + len > 16 || !std::is_x86_feature_detected!("cmpxchg16b") {
+                return 0;
+            }
             // SAFETY (the patch): the instruction's own bytes at `rip`, in the title's code, which
-            // stays mapped; the no-op does on this PC what CLWB does, nothing.
-            if patches_clwb()
-                && let Some(nop) = clwb_nop(&code[..len])
+            // stays mapped; the no-op does on this PC what CLWB does, nothing. (Not stored when
+            // another thread is replacing it: stepped over.)
+            if let Some(nop) = nop
                 && unsafe { patch_bytes(rip, &code[..len], &nop) }
             {
                 #[cfg(feature = "diagnostics")]
@@ -885,7 +893,8 @@ mod tests {
 
     /// `clwb [rax]; ret` in a page of its own: stepped over and replaced at its first fault, after
     /// which it runs, the page protected as before; one over the end of its sixteen aligned bytes
-    /// (at 30) is stepped over and left alone.
+    /// (at 30) is left alone and to the crash module's handler (0: not handled here), which runs
+    /// a whole write-back loop in one exception.
     #[test]
     fn a_clwb_faults_once() {
         use windows_sys::Win32::System::Memory::{
@@ -903,11 +912,16 @@ mod tests {
             assert_ne!(VirtualProtect(page.cast(), 4096, PAGE_EXECUTE_READ, &mut old), 0);
             let at = page as usize;
             let mut context: CONTEXT = std::mem::zeroed();
-            for rip in [at + 8, at + 30] {
-                context.Rip = rip as u64;
+            context.Rip = at as u64 + 8;
+            if patches_clwb() {
                 assert_eq!(emulate(&mut context), CONTINUE_EXECUTION);
-                assert_eq!(context.Rip, rip as u64 + 4);
+                assert_eq!(context.Rip, at as u64 + 12);
+            } else {
+                assert_eq!(emulate(&mut context), 0);
             }
+            context.Rip = at as u64 + 30;
+            assert_eq!(emulate(&mut context), 0);
+            assert_eq!(context.Rip, at as u64 + 30);
             if patches_clwb() {
                 assert_eq!(std::slice::from_raw_parts(page.add(8), 5), [0x66, 0x0f, 0x1f, 0x00, 0xc3]);
                 // It runs now (the no-op touches no memory, whatever rax holds).

@@ -140,7 +140,9 @@ fn sized() -> bool {
 }
 
 fn send_capacity(size: u64, sized: bool) -> Option<u64> {
-    size.max(if sized { 64 << 10 } else { 8 << 20 }).checked_next_power_of_two()
+    let size = size.max(if sized { 64 << 10 } else { 8 << 20 });
+    const STEP: u64 = 256 << 20;
+    if size <= STEP { size.checked_next_power_of_two() } else { size.div_ceil(STEP).checked_mul(STEP) }
 }
 
 // Requested/assigned bytes and allocation/cache reuse counts. Live capacity
@@ -628,7 +630,18 @@ impl Own {
 
 #[cfg(test)]
 mod tests {
-    use super::{COPY_TASK_BYTES, copy_upload, pack_copy_tasks, stream_fence};
+    use super::{COPY_TASK_BYTES, copy_upload, pack_copy_tasks, send_capacity, stream_fence};
+
+    /// Send memory grows by doubles to 256 MiB, then by 256 MiB.
+    #[test]
+    fn send_memory_grows_by_steps_past_256_mib() {
+        const MIB: u64 = 1 << 20;
+        assert_eq!(send_capacity(0, false), Some(8 * MIB));
+        assert_eq!(send_capacity(9 * MIB, false), Some(16 * MIB));
+        assert_eq!(send_capacity(256 * MIB, false), Some(256 * MIB));
+        assert_eq!(send_capacity(257 * MIB, false), Some(512 * MIB));
+        assert_eq!(send_capacity(1025 * MIB, false), Some(1280 * MIB));
+    }
 
     #[test]
     fn stage8_cache_policy_preserves_recent_buffers_except_emergency() {

@@ -71,6 +71,36 @@ const HEAP_TILES: u32 = 1024;
 /// no heap could be had); uploads recorded again for such a level.
 pub(crate) static STATS: [AtomicU64; 11] = [const { AtomicU64::new(0) }; 11];
 
+/// Why a texture of the shape this takes was made the old way
+/// (`resource.rs` `hosted`), for [`status`].
+#[derive(Clone, Copy)]
+pub(crate) enum FellBack {
+    /// A layout the upload cannot read (an XOR mode, no console layout).
+    Unreadable,
+    /// Under [`floor`].
+    Small,
+    /// It holds every level now: all its memory mapped, no texture starting
+    /// inside it, no view from below level 0.
+    Whole,
+    /// The card refused a texture without memory.
+    Refused,
+    /// The card would not cut it into tiles ([`Tiled::make`]).
+    NotCut,
+}
+
+/// Since the start, by [`FellBack`]: textures made the old way.
+static FELL_BACK: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+/// Since the start: heaps not made for the card's memory past its budget.
+static NO_HEAP_PAST_BUDGET: AtomicU64 = AtomicU64::new(0);
+
+/// A texture of the shape this takes was made the old way, for `why`
+/// (`None`: it was made this way).
+pub(crate) fn fell_back(why: Option<FellBack>) {
+    if let Some(why) = why {
+        FELL_BACK[why as usize].fetch_add(1, Ordering::Relaxed);
+    }
+}
+
 /// Whether textures are made this way: the switch
 /// (`VICTORY_LEVELS_ON_DEMAND=1`; off by default), and a card that reads
 /// zeros from, and drops writes to, levels without memory (tiled resources
@@ -160,6 +190,13 @@ fn take(device: &ID3D12Device, count: u32) -> Option<(ID3D12Heap, usize, Vec<(u3
     let index = match found {
         Some(index) => index,
         None => {
+            // Not with the card's memory past its budget: the level stays
+            // without tiles (the caller records its upload again later).
+            #[cfg(not(test))]
+            if crate::resource::over_budget() {
+                NO_HEAP_PAST_BUDGET.fetch_add(1, Ordering::Relaxed);
+                return None;
+            }
             let desc = D3D12_HEAP_DESC {
                 SizeInBytes: u64::from(HEAP_TILES) * TILE,
                 Properties: D3D12_HEAP_PROPERTIES {
@@ -180,6 +217,7 @@ fn take(device: &ID3D12Device, count: u32) -> Option<(ID3D12Heap, usize, Vec<(u3
                 free: vec![(0, HEAP_TILES)],
             };
             STATS[3].fetch_add(u64::from(HEAP_TILES) * TILE, Ordering::Relaxed);
+            crate::resource::CARD_GROWN.fetch_add(u64::from(HEAP_TILES) * TILE, Ordering::Relaxed);
             match pool.iter().position(Option::is_none) {
                 Some(index) => {
                     pool[index] = Some(fresh);
@@ -688,6 +726,26 @@ pub(crate) fn show_from(desc: &mut D3D12_SHADER_RESOURCE_VIEW_DESC, first: u32, 
 pub(crate) fn status() {
     static BEFORE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
     let s: Vec<u64> = STATS.iter().map(|s| s.load(Ordering::Relaxed)).collect();
+    if !wanted() {
+        return;
+    }
+    // Why textures were made the old way: said whether or not any was made
+    // this way (0.8.3 said nothing until one was, and on the 8 GB cards of
+    // #441 none was).
+    let fell: Vec<u64> = FELL_BACK.iter().map(|n| n.load(Ordering::Relaxed)).collect();
+    tracing::info!(
+        "levels on demand (VICTORY_LEVELS_ON_DEMAND=1): {} textures made so, {} the old way: {} of a layout the upload cannot \
+         read, {} under VICTORY_LEVELS_MIN_KB, {} holding every level when made, {} refused by the card without memory, {} the \
+         card would not cut into tiles; {} heaps not made with the card's memory past its budget",
+        s[4],
+        fell.iter().sum::<u64>(),
+        fell[0],
+        fell[1],
+        fell[2],
+        fell[3],
+        fell[4],
+        NO_HEAP_PAST_BUDGET.load(Ordering::Relaxed),
+    );
     if s[4] == 0 {
         return;
     }
@@ -741,7 +799,7 @@ mod tests {
     use windows::core::{Interface, s};
 
     use super::*;
-    use crate::host::{compile, transition, warp_adapter};
+    use crate::host::{compile_now, transition, warp_adapter};
 
     const SIDE: u32 = 1024;
     const LEVELS: u16 = 11;
@@ -1270,7 +1328,9 @@ void look() {
     /// the title asked returns zero.
     fn the_view_starts_at_the_first_level_with_tiles(rig: &mut Rig) -> Option<()> {
         rig.step = "step 5, the view from the first level with tiles";
-        let cs = compile(LOOK, s!("look"), s!("cs_5_1")).ok()?;
+        // (The test's own program, compiled now: the run's `compile` stops a debug build for a
+        // program not built with the crate.)
+        let cs = compile_now(LOOK, s!("look"), s!("cs_5_1")).ok()?;
         let format = DXGI_FORMAT_R8G8B8A8_UNORM;
         let desc = Rig::desc(format, SIDE, LEVELS, true);
         let layout = rig.footprints(&desc);

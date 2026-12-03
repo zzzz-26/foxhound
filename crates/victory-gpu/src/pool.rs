@@ -494,13 +494,20 @@ impl<B: Clone> Pool<B> {
         allow_grow: bool,
         mut make: impl FnMut() -> Option<B>,
     ) -> Option<(Piece, B, bool)> {
-        self.take_sized(len, align, now, ripe, self.size(), true, |_| true, |_| make())
+        self.take_sized_with(len, align, now, ripe, self.size(), pack_fullest, allow_grow, |_| true, |_| make())
     }
 
     /// Search existing heaps independently of whether growth is allowed.
     /// A hole-only miss must not poison the driver-allocation backoff.
     fn take_sized(&mut self, len: u64, align: u64, now: u64, ripe: Ripe,
-        capacity: u64, grow: bool, mut admit: impl FnMut(u64) -> bool, mut make: impl FnMut(u64) -> Option<B>,
+        capacity: u64, grow: bool, admit: impl FnMut(u64) -> bool, make: impl FnMut(u64) -> Option<B>,
+    ) -> Option<(Piece, B, bool)> {
+        self.take_sized_with(len, align, now, ripe, capacity, pack(), grow, admit, make)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn take_sized_with(&mut self, len: u64, align: u64, now: u64, ripe: Ripe,
+        capacity: u64, pack_fullest: bool, grow: bool, mut admit: impl FnMut(u64) -> bool, mut make: impl FnMut(u64) -> Option<B>,
     ) -> Option<(Piece, B, bool)> {
         // With blocks made ahead, what would be an allocation of its own (and
         // new when the card first reads it) lies in one of those too.
@@ -512,9 +519,9 @@ impl<B: Clone> Pool<B> {
         // First prefer ripe, non-draining blocks. If none fits, a marked
         // ripe block is still preferable to growing or using an unripe heap.
         let mut found = None;
-        if pack() && indexed_pack() {
+        if pack_fullest && indexed_pack() {
             found = self.indexed_fit(len, align, ripe).and_then(|i| Some((i, self.take_from(i, len, align)?)));
-        } else if pack() {
+        } else if pack_fullest {
             // The ripe block with the fewest free bytes that has a place.
             let fullest = self
                 .blocks
@@ -571,7 +578,11 @@ impl<B: Clone> Pool<B> {
                 }
             }
             let empty = self.blocks.iter().flatten().filter(|b| b.free.whole(b.capacity) && b.capacity >= capacity).count();
-            if grow && empty < ripe.ahead && admit(capacity)
+            #[cfg(windows)]
+            let past_budget = self.block_size == 0 && crate::resource::over_budget();
+            #[cfg(not(windows))]
+            let past_budget = false;
+            if grow && !past_budget && empty < ripe.ahead && admit(capacity)
                 && let Some(memory) = self.grow(now, &mut || make(capacity))
             {
                 self.add_sized(memory, ripe.started, capacity);
@@ -1287,7 +1298,7 @@ unsafe fn texture_in_with(
     #[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))]
     let (piece, heap, again) = if let Some(source) = relocate {
         lock(pool).take_relocation(info.SizeInBytes, info.Alignment.max(1), now(), ripe, source)
-    } else { lock(pool).take_sized(info.SizeInBytes, info.Alignment.max(1), now(), ripe, capacity, grow, |bytes| {
+    } else { lock(pool).take_sized_with(info.SizeInBytes, info.Alignment.max(1), now(), ripe, capacity, !grow || pack(), grow, |bytes| {
         let next = crate::resource::texture_growth_permit(pc, bytes);
         let allowed = next.is_some();
         permit.replace(next);
@@ -1316,6 +1327,9 @@ unsafe fn texture_in_with(
             return None;
         }
         _growth.finish(heap.is_some());
+        if heap.is_some() && !pc {
+            crate::resource::CARD_GROWN.fetch_add(block_size, Ordering::Relaxed);
+        }
         heap
     }) }?;
     let mut made: Option<ID3D12Resource> = None;

@@ -49,9 +49,105 @@ fn processes_and_threads(jobs: usize, others: usize, asked: Option<usize>) -> (u
     (processes, jobs.div_ceil(processes))
 }
 
+/// The keys of `early-pipelines.txt`: each line's first field (the runs
+/// write "key run"; older ones the key alone).
+fn early_keys(listed: &str) -> HashSet<&str> {
+    listed.lines().filter_map(|l| l.split_whitespace().next()).collect()
+}
+
+/// A failed worker is enough to omit a recipe from this warm pass. Live
+/// compilation uses the stricter fingerprint-scoped `known::bad_under`.
+fn warm_bad_under(listed: &str, fingerprint: &str) -> HashSet<String> {
+    let mark = format!("fingerprint={fingerprint}");
+    listed.lines().filter(|l| l.split_whitespace().last() == Some(mark.as_str()))
+        .filter_map(|l| l.split_whitespace().next().map(str::to_owned)).collect()
+}
+
 fn folder() -> Result<PathBuf> {
     let cfg = victory_core::Config::load()?;
     Ok(cfg.cache_subdir("shaders")?.with_file_name("pipelines"))
+}
+
+/// The folders the game's files are in: `VICTORY_TITLE_EXE`'s (the launcher
+/// sets it), else the configured game folder.
+fn game_folders() -> Vec<PathBuf> {
+    if let Some(exe) = std::env::var_os("VICTORY_TITLE_EXE").map(PathBuf::from) {
+        return vec![if exe.is_dir() { exe } else { exe.parent().map(Path::to_path_buf).unwrap_or(exe) }];
+    }
+    crate::default_paths(Vec::new()).unwrap_or_default()
+}
+
+/// The title profile's list of pipelines (its `pipelines` table; the file
+/// `VICTORY_PIPELINE_LIST` names in its place): the entries the record lacks
+/// are added, their shaders' containers read from the game's own files, so
+/// that a first start finds them made as those of earlier runs are (see
+/// `known::Seed`). One line says what came of it.
+fn seed(dir: &Path) -> Result<()> {
+    let list = match std::env::var_os("VICTORY_PIPELINE_LIST") {
+        Some(file) => std::fs::read(&file)
+            .with_context(|| format!("VICTORY_PIPELINE_LIST {}", Path::new(&file).display()))?,
+        None => {
+            let Some(profile) = victory_profile::get() else { return Ok(()) };
+            if !profile.table_names().contains(&"pipelines") {
+                return Ok(());
+            }
+            profile.table("pipelines").map_err(|e| anyhow::anyhow!("{e}"))?
+        }
+    };
+    let began = Instant::now();
+    std::fs::create_dir_all(dir)?;
+    let mut seed = known::Seed::open(dir, &list);
+    let mut folders = Vec::new();
+    if seed.shaders().0 > 0 {
+        folders = game_folders();
+        'walk: for root in &folders {
+            for entry in walkdir::WalkDir::new(root).into_iter().filter_map(Result::ok) {
+                if !entry.file_type().is_file()
+                    || !crate::translate::may_hold_shaders(entry.path())
+                    || entry.metadata().map_or(0, |m| m.len()) > crate::shader::MAX_FILE
+                {
+                    continue;
+                }
+                let Ok(data) = std::fs::read(entry.path()) else { continue };
+                for source in crate::shader::sources(&data) {
+                    let Some(bytes) = source.bytes() else { continue };
+                    // A packed record as unpacked, or cut to its header's size;
+                    // one stored as is runs on to the end of its file.
+                    let whole = matches!(source, crate::shader::Source::Packed(_)).then_some(&bytes[..]);
+                    for container in whole.into_iter().chain(crate::shader::exact(&bytes)) {
+                        let hash = *blake3::hash(container).as_bytes();
+                        if seed.wants(&hash) {
+                            seed.add_shader(&hash, container)?;
+                        }
+                    }
+                }
+                let (wanted, found) = seed.shaders();
+                if found == wanted {
+                    break 'walk;
+                }
+            }
+        }
+    }
+    let (wanted, found) = seed.shaders();
+    let s = seed.finish()?;
+    let looked = if wanted == 0 {
+        String::new()
+    } else if folders.is_empty() {
+        format!(" (no game folder to read their {wanted} shaders from)")
+    } else {
+        format!(" ({found} of {wanted} shaders found)")
+    };
+    let malformed = if s.malformed > 0 { format!(", {} that do not read", s.malformed) } else { String::new() };
+    println!(
+        "title profile pipelines: {} listed, {} in the record already, {} added, \
+         {} without their shaders in the game's files{looked}{malformed}, {:.1} s",
+        s.listed,
+        s.there,
+        s.added,
+        s.without_shaders,
+        began.elapsed().as_secs_f64()
+    );
+    Ok(())
 }
 
 pub fn run(
@@ -68,6 +164,9 @@ pub fn run(
     crate::title_profile::load_configured(&[]);
     if let Some(these) = these {
         return make(&dir, &these, threads.unwrap_or(1));
+    }
+    if let Err(e) = seed(&dir) {
+        println!("title profile pipelines: not added ({e:#})");
     }
     let began = Instant::now();
     victory_hle::known_pipelines::use_translations(dir.with_file_name("shaders"));
@@ -89,17 +188,18 @@ pub fn run(
         }
     }
     let bad = std::fs::read_to_string(&bad_file).unwrap_or_default();
-    let bad = known::bad_under(&bad, &fingerprint);
+    let bad = warm_bad_under(&bad, &fingerprint);
     let early = std::fs::read_to_string(dir.join("early-pipelines.txt")).unwrap_or_default();
-    let early: HashSet<&str> = early.lines().filter_map(|line| line.split_whitespace().next()).collect();
-    // Those earlier runs drew with first, the others in no order (by key).
+    let early = early_keys(&early);
+    // Those earlier runs drew with first, the others in the record's order (a
+    // title profile's list puts those its runs drew with first).
     let mut all: Vec<usize> = (0..keys.len())
         .filter(|&n| {
             let key = keys[n].as_str();
             !key.is_empty() && (again || !done.contains(key)) && !bad.contains(key) && (!used || early.contains(key))
         })
         .collect();
-    all.sort_by_key(|&n| (!early.contains(keys[n].as_str()), &keys[n]));
+    all.sort_by_key(|&n| (!early.contains(keys[n].as_str()), n));
     all.truncate(limit.unwrap_or(usize::MAX));
     let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
     let jobs = jobs.unwrap_or(cores * 2 / 3).max(1);
@@ -150,18 +250,33 @@ pub fn run(
         let _ = writeln!(lock(&bad_out), "{} {why} fingerprint={fingerprint}", keys[n]);
         lock(&state).2 += 1;
     };
+    // A process that ends before it begins any pipeline (it cannot start: a
+    // DLL, memory) says nothing of the pipelines: tried once more, then the
+    // warm stops rather than blame pipeline after pipeline.
+    let cannot_start = AtomicBool::new(false);
     std::thread::scope(|s| -> Result<()> {
         let mut workers = Vec::new();
         for _ in 0..processes.min(chunks.len()) {
             workers.push(s.spawn(|| -> Result<()> {
-                while let Some(&chunk) = chunks.get(next.fetch_add(1, Ordering::Relaxed)) {
+                while !cannot_start.load(Ordering::Relaxed) && let Some(&chunk) = chunks.get(next.fetch_add(1, Ordering::Relaxed)) {
                     let mut rest: Vec<usize> = chunk.to_vec();
-                    while !rest.is_empty() {
+                    let mut ended_early = 0;
+                    while !rest.is_empty() && !cannot_start.load(Ordering::Relaxed) {
                         let (made, begun, ended) = child(&rest, threads, &keys, &offsets, each)?;
                         let Some(why) = ended else { break };
                         rest.retain(|n| !made.contains(n));
-                        if rest.is_empty() { break; }
-                        anyhow::ensure!(!begun.is_empty(), "warm worker ended without an active recipe: {why}");
+                        if begun.is_empty() && made.is_empty() {
+                            ended_early += 1;
+                            if ended_early >= 2 && !cannot_start.swap(true, Ordering::Relaxed) {
+                                println!("warm processes end before they begin a pipeline ({why}): the warm stops; no pipeline is counted bad");
+                            }
+                            continue;
+                        }
+                        ended_early = 0;
+                        if begun.is_empty() {
+                            // Ended between pipelines: none is to blame; the rest again.
+                            continue;
+                        }
                         // Those it was making: each made again alone, so that only
                         // the one the compiler fails on is counted bad.
                         rest.retain(|n| !begun.contains(n));
@@ -186,6 +301,7 @@ pub fn run(
         }
         Ok(())
     })?;
+    anyhow::ensure!(!cannot_start.load(Ordering::Relaxed), "warm workers could not start; no pipeline counted bad");
     let (mut times, refused, crashed) = state.into_inner().unwrap_or_else(|e| e.into_inner());
     times.sort_by(f64::total_cmp);
     let at = |q: f64| times.get((times.len() as f64 * q) as usize).copied().unwrap_or(0.0);
@@ -207,7 +323,7 @@ fn store_pipelines(dir: &Path, jobs: Option<usize>, limit: Option<usize>, used: 
     let early = std::fs::read_to_string(dir.join("early-pipelines.txt")).unwrap_or_default();
     let early: HashSet<&str> = early.lines().filter_map(|line| line.split_whitespace().next()).collect();
     let bad = std::fs::read_to_string(dir.join("warm-bad.txt")).unwrap_or_default();
-    let bad = known::bad_under(&bad, &known::fingerprint());
+    let bad = warm_bad_under(&bad, &known::fingerprint());
     // The driver-cache manifest does not prove the native library has an
     // entry. Probe the actual library on every explicit store run.
     let mut selected: Vec<_> = (0..keys.len())
@@ -251,6 +367,8 @@ fn child(
         const IDLE_PRIORITY_CLASS: u32 = 0x40;
         Command::new(exe)
             .args(["warm", "--threads", &threads.max(1).to_string(), "--these", &list.join(",")])
+            // The title's executable and its hash: each child would hash it again.
+            .envs(crate::title_profile::child_env())
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -357,7 +475,15 @@ fn make(dir: &Path, these: &str, threads: usize) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::processes_and_threads;
+    use super::{early_keys, processes_and_threads};
+
+    /// Lines of "key run" and of a key alone both give the key.
+    #[test]
+    fn early_pipelines_are_keyed_by_the_first_field() {
+        let keys = early_keys("aa11 7\nbb22\n\ncc33 12  \n");
+        assert_eq!(keys.len(), 3);
+        assert!(keys.contains("aa11") && keys.contains("bb22") && keys.contains("cc33"));
+    }
 
     /// At most eight processes, fewer while others of this program run, as many
     /// at once as asked; `VICTORY_WARM_PROCESSES` wins.

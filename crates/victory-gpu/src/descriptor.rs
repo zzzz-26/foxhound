@@ -663,6 +663,7 @@ pub(crate) fn sync_heaps() {
                     }
                 }
                 if first_slot >= u64::from(mirrored_count) {
+                    host::title_page_past_share(first_slot, mirrored_count);
                     let past = ((to - start as usize) as u64).div_ceil(step) - first_slot;
                     host::texture_slots_past_share(past, ((to - start as usize) as u64).div_ceil(step).saturating_sub(1));
                 }

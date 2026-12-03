@@ -406,6 +406,19 @@ pub(super) mod devices {
 
         /// Look for new pads, drop the ones whose reader has left.
         fn enumerate(&mut self) {
+            // A pad whose reader stopped is opened again at the next look (its "on raw HID" line
+            // is said once a path): said once a path too, so a reader that keeps dying shows.
+            for pad in self.pads.iter().filter(|p| !p.alive.load(Ordering::Relaxed)) {
+                static STOPPED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+                let mut stopped = STOPPED.lock().unwrap_or_else(|e| e.into_inner());
+                if !stopped.contains(&pad.path) {
+                    stopped.push(pad.path.clone());
+                    tracing::warn!(
+                        path = %pad.path,
+                        "a Sony pad's reader stopped: the pad is opened again once a second (said once a pad; a remapper such as DS4Windows or Steam Input may hold it)"
+                    );
+                }
+            }
             self.pads.retain(|p| p.alive.load(Ordering::Relaxed));
             if self.enumerated.is_some_and(|at| at.elapsed() < ENUM_EVERY) {
                 return;

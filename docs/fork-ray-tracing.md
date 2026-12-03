@@ -152,6 +152,20 @@ dispatches, faults and what came.
   of two boxes entered at the same distance, and the result for a ray exactly
   through an edge.
 
+## While no structures are built
+
+- **Hit resolves left out.** The programs that resolve ray hits find nothing to resolve, so they are left out of
+  play: the title profile's `rt_resolve` programs, or, without a profile, the compute programs whose code tests
+  structure nodes (one line counts them; `VICTORY_RT_WALKS=1` runs them).
+- **Shadow rays.** The title profile's `shadow_rays` programs answer "occluded" while no structures are built.
+  `VICTORY_SHADOW_RAYS_LIT=1` tests them as other rays are (a translation change); one line a run names the
+  programs.
+- **Hardware ray tracing** (`VICTORY_HW_RT=1`, off) builds the card's own structures; it needs DXR tier 1.1 and
+  shader model 6.5. `VICTORY_HW_RT_LIFT=shadows` lifts the walks of the profile's `shadow_rays` programs to ray
+  queries. It follows the host's decision: on a card without the tier, or with the route off, those programs keep
+  the software walk. Without a title profile there is nothing to lift. `VICTORY_HW_RT_LIFT=report` and
+  `VICTORY_HW_RT_CENSUS=1` only count.
+
 ## Without rays: the stand-in (`crates/victory-gpu/src/ambient.rs`)
 
 Without structures every ray misses. The program's program that resolves the
@@ -176,8 +190,16 @@ fork's constant.
 | `VICTORY_AMBIENT=constant:<level>` | the same light everywhere |
 | `VICTORY_AMBIENT_SHADE=<strength>,<metres>` | the creases (1,0.6) |
 | `VICTORY_AMBIENT_AIR=<multiple>` | what the air scatters is bounded by a multiple of the light around (off: a brown veil can stay in lit interiors) |
+| `VICTORY_AMBIENT_FLOOR=<level>` | a floor under the estimate in close views; the view's distance is measured from the scene's depth in the resolve pass (off) |
+| `VICTORY_AMBIENT_FILTER=1\|2` | probe light of the colours the program's leftovers have is dropped: `1` (the default) magenta and deep blue, `2` also neon green |
+| `VICTORY_AMBIENT_SHAPE=1` | without a title profile, the passes are looked for by shape (off by default: the rule found other programs than the profile names) |
 
 It is off while the builder runs.
+
+Which programs are the resolve, the radiance cache and the air pass: the title profile's names. Without a profile
+they are found by the places their tables bind; the radiance and air passes are followed only while one program
+alone has their shape. With a profile, the first matches are compared with its names in the log, so the rule can be
+checked. A warning says when "Dark areas" is on and nothing was found after about 1,800 frames.
 
 ## Where to look
 

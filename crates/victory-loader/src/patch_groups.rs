@@ -79,7 +79,7 @@ pub unsafe fn apply_mapped(profile: &Profile, group: &str, values: &Values, base
         let mut old = 0;
         // SAFETY: bytes of a site checked above; nothing runs them yet.
         if unsafe { VirtualProtect(at as *const _, bytes.len(), PAGE_EXECUTE_READWRITE, &mut old) } == 0 {
-            for &(at, len, old) in &opened {
+            for &(at, len, old) in opened.iter().rev() {
                 let mut was = 0;
                 // SAFETY: put back as it was.
                 unsafe { VirtualProtect(at as *const _, len, old, &mut was) };
@@ -89,16 +89,24 @@ pub unsafe fn apply_mapped(profile: &Profile, group: &str, values: &Values, base
         }
         opened.push((at, bytes.len(), old));
     }
+    // Every run written before any protection is put back: two runs in one
+    // page share its protection, and putting back the first's would leave
+    // the second's bytes unwritable.
     let mut written = 0;
-    for ((_, bytes), &(at, len, old)) in runs.iter().zip(&opened) {
-        // SAFETY: made writable above; put back after.
+    for ((_, bytes), &(at, len, _)) in runs.iter().zip(&opened) {
+        // SAFETY: made writable above.
+        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), at as *mut u8, len) };
+        written += len;
+    }
+    // Put back last to first: a page's first run holds what it was before
+    // any of them, and is put back last.
+    for &(at, len, old) in opened.iter().rev() {
+        // SAFETY: put back as it was; the bytes are written.
         unsafe {
-            std::ptr::copy_nonoverlapping(bytes.as_ptr(), at as *mut u8, len);
             let mut was = 0;
             VirtualProtect(at as *const _, len, old, &mut was);
             FlushInstructionCache(GetCurrentProcess(), at as *const _, len);
         }
-        written += len;
     }
     tracing::info!(group, written, "title profile: patch group applied");
     Ok(written)

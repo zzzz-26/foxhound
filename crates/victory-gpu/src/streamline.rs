@@ -17,7 +17,7 @@
 //!   the latency markers Frame Generation needs (Reflex on). Needs the line
 //!   of submissions (`VICTORY_THIN=1` or `VICTORY_ASYNC_SUBMIT=1`).
 //! - `VICTORY_STREAMLINE_DIR`: the folder of `sl.interposer.dll`, its plugins
-//!   and NGX's DLLs (default [`DEFAULT_DIR`]).
+//!   and NGX's DLLs (none by default: DLSS and its frame generation then stay off).
 //!
 //! Anything missing (the folder, a signature, a feature on this GPU, the
 //! device hand-over) leaves the title's own upscaling and our plain present
@@ -46,8 +46,6 @@ use windows::core::Interface;
 
 use crate::object::Object;
 
-/// Where `sl.interposer.dll` is looked for without `VICTORY_STREAMLINE_DIR`.
-pub const DEFAULT_DIR: &str = r"C:\dev\sdk\streamline-sdk-v2.14.16\bin\x64";
 const INTERPOSER: &str = "sl.interposer.dll";
 /// The project id NGX is given (engine "custom", no NVIDIA application id).
 const PROJECT_ID: &CStr = c"6f0d7b2e-3a41-4c1e-9b57-2d8e4f1a9c30";
@@ -86,10 +84,6 @@ pub struct Asked {
     /// `VICTORY_FSR_UPSCALE`: AMD's PC upscaler in DLSS's place ([`fsr_upscale`]).
     pub fsr_upscale: fsr_upscale::Asked,
     pub fidelityfx_dir: PathBuf,
-    /// The Series S profile (`VICTORY_CONSOLE=series-s`, set by the runner). Without DLSS the
-    /// title's own FidelityFX upscales, made for the Series S sizes only: FSR 3 frame generation,
-    /// which needs that upscaling, runs on Series X with DLSS only.
-    pub series_s: bool,
 }
 
 impl Asked {
@@ -118,7 +112,7 @@ impl Asked {
             framegen,
             mode,
             preset,
-            dir: var("VICTORY_STREAMLINE_DIR").map_or_else(|| PathBuf::from(DEFAULT_DIR), PathBuf::from),
+            dir: var("VICTORY_STREAMLINE_DIR").map(PathBuf::from).unwrap_or_default(),
             jitter: plan::pair(var("VICTORY_DLSS_JITTER").as_deref()),
             mvec: plan::pair(var("VICTORY_DLSS_MV").as_deref()),
             reactive: var("VICTORY_DLSS_REACTIVE").is_none_or(|v| v.trim() != "0"),
@@ -128,12 +122,18 @@ impl Asked {
             fsr_framegen,
             fsr_upscale,
             fidelityfx_dir: fsr::dir_from_env(),
-            series_s: crate::console::current() == crate::console::Console::SeriesS,
         })
     }
 
     pub fn any(&self) -> bool {
         self.dlss || self.framegen || self.fsr_upscale != fsr_upscale::Asked::Off
+    }
+
+    /// Whether anything asked for comes from Streamline (DLSS, its frame generation): AMD's
+    /// upscaler and frame generation alone load no Streamline (0.8.3 tried a folder of its
+    /// developers' and logged that the title's own upscaling ran).
+    pub fn streamline(&self) -> bool {
+        self.dlss || self.framegen
     }
 }
 
@@ -488,11 +488,41 @@ pub(crate) fn title_presents(frame: u64) {
 // left to the title; presents with frame generation on and off, frames it
 // reported shown; and in all.
 static EVALUATED: AtomicU64 = AtomicU64::new(0);
-/// Upscalings in a row that DLSS answered "out of VRAM" (back to 0 with one that worked), and
-/// how many of them take the budget a step down (`crate::host::dlss_out_of_memory`): a
-/// second's worth at 30 fps.
-static OUT_OF_VRAM_RUN: AtomicU64 = AtomicU64::new(0);
-const OUT_OF_VRAM_RUN_STEP: u64 = 30;
+/// DLSS's "out of VRAM" answers in the present window of upscalings: the upscalings counted (high
+/// 32 bits) and the failures among them (low 32). [`OUT_OF_VRAM_STEP`] failures within
+/// [`OUT_OF_VRAM_WINDOW`] upscalings (about four seconds at 30 fps) take the budget a step down
+/// (`crate::host::dlss_out_of_memory`); a window without that many starts again. (0.8.3 needed
+/// them all in a row, so failures with a success between them never stepped it down.)
+static OUT_OF_VRAM: AtomicU64 = AtomicU64::new(0);
+const OUT_OF_VRAM_STEP: u64 = 30;
+const OUT_OF_VRAM_WINDOW: u64 = 120;
+
+/// [`OUT_OF_VRAM`] after one more upscaling (`out_of_vram`: DLSS answered so), and whether the
+/// budget comes a step down now.
+fn out_of_vram_next(state: u64, out_of_vram: bool) -> (u64, bool) {
+    let (seen, failed) = ((state >> 32) + 1, (state & 0xffff_ffff) + u64::from(out_of_vram));
+    if failed >= OUT_OF_VRAM_STEP {
+        return (0, true);
+    }
+    if seen >= OUT_OF_VRAM_WINDOW {
+        return (0, false);
+    }
+    ((seen << 32) | failed, false)
+}
+
+/// An upscaling's answer into [`OUT_OF_VRAM`]: the budget a step down when a window holds enough
+/// "out of VRAM".
+fn note_out_of_vram(out_of_vram: bool) {
+    let mut step = false;
+    let _ = OUT_OF_VRAM.fetch_update(Relaxed, Relaxed, |state| {
+        let (next, now) = out_of_vram_next(state, out_of_vram);
+        step = now;
+        Some(next)
+    });
+    if step {
+        crate::host::dlss_out_of_memory();
+    }
+}
 static FAILED: AtomicU64 = AtomicU64::new(0);
 static FORWARDED: AtomicU64 = AtomicU64::new(0);
 static FG_ON: AtomicU64 = AtomicU64::new(0);
@@ -512,7 +542,11 @@ static CHECKING: AtomicBool = AtomicBool::new(false);
 /// Cumulative generated frames while a frame-generation feature is active.
 pub(crate) fn generated_frames() -> Option<u64> {
     if FG_ACTIVE.load(Acquire) && FG_READY.load(Acquire) && SWAP_CHAIN_PROXIED.load(Acquire) {
-        Some(FG_SHOWN_ALL.load(Relaxed))
+        // The frames it showed count each present's own frame too (two a present at 2x):
+        // the generated ones are those past one a present with it on. (The counter adds
+        // them to the rendered rate: with all shown frames it read 71 for 24 rendered and
+        // 48 shown.)
+        Some(FG_SHOWN_ALL.load(Relaxed).saturating_sub(FG_ON_ALL.load(Relaxed)))
     } else {
         fsr::generated_frames()
     }
@@ -523,7 +557,7 @@ pub(crate) fn generated_frames() -> Option<u64> {
 /// title's imports are bound. Fails soft: what is not there is logged and
 /// left off.
 pub fn init(asked: &Asked) -> Available {
-    let available = if !asked.any() {
+    let available = if !asked.streamline() {
         Available::default()
     } else {
         match load_and_init(asked, true) {
@@ -581,6 +615,9 @@ pub fn init(asked: &Asked) -> Available {
 }
 
 fn load_and_init(asked: &Asked, require_line: bool) -> Result<Available, String> {
+    if asked.dir.as_os_str().is_empty() {
+        return Err("no Streamline folder was given (VICTORY_STREAMLINE_DIR, the launcher's Streamline folder)".to_owned());
+    }
     let path = std::path::absolute(asked.dir.join(INTERPOSER)).map_err(|e| e.to_string())?;
     if !path.is_file() {
         return Err(format!("no {INTERPOSER} in that folder (VICTORY_STREAMLINE_DIR)"));
@@ -1113,19 +1150,29 @@ pub fn upscale(up: &Upscale) -> Taken {
             if framegen {
                 note(host, &up, id);
             }
+            // A failed upscaling falls back to the plain stretch of the scene over the output: the
+            // title's own upscaling does not run for this frame (`Taken::Dlss`), so without it the
+            // output kept the frame before (`VICTORY_UPSCALE_FALLBACK=0`: as in 0.8.3).
             if fsr_up {
-                return fsr_evaluate(host, &up, id);
+                return fsr_evaluate(host, &up, id) || upscale_fallback() && stretch_evaluate(host, &up);
             }
             if stretch_up {
                 return stretch_evaluate(host, &up);
             }
-            dlss && evaluate(host, &up, id)
+            dlss && (evaluate(host, &up, id) || upscale_fallback() && stretch_evaluate(host, &up))
         }),
     );
     if !asked {
         return Taken::No("the title's list records nowhere (no host list)");
     }
     if dlss || fsr_up || stretch_up { Taken::Dlss } else { Taken::Noted }
+}
+
+/// Whether a failed DLSS or FSR upscaling falls back to the plain stretch (on;
+/// `VICTORY_UPSCALE_FALLBACK=0`: the output keeps the frame before, as in 0.8.3).
+fn upscale_fallback() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_UPSCALE_FALLBACK").is_none_or(|v| v != "0"))
 }
 
 /// The title's own upscaling ran for this reason.
@@ -1533,15 +1580,12 @@ fn record(list: *mut c_void, textures: &Textures, camera: &plan::Camera, pre_exp
     inputs.extend(tags.iter_mut().map(|t| std::ptr::from_ref(&t.base)));
     // SAFETY: an open command list; inputs that live through the call.
     let code = unsafe { (sl.evaluate_feature)(abi::FEATURE_DLSS, token, inputs.as_ptr(), inputs.len() as u32, list) };
+    // Out of the card's memory often enough within a window of upscalings: the budget comes down
+    // a step (and again after as many more, up to the host's most).
+    note_out_of_vram(code == abi::RESULT_OUT_OF_VRAM);
     if code != 0 {
-        // Out of the card's memory, a second's worth of upscalings in a row: the budget comes
-        // down a step (and again after as many more, up to the host's most).
-        if code == abi::RESULT_OUT_OF_VRAM && (OUT_OF_VRAM_RUN.fetch_add(1, Relaxed) + 1).is_multiple_of(OUT_OF_VRAM_RUN_STEP) {
-            crate::host::dlss_out_of_memory();
-        }
         return Err(format!("slEvaluateFeature: {} ({code})", abi::result_name(code)));
     }
-    OUT_OF_VRAM_RUN.store(0, Relaxed);
     crate::host::dlss_memory_fine();
     if let Some(began) = began {
         spent(T_UPSCALE, began);
@@ -1575,7 +1619,7 @@ pub(crate) fn interface_composite(pipeline: &crate::pipeline::host::HostPipeline
     if !*ANY.get_or_init(|| crate::title::has("interface_composite", "telling the picture before the interface apart (frame generation)")) {
         return false;
     }
-    crate::title::hashes("interface_composite").iter().all(|hash| pipeline.stages.iter().any(|s| s.shader.hash == *hash))
+    crate::title::all_held("interface_composite", |hash| pipeline.stages.iter().any(|s| s.shader.hash == hash))
 }
 
 /// Whether draws are looked at for the colour without the interface: frame
@@ -2452,5 +2496,45 @@ pub(crate) fn line(frames: f64) {
                 "DLSS Frame Generation, colour without the interface, last ten lines: {copies} copies in front of the title's interface composite, {tagged} presents tagged with one, {missing} presents with frame generation on had none; {composites} interface composite draws into a presented texture ({again} after a copy in their list), {others} draws of other pipelines into one"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod out_of_vram_tests {
+    use super::{OUT_OF_VRAM_STEP, OUT_OF_VRAM_WINDOW, out_of_vram_next};
+
+    /// Feeds `answers` (true: out of VRAM) from an empty window; the upscalings after which the
+    /// budget stepped down.
+    fn steps(answers: impl IntoIterator<Item = bool>) -> Vec<usize> {
+        let mut state = 0;
+        let mut at = Vec::new();
+        for (k, oom) in answers.into_iter().enumerate() {
+            let (next, step) = out_of_vram_next(state, oom);
+            state = next;
+            if step {
+                at.push(k);
+            }
+        }
+        at
+    }
+
+    #[test]
+    fn failures_between_successes_step_the_budget_down() {
+        // Every other upscaling out of VRAM: never 30 in a row, 30 within the window; a step at
+        // each 30th failure, the window starting again after each.
+        let alternating = (0..OUT_OF_VRAM_WINDOW as usize).map(|k| k % 2 == 0);
+        let first = 2 * (OUT_OF_VRAM_STEP as usize - 1);
+        assert_eq!(steps(alternating), vec![first, first + 2 * OUT_OF_VRAM_STEP as usize]);
+    }
+
+    #[test]
+    fn thirty_in_a_row_still_step_it_down_once() {
+        assert_eq!(steps(std::iter::repeat_n(true, OUT_OF_VRAM_STEP as usize)), vec![OUT_OF_VRAM_STEP as usize - 1]);
+    }
+
+    #[test]
+    fn rare_failures_never_do() {
+        // One in five: 24 within a window of 120, then the window starts again.
+        assert!(steps((0..10 * OUT_OF_VRAM_WINDOW as usize).map(|k| k % 5 == 0)).is_empty());
     }
 }

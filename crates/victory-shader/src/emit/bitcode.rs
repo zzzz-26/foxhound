@@ -435,6 +435,12 @@ impl Module {
 
     fn push(&mut self, block: usize, ty: Ty, op: Op) -> V {
         let block = self.follow(block);
+        self.push_in(block, ty, op)
+    }
+
+    /// [`Module::push`] into `block` itself, whatever [`Module::continues`] says of it: for passes
+    /// over the finished function, which name blocks as they are.
+    fn push_in(&mut self, block: usize, ty: Ty, op: Op) -> V {
         let i = self.insts.len() as u32;
         self.insts.push(Inst { ty, op });
         // Terminators are kept apart, so a block can still grow at its end.
@@ -596,7 +602,13 @@ impl Module {
                     }
                 }
             }
-            let init = self.load(b, p);
+            // In `b` itself, at the end of what was before the atomic: a block a meet closed
+            // during the lowering is redirected (`continues`), and `load` would put this in the
+            // block it leads to, after its use in the loop's phi.
+            let TypeDef::Ptr(pointee, _) = self.types[self.type_of(p).0 as usize] else {
+                panic!("an atomic on a non-pointer")
+            };
+            let init = self.push_in(b, pointee, Op::Load(p));
             self.terminate(b, Term::Br(lp));
             // The atomic's own slot is the loop's phi, the old value: what
             // read the atomic's result reads it.
@@ -1434,6 +1446,21 @@ mod tests {
         assert_ne!(m.write(), plain);
         // Nothing is left to do.
         assert_eq!(m.atomic_subtracts(), 0);
+        // A block a meet closed during the lowering (redirected to `join`): each loop's first
+        // load is still in the block before its loop, where the loop's phi says it comes from.
+        let (mut m, entry, join, ..) = build();
+        m.continues(entry, join);
+        assert_eq!(m.atomic_subtracts(), 2);
+        for block in 0..m.blocks.len() {
+            let Some(Term::Br(lp)) = m.blocks[block].term else {
+                continue;
+            };
+            let Some(Term::CondBr(..)) = m.blocks[lp].term else {
+                continue;
+            };
+            let last = *m.blocks[block].body.last().expect("the first load");
+            assert!(matches!(m.insts[last as usize].op, Op::Load(_)), "the first load ends the block before the loop");
+        }
         // The other spellings of a negation.
         let (mut m, entry, _, _, _, (neg, x)) = build();
         let V::Inst(n) = neg else { unreachable!() };

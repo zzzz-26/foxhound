@@ -11,7 +11,9 @@ const EVERY: Duration = Duration::from_millis(500);
 const GLYPH: (u32, u32) = (5, 7);
 const CELL: (u32, u32) = (6, 9);
 const COLUMNS: u32 = 14;
-const LINES: u32 = 2;
+/// The frame rate, the frame rate with generated frames, and the pipelines
+/// being made.
+const LINES: u32 = 3;
 const RIM: u32 = 3;
 const UPLOADS: usize = 4;
 
@@ -33,7 +35,10 @@ const fn glyph(c: u8) -> [u8; 7] {
         b'F' => [0b11111, 0b10000, 0b10000, 0b11110, 0b10000, 0b10000, 0b10000],
         b'G' => [0b01111, 0b10000, 0b10000, 0b10011, 0b10001, 0b10001, 0b01111],
         b'I' => [0b01110, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110],
+        b'K' => [0b10001, 0b10010, 0b10100, 0b11000, 0b10100, 0b10010, 0b10001],
+        b'M' => [0b10001, 0b11011, 0b10101, 0b10101, 0b10001, 0b10001, 0b10001],
         b'N' => [0b10001, 0b11001, 0b11001, 0b10101, 0b10011, 0b10011, 0b10001],
+        b'.' => [0b00000, 0b00000, 0b00000, 0b00000, 0b00000, 0b01100, 0b01100],
         b'P' => [0b11110, 0b10001, 0b10001, 0b11110, 0b10000, 0b10000, 0b10000],
         b'S' => [0b01111, 0b10000, 0b10000, 0b01110, 0b00001, 0b00001, 0b11110],
         b'T' => [0b11111, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100],
@@ -43,6 +48,21 @@ const fn glyph(c: u8) -> [u8; 7] {
     }
 }
 
+/// A frame rate in three columns: one decimal below 1 (`0.3`, not a `0`
+/// that reads as a stopped picture), else whole.
+fn rate(fps: f64) -> String {
+    if fps < 0.95 {
+        format!("{:.1}", fps.max(0.0))
+    } else {
+        format!("{:>3}", fps.round().clamp(0.0, 999.0) as u32)
+    }
+}
+
+/// The pipelines being made, within the line's columns.
+fn making_line(making: u64) -> String {
+    format!("MAKING {:>7}", making.min(9_999_999))
+}
+
 fn size(scale: u32) -> (u32, u32) {
     (
         (COLUMNS * CELL.0 + 2 * RIM) * scale,
@@ -50,8 +70,25 @@ fn size(scale: u32) -> (u32, u32) {
     )
 }
 
+/// The overlay's scale for a back buffer `height` tall: `VICTORY_FPS_SCALE`
+/// (1 to 4) when set, else [`scale_for`].
 fn scale(height: u32) -> u32 {
-    (height / 540).max(1)
+    static ASKED: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    ASKED
+        .get_or_init(|| scale_asked(std::env::var("VICTORY_FPS_SCALE").ok().as_deref()))
+        .unwrap_or_else(|| scale_for(height))
+}
+
+/// One up to 1440p, two from 2160p: at two, the two stacked lines at 1080p
+/// and 1440p covered the game's own status bar in the same corner (issue
+/// #493; the change as PR #512 proposed it, by kwaadrat).
+fn scale_for(height: u32) -> u32 {
+    (height / 1080).max(1)
+}
+
+/// `VICTORY_FPS_SCALE`'s value, 1 to 4 (a number outside is brought in).
+fn scale_asked(value: Option<&str>) -> Option<u32> {
+    value?.trim().parse::<u32>().ok().map(|s| s.clamp(1, 4))
 }
 
 fn colours(format: DXGI_FORMAT) -> Option<[&'static [u8]; 2]> {
@@ -172,9 +209,10 @@ pub(super) struct Overlay {
 /// than the presents that can be in flight.
 const RETIRE_AFTER: u64 = 16;
 
-/// The counter is shown with the launcher's "Statistics on screen" row only
-/// (`VICTORY_FPS_OVERLAY=1`, or `VICTORY_PANEL=1`, which that row sets); off
-/// by default, so nothing is drawn over the picture unasked.
+/// The counter is shown with the launcher's "Frame-rate counter" row
+/// (`VICTORY_FPS_OVERLAY=1`) or its "Statistics on screen" row
+/// (`VICTORY_PANEL=1`); off by default, so nothing is drawn over the picture
+/// unasked.
 fn on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| crate::switch::on("VICTORY_FPS_OVERLAY") || crate::switch::on("VICTORY_PANEL"))
@@ -217,16 +255,17 @@ impl Overlay {
             })
         });
         self.lines.clear();
-        self.lines.push(format!(
-            "NATIVE {:>3} FPS",
-            native_fps.round().clamp(0.0, 999.0) as u32
-        ));
+        self.lines.push(format!("NATIVE {} FPS", rate(native_fps)));
         if let Some(generated_fps) = generated_fps {
-            let shown_fps = native_fps + generated_fps;
-            self.lines.push(format!(
-                "FG {:>3} FPS",
-                shown_fps.round().clamp(0.0, 999.0) as u32
-            ));
+            self.lines.push(format!("FG {} FPS", rate(native_fps + generated_fps)));
+        }
+        // While pipelines are made, a frame rate near 0 says why.
+        #[cfg(windows)]
+        let making = crate::pipeline::making();
+        #[cfg(not(windows))]
+        let making = 0;
+        if making > 0 {
+            self.lines.push(making_line(making));
         }
         self.changed = true;
         self.frames = 0;
@@ -330,8 +369,15 @@ mod tests {
 
     #[test]
     fn fps_overlay_text_fits_its_box_and_uses_supported_glyphs() {
-        for line in ["NATIVE 999 FPS", "FG 999 FPS"] {
-            assert!(line.len() <= COLUMNS as usize);
+        assert_eq!(rate(0.34), "0.3");
+        assert_eq!(rate(0.0), "0.0");
+        assert_eq!(rate(1.2), "  1");
+        assert_eq!(rate(60.4), " 60");
+        assert_eq!(rate(5000.0), "999");
+        let low = format!("NATIVE {} FPS", rate(0.4));
+        let making = making_line(123_456_789);
+        for line in ["NATIVE 999 FPS", "FG 999 FPS", low.as_str(), making.as_str()] {
+            assert!(line.len() <= COLUMNS as usize, "{line}");
             assert!(
                 line.bytes()
                     .all(|c| c == b' ' || !glyph(c).iter().all(|row| *row == 0))
@@ -339,6 +385,13 @@ mod tests {
         }
         let lines = ["NATIVE 999 FPS".to_owned(), "FG 999 FPS".to_owned()];
         let (width, height) = size(1);
+        // Small beside the game's own corner up to 1440p.
+        assert_eq!([720, 1080, 1440, 2160, 4320].map(scale_for), [1, 1, 1, 2, 4]);
+        assert_eq!(scale_asked(Some(" 3 ")), Some(3));
+        assert_eq!(scale_asked(Some("0")), Some(1));
+        assert_eq!(scale_asked(Some("9")), Some(4));
+        assert_eq!(scale_asked(Some("big")), None);
+        assert_eq!(scale_asked(None), None);
         assert_eq!(
             painted(
                 &lines,

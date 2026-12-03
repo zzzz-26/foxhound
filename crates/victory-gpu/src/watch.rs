@@ -598,8 +598,9 @@ fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
     })
 }
 
-/// Ranges of one submission closer than this are asked about together
-/// (`VICTORY_ASK_NEAR`, on: 512 KiB; `0`: 8 MiB, as before).
+/// Ranges of one submission closer than this are asked about together:
+/// 8 MiB, as in 0.8.2 (`VICTORY_ASK_NEAR=1`: 512 KiB, 0.8.3's default, which
+/// was never measured here).
 ///
 /// 8 MiB rested on a call that resets written pages costing 30 to 70
 /// microseconds whatever its range. Measured upstream, apart from the title:
@@ -619,7 +620,7 @@ fn ahead_gap() -> usize {
         return WIDE_GAP;
     }
     static NEAR: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if *NEAR.get_or_init(|| std::env::var_os("VICTORY_ASK_NEAR").is_none_or(|v| v != "0")) {
+    if *NEAR.get_or_init(|| std::env::var_os("VICTORY_ASK_NEAR").is_some_and(|v| v == "1")) {
         NEAR_GAP
     } else {
         WIDE_GAP
@@ -912,11 +913,12 @@ impl AskedFirst {
     }
 }
 
-/// The priority of the thread kept for [`ask_first`] (`VICTORY_ASK_PRIORITY=<n>`, -2 to 2; 2 by
-/// default, the highest; `ab`: 2 and as made by turns every 20 seconds, said in the log). Set at
-/// each asking, on that thread, when it changes. Not given, and with the helpers asked to run at normal
-/// priority or lower (`VICTORY_HELPER_PRIORITY=<n>`, n <= 0): that priority, as the other helpers have it.
-/// The launcher asks for 0 where another program draws over the game's window and froze the PC with our
+/// The priority of the thread kept for [`ask_first`] (`VICTORY_ASK_PRIORITY=<n>`, -2 to 2; `ab`: 2 and
+/// as made by turns every 20 seconds, said in the log). Set at each asking, on that thread, when it
+/// changes. Not given: the helpers' priority (`VICTORY_HELPER_PRIORITY=<n>`, else 1, above normal), as
+/// in 0.8.2. 0.8.3 ran it at 2, the highest, unless the helpers were asked for 0 or less: measured on
+/// one 6-core PC (below), never on a 4-core one, where the title's threads would wait behind it. The
+/// launcher asks for 0 where another program draws over the game's window and froze the PC with our
 /// helpers above it; a thread at the highest priority would undo that.
 ///
 /// Why: the submitting thread waits for that asking, and the thread was woken some 150 us after its
@@ -939,12 +941,7 @@ fn ask_thread_priority() {
             None
         }
         Some(v) => Some(v.parse::<i32>().map_or(2, |p| p.clamp(-2, 2))),
-        None => Some(
-            match std::env::var("VICTORY_HELPER_PRIORITY").ok().and_then(|v| v.trim().parse::<i32>().ok()) {
-                Some(p) if p <= 0 => p.clamp(-2, 0),
-                _ => 2,
-            },
-        ),
+        None => Some(std::env::var("VICTORY_HELPER_PRIORITY").ok().and_then(|v| v.trim().parse::<i32>().ok()).map_or(1, |p| p.clamp(-2, 2))),
     });
     thread_local! {
         static SET: Cell<Option<i32>> = const { Cell::new(None) };
@@ -1027,8 +1024,9 @@ pub(crate) fn ask_first(ranges: Vec<(usize, usize)>, guarded: Vec<(usize, usize)
                 ask_once(&ranges);
             } else {
                 // Beside each other: the asking is of write-watched memory, the guarding of view memory
-                // (`guard_ahead` keeps only that), so neither waits for the other's pages.
-                crate::shadow::wide_run(vec![Box::new(move || ask_once(&ranges)), Box::new(move || guard_ahead(&guarded))]);
+                // (`guard_ahead` keeps only that), so neither waits for the other's pages. Only these
+                // two: this thread takes no other caller's jobs (`shadow::beside`).
+                crate::shadow::beside(move || ask_once(&ranges), Box::new(move || guard_ahead(&guarded)));
             }
         }));
         *told.0.lock().unwrap_or_else(|e| e.into_inner()) = true;
@@ -1175,6 +1173,13 @@ fn ask_rest(ranges: &[(usize, usize)]) {
     j.ahead_asked = now;
     for (page, parts) in written {
         j.note(page, parts, now);
+    }
+    // Pages decommitted while no asking stood (`VICTORY_DECOMMIT_NOTED`).
+    let pending = std::mem::take(&mut *DECOMMIT_PENDING.lock().unwrap_or_else(|e| e.into_inner()));
+    for (first, last) in pending {
+        for page in first..last {
+            j.note(page, WHOLE, now);
+        }
     }
     let kept = !ahead.is_empty();
     j.kept = kept;
@@ -2753,9 +2758,12 @@ fn open_one_view() -> bool {
 }
 
 /// How long a block the title has just opened by a write is left open by
-/// those that take it (`VICTORY_GUARD_REST=<microseconds>`, 500 unless
-/// given; `0`: not at all, as before; `VICTORY_GUARD_REST_AB=<a>:<b>`: a and
+/// those that take it (`VICTORY_GUARD_REST=<microseconds>`, 3,000 unless
+/// given, as in 0.8.2; `0`: not at all; `VICTORY_GUARD_REST_AB=<a>:<b>`: a and
 /// b by turns every 20 seconds, said in the log).
+///
+/// 0.8.3 took 500 by default, measured on one PC (below); back to 0.8.2's
+/// value until it is measured on more (`VICTORY_GUARD_REST=500` gives it).
 ///
 /// 220 of a frame's 586 faults came within 3 ms after a refresh had taken the
 /// block and made it read-only, while the title was still writing it, and
@@ -2801,7 +2809,7 @@ fn rest() -> std::time::Duration {
             return std::time::Duration::ZERO;
         }
         let us = *US.get_or_init(|| {
-            std::env::var("VICTORY_GUARD_REST").ok().and_then(|v| v.trim().parse().ok()).filter(|us| *us > 1).unwrap_or(500)
+            std::env::var("VICTORY_GUARD_REST").ok().and_then(|v| v.trim().parse().ok()).filter(|us| *us > 1).unwrap_or(3000)
         });
         std::time::Duration::from_micros(us)
     }
@@ -3890,6 +3898,37 @@ pub fn title_memory_written(at: usize, len: usize, pages: bool) {
     crate::descriptor::host::page_written(at, len);
 }
 
+/// The title changes the CPU protection of `[at, at + len)` itself (its own
+/// `VirtualProtect`, seen with `VICTORY_SOFT_VIEWS`): `change` makes that
+/// change. Blocks there that are read-only by our hand are opened and
+/// forgotten as clean first, and the change is made under the guards' lock,
+/// so no asking guards one of them again between the two: a protection the
+/// title set is never taken for ours, and the next asking checks them again.
+/// Before, such a change went to the host with nothing told: a block the
+/// title made writable stayed clean in the books, and its writes were never
+/// copied. Calls that opened blocks are counted and said at powers of two.
+pub fn title_memory_protecting<R>(at: usize, len: usize, change: impl FnOnce() -> R) -> R {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static OPENED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+    if len == 0 {
+        return change();
+    }
+    let end = at.saturating_add(len);
+    let mut g = guards();
+    let blocks: Vec<usize> = g.protected.range(at / BLOCK..end.div_ceil(BLOCK)).collect();
+    if !blocks.is_empty() {
+        unguard(&mut g, &blocks);
+        let calls = OPENED[0].fetch_add(1, Relaxed) + 1;
+        let opened = OPENED[1].fetch_add(blocks.len() as u64, Relaxed) + blocks.len() as u64;
+        if calls.is_power_of_two() {
+            tracing::info!(calls, blocks = opened, "the title changed the protection of memory the write watch guarded: those blocks are checked again");
+        }
+    }
+    let answer = change();
+    drop(g);
+    answer
+}
+
 /// Whether [`title_memory_written`] leaves the guards' lock alone for a range
 /// with no block set in [`PROTECTED`] (`VICTORY_LOCK_TRIM`, on; `=0` takes
 /// it every time, as before). DirectStorage's workers call it for every
@@ -4316,6 +4355,14 @@ pub fn title_memory_decommitted(at: usize, end: usize) {
     {
         let mut j = journal_mut();
         if !j.kept {
+            // No asking stands: its journal is not read now, and the kernel sets no bit for a
+            // decommit. Kept for the next asking, which notes them written ([`ask_once`]).
+            // Before, such a notice was lost, and so were the zeros.
+            let mut pending = DECOMMIT_PENDING.lock().unwrap_or_else(|e| e.into_inner());
+            if pending.len() < 1 << 14 {
+                pending.extend(ranges);
+            }
+            DECOMMITTED[2].fetch_add(1, Relaxed);
             return;
         }
         let now = next_asking();
@@ -4342,9 +4389,14 @@ pub fn title_memory_decommitted(at: usize, end: usize) {
     }
 }
 
-/// Since the start: [`title_memory_decommitted`] calls, and the 64 KiB pages
-/// they noted written.
-pub(crate) static DECOMMITTED: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+/// Since the start: [`title_memory_decommitted`] calls, the 64 KiB pages
+/// they noted written, and calls kept for the next asking.
+pub(crate) static DECOMMITTED: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// Page ranges `[first, last)` decommitted while no asking stood
+/// ([`title_memory_decommitted`]): the next asking notes them written. At
+/// most 16,384 ranges; past that they are not kept (as before).
+static DECOMMIT_PENDING: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
 
 /// The end of the allocation at `at`, if `inside` lies in it; else `at`.
 fn allocation_end(at: usize, inside: usize) -> usize {

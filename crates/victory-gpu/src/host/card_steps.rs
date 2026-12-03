@@ -439,7 +439,26 @@ fn scratch_redirects(does: &mut [Does], steps: &[(usize, usize)],
     out
 }
 
-/// The first remaining reader of a copy at its place whose source or destination
+/// Before the submission is prepared: until no flight in the air may write `ranges` (the source
+/// and destination of each copy at its place that needs it, [`Taken::placed_wait`]). Landings
+/// come in order, so this is the last flight that writes them, not the card's other work.
+/// True when it stood: some flight had to land first. Submissions that found nothing in the way
+/// are counted apart ([`PLACED_FREE`]).
+pub(super) fn wait_for_placed(ranges: &[(usize, usize)]) -> bool {
+    let started = std::time::Instant::now();
+    let stood = relay_wait(WHY_READ, |line| !ranges.iter().any(|&(from, to)| touches(&line.written, from, to)));
+    PLACED_WAITED_US.fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+    if !stood {
+        PLACED_FREE.fetch_add(1, Ordering::Relaxed);
+    }
+    stood
+}
+
+/// Submissions whose wait for a copy at its place's flights found none of them in the air, since
+/// the last line: they did not redo the heaps' sync.
+static PLACED_FREE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Whether a step reads the destination of a copy at its place whose source or destination
 /// flights may write: title memory does not hold that copy's bytes until they have landed
 /// (`place::Placed`), so a texture, expanded vertices, a buffer copy or a fill that reads them
 /// there reads what was there before. Without [`read_behind_placed`] the fills behind the copy
@@ -1855,15 +1874,6 @@ fn count_placed_wait(why: &'static str) {
     }
 }
 
-/// Before the submission is prepared: until no flight in the air may write `ranges` (the source
-/// and destination of each copy at its place that needs it, [`Taken::placed_wait`]). Landings
-/// come in order, so this is the last flight that writes them, not the card's other work.
-pub(super) fn wait_for_placed(ranges: &[(usize, usize)]) {
-    let started = std::time::Instant::now();
-    relay_wait(WHY_READ, |line| !ranges.iter().any(|&(from, to)| touches(&line.written, from, to)));
-    PLACED_WAITED_US.fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
-}
-
 pub(super) struct Taken {
     aside: Mutex<Option<AsideRecording>>,
     // A scratch-only dependency island needs no extra GPU list.
@@ -2490,6 +2500,19 @@ pub(super) fn log(frames: f64) {
     if scratch_forward_on() {
         let [attempts, candidates, accepted, fills, no_prelude, executed_fills] = SCRATCH_FORWARD.each_ref().map(|s| s.swap(0, Ordering::Relaxed));
         tracing::info!(attempts, candidates, accepted, fills, no_prelude, executed_fills, "stage13 CPU snapshot forwarding");
+    }
+    let waits = std::mem::take(&mut *PLACED_WAITS.lock().unwrap_or_else(|e| e.into_inner()));
+    let waited_ms = PLACED_WAITED_US.swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames;
+    let free = PLACED_FREE.swap(0, Ordering::Relaxed) as f64 / frames;
+    if !waits.is_empty() || waited_ms > 0.0 {
+        let all: Vec<String> = waits.iter().map(|(why, n)| format!("{:.2} {why}", f64::from(*n) / frames)).collect();
+        tracing::info!(
+            "submissions whose steps the card took that waited only for the flights of a copy at its place, per frame \
+             (VICTORY_PLACED_WAIT={:?}): {}; {waited_ms:.2} ms waited; {free:.2} found none of those flights in the air \
+             (no second sync of the heaps)",
+            placed_wait(),
+            if all.is_empty() { "none".to_owned() } else { all.join("; ") }
+        );
     }
     let refusals = std::mem::take(&mut *REFUSALS.lock().unwrap_or_else(|e| e.into_inner()));
     if !refusals.is_empty() {

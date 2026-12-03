@@ -24,6 +24,13 @@ it fits the host's wave (`emit_program`), which keeps those locations for
 from trustno1-coder/VIctory-NVIDIA#101. `VICTORY_WAVE_WIDE=0` still turns it
 off.
 
+Since 0.8.3 the digests are not in the code: the title profile's
+`wave_wide_refused` role names the programs (`VICTORY_WAVE_WIDE_REFUSED=0`
+refuses them). Without a profile they are refused, and a warning counts them;
+`VICTORY_WAVE_WIDE_GENERIC=1` tries the wave-wide form on every stuck wave64
+compute program instead (off: it has not been tested for lost devices beyond the
+profile's programs). Both are translation changes.
+
 ## Verification (contributor, RTX 4090)
 
 `victory translate <kernels> --list --pipelines --validate --jobs 1` with

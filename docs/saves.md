@@ -19,7 +19,10 @@ Everything a title keeps lives in the **data folder**, never in the cache folder
 * The data folder can be moved: `DATA_DIR=<folder>` in the launcher's further switches
   (`VICTORY_DATA_DIR`), or `data_dir` in `victory.toml`. The folder named is the data
   folder itself, the one that holds the `<title id>` folders; copy them there first.
-* "Clear old" and changing the cache folder in the launcher never touch the data folder.
+* The launcher's **Player (saves)** row gives players 2 to 4 data folders of their own, beside the first:
+  `%LOCALAPPDATA%\victory\data-profile2` to `data-profile4`, each with its own saves and settings (and the
+  gamertag "Player 2" and so on). Player 1 keeps `data`. Back up each folder you use.
+* "Clear old" and changing the cache folder in the launcher never touch the data folders.
 
 Inside `saves` there is one folder for the offline user (`0009000000000001`), in it one
 folder per save configuration of the program, and in that one folder per save container:

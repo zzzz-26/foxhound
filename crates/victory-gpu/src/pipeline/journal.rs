@@ -322,9 +322,38 @@ impl Drop for Pending<'_> {
     }
 }
 
+impl Journal {
+    /// The run ends on purpose ([`ending`]): the notes of this process go; what they named was
+    /// being made, not ending the run.
+    fn end(&self) {
+        let ours = format!("@{}-", std::process::id());
+        for entry in std::fs::read_dir(&self.pending).into_iter().flatten().flatten() {
+            if entry.file_name().to_string_lossy().contains(&ours) {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    }
+}
+
+/// Set once the run ends on purpose: no new notes ([`ending`]).
+static ENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The run ends on purpose (the title closes): the pipelines still being made are let go
+/// with the process, and their notes with them. Before, a pipeline that was being made when the
+/// player closed the title was refused for good at the next start, as if it had crashed.
+pub(crate) fn ending() {
+    ENDING.store(true, Ordering::Relaxed);
+    if let Some(j) = journal() {
+        j.end();
+    }
+}
+
 /// Notes that the pipeline `key` is being created, or `None` if it ended a
 /// run before (it must not be created). Always `Some` with the journal off.
 pub(crate) fn enter(key: &str, detail: &str) -> Option<Pending<'static>> {
+    if ENDING.load(Ordering::Relaxed) {
+        return Some(Pending { note: None, cleared: None, _gate: None });
+    }
     match journal() {
         Some(j) => j.enter(key, detail),
         None => Some(Pending {
@@ -358,6 +387,27 @@ mod tests {
             listed,
             "# translator t1\nbbbbbbbbbbbbbbbb+cccccccccccccccc\n"
         );
+        assert_eq!(
+            std::fs::read_dir(dir.path().join("pending"))
+                .unwrap()
+                .count(),
+            0
+        );
+    }
+
+    /// A run that ends on purpose while a pipeline is being made leaves no note: the pipeline is
+    /// not refused at the next start.
+    #[test]
+    fn a_pipeline_being_made_at_a_chosen_end_is_not_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let j = Journal::open(dir.path(), "t1", |_| false).unwrap();
+            let being_made = j.enter("dddddddddddddddd", "").unwrap();
+            j.end();
+            std::mem::forget(being_made);
+        }
+        let j = Journal::open(dir.path(), "t1", |_| false).unwrap();
+        assert!(j.enter("dddddddddddddddd", "").is_some());
         assert_eq!(
             std::fs::read_dir(dir.path().join("pending"))
                 .unwrap()

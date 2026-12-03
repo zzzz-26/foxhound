@@ -60,6 +60,27 @@ pub fn sim_rate(rate: u32) -> u32 {
     if rate == 0 { 1000 } else { rate }
 }
 
+/// The longest step the program's timers take, in seconds, for a profile's
+/// `max_step` group: `VICTORY_MAX_STEP_MS` (from 1/15 s to 1 s), 250 ms
+/// without it. A program that takes each step as at most 1/15 s runs slower
+/// than real time below 15 frames a second (at 12, at 80 % of its speed);
+/// with 250 ms it keeps its speed down to 4. `None` for `off` (the program's
+/// own limit) or a malformed value (said why).
+pub fn asked_max_step() -> Option<f32> {
+    let spec = std::env::var("VICTORY_MAX_STEP_MS").unwrap_or_else(|_| "250".into());
+    let step = parse_max_step(&spec);
+    if step.is_none() && spec.trim() != "off" {
+        eprintln!("VIctory: VICTORY_MAX_STEP_MS={spec}: expected milliseconds from 67 to 1000, or off");
+    }
+    step
+}
+
+/// `250` -> 0.25 s; `off`, less than 1/15 s or more than a second -> `None`.
+pub fn parse_max_step(spec: &str) -> Option<f32> {
+    let ms = spec.trim().parse::<f32>().ok()?;
+    (ms.is_finite() && (1000.0 / 15.0..=1000.0).contains(&ms)).then_some(ms / 1000.0)
+}
+
 /// Bytes of a settings object worth dumping.
 pub const SETTINGS_BYTES: usize = 0x400;
 
@@ -122,6 +143,17 @@ pub fn settings_text(label: &str, at: usize, bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_longest_step() {
+        assert_eq!(parse_max_step("250"), Some(0.25));
+        assert_eq!(parse_max_step(" 1000 "), Some(1.0));
+        assert_eq!(parse_max_step("67"), Some(0.067));
+        assert_eq!(parse_max_step("66"), None, "below 1/15 s");
+        assert_eq!(parse_max_step("1001"), None);
+        assert_eq!(parse_max_step("off"), None);
+        assert_eq!(parse_max_step("NaN"), None);
+    }
 
     #[test]
     fn intervals_and_rates() {

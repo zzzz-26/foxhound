@@ -174,9 +174,12 @@ impl Front {
     fn run_here(&mut self) {
         let Some(recording) = &self.recording else { return };
         let words = std::mem::take(&mut self.words);
+        // (Mesh dispatches are bake draws too: the line left them out.)
         let draw = words.first().is_some_and(|&w| {
             let op = w & 0xffff;
-            op == Plain::DRAW as u64 || op == Plain::DRAW_INDEXED as u64 || op == Plain::EXECUTE_INDIRECT as u64
+            [Plain::DRAW, Plain::DRAW_INDEXED, Plain::EXECUTE_INDIRECT, Plain::DISPATCH_MESH, Plain::DISPATCH_MESH_X]
+                .into_iter()
+                .any(|p| op == p as u64)
         });
         STATS[4].fetch_add(u64::from(draw), Relaxed);
         recording.translate_one(words);
@@ -273,6 +276,21 @@ fn batch_bindings() -> bool {
     *ON.get_or_init(|| crate::switch::on("VICTORY_THIN_BIND_BATCH"))
 }
 static STATS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+/// Of [`STATS`]' translation time, the microseconds spent waiting for a host pipeline or for
+/// memory to be made resident ([`waited`]): the line said them as translation.
+static WAITS_US: AtomicU64 = AtomicU64::new(0);
+
+thread_local! {
+    /// Microseconds this thread waited for a pipeline or for memory ([`waited`]).
+    static WAITED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// This thread waited `us` microseconds for a host pipeline or for memory to be made resident: a
+/// translation of ours that waits says it apart from its own work ([`line`]). (Any thread may
+/// call it; only ours read it back.)
+pub(crate) fn waited(us: u64) {
+    WAITED.with(|w| w.set(w.get().wrapping_add(us)));
+}
 
 fn held<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -382,12 +400,14 @@ impl Recording {
     /// [`translate`] of a stream, counted; whether it closed the list.
     fn translate_on(&self, back: This, stream: &[u64]) -> bool {
         let began = std::time::Instant::now();
+        let waited_before = WAITED.with(std::cell::Cell::get);
         #[cfg(not(test))]
         let (calls, closed) = translate(back, stream, || self.abandoned.load(Acquire));
         #[cfg(test)]
         let (calls, closed) = tests::translate(back, stream);
         STATS[0].fetch_add(calls, Relaxed);
         STATS[1].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
+        WAITS_US.fetch_add(WAITED.with(std::cell::Cell::get).wrapping_sub(waited_before), Relaxed);
         closed
     }
 
@@ -463,19 +483,15 @@ fn back_list(kind: u32) -> This {
 }
 
 /// How many threads translate list calls on a PC of `logical` processors,
-/// unless `VICTORY_THIN_THREADS` says: 8 from 16 logical processors on (the
-/// tested PC, and the number until now for every PC), 6 from 12, 4 below.
-/// With 8 on a processor of 6 cores or fewer the title's own threads and
-/// ours want more processors than there are: reports of 80-90 % processor
-/// use on such PCs, and elsewhere a 6-core PC at 14 fps with this many
-/// against 21-28 without. The steps are VIctory AMD's launcher's (eikkapine,
-/// GPL-3.0); starting values, measured on the 16-processor PC only.
+/// unless `VICTORY_THIN_THREADS` says: 8, as in 0.8.2, or one a logical
+/// processor where there are fewer. 0.8.3 took 6 from 12 logical processors
+/// and 4 below, steps of VIctory AMD's launcher (eikkapine, GPL-3.0) that
+/// were measured here on the 16-processor PC only. With 8 on a processor of
+/// 6 cores or fewer the title's own threads and ours may want more
+/// processors than there are (another project reports a 6-core PC at 14 fps
+/// with 8 against 21-28 without): `VICTORY_THIN_THREADS=6` or `=4` there.
 fn default_threads(logical: usize) -> usize {
-    match logical {
-        0..=11 => 4,
-        12..=15 => 6,
-        _ => 8,
-    }
+    logical.clamp(1, 8)
 }
 
 fn start() {
@@ -537,10 +553,12 @@ pub(crate) fn line(frames: f64) {
             batches = BIND_BATCH[1].swap(0, Relaxed), "stage19 batched root bindings");
     }
     let s: Vec<f64> = STATS.iter().map(|s| s.swap(0, Relaxed) as f64 / frames).collect();
+    let waits = WAITS_US.swap(0, Relaxed) as f64 / frames;
     tracing::info!(
-        "list calls translated by threads of ours per frame (VICTORY_THIN): {:.0} in {:.1} ms (all threads), {:.1} lists, {:.1} pieces; left in the middle {:.2}; bake draws translated at the call {:.2} ({:.0} since the last line), the title waited {:.2} ms a frame before them (VICTORY_THIN_BAKE={})",
+        "list calls translated by threads of ours per frame (VICTORY_THIN): {:.0} in {:.1} ms (all threads), of it {:.1} ms waiting for host pipelines or memory, {:.1} lists, {:.1} pieces; left in the middle {:.2}; bake draws translated at the call {:.2} ({:.0} since the last line), the title waited {:.2} ms a frame before them (VICTORY_THIN_BAKE={})",
         s[0],
         s[1] / 1000.0,
+        waits / 1000.0,
         s[2],
         CHUNKS.swap(0, Relaxed) as f64 / frames,
         s[3],
@@ -1157,14 +1175,14 @@ mod tests {
     use super::*;
     use std::cell::Cell;
 
-    /// The list threads follow the processor: 8 where there are 16 logical
-    /// processors or more, fewer below.
+    /// The list threads: 8, as in 0.8.2, or one a logical processor where
+    /// there are fewer.
     #[test]
     fn list_threads_follow_the_processor() {
-        assert_eq!(super::default_threads(8), 4);
-        assert_eq!(super::default_threads(11), 4);
-        assert_eq!(super::default_threads(12), 6);
-        assert_eq!(super::default_threads(15), 6);
+        assert_eq!(super::default_threads(0), 1);
+        assert_eq!(super::default_threads(4), 4);
+        assert_eq!(super::default_threads(8), 8);
+        assert_eq!(super::default_threads(12), 8);
         assert_eq!(super::default_threads(16), 8);
         assert_eq!(super::default_threads(32), 8);
     }

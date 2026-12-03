@@ -239,9 +239,15 @@ extern "system" fn set_staging_buffer_size(_: Factory, size: u32) -> HRESULT {
             .and_then(|v| v.trim().parse::<u64>().ok())
             .unwrap_or(256)
     }) << 20;
-    tracing::info!(size, floor, "dstorage: staging buffer size");
+    let in_use = u64::from(size).max(floor);
+    // (The size in use, not only the title's ask: a log said 32 MiB where 256 were in use.)
+    tracing::info!(
+        asked_mib = u64::from(size) >> 20,
+        in_use_mib = in_use >> 20,
+        "dstorage: staging buffer: the title's size, and the size in use (at least VICTORY_DSTORAGE_STAGING_MB, 256 unless set)"
+    );
     if let Some(scheduler) = scheduler() {
-        scheduler.lock().staging = u64::from(size).max(floor);
+        scheduler.lock().staging = in_use;
     }
     S_OK
 }
@@ -1912,7 +1918,25 @@ fn execute_inner(request: &Request, options: u64, fail: &dyn Fn(HRESULT, &str) -
         return into_destination(request, size, |out| read_into(request, out).map(|()| size))
             .map_err(|hr| fail(hr, "copying"));
     }
-    let tables = if bc != 0 { Some(bcpack_tables()?) } else { None };
+    let tables = if bc != 0 {
+        match bcpack_tables() {
+            Ok(tables) => Some(tables),
+            // No table file: the destination gets flat blocks of its kind
+            // rather than keeping whatever its pages held.
+            Err(_) if neutral::on() => {
+                into_destination(request, size, |out| {
+                    neutral::fill(bc, out);
+                    Ok(out.len())
+                })
+                .map_err(|hr| fail(hr, "writing neutral blocks"))?;
+                neutral::note(size);
+                return Ok(());
+            }
+            Err(hr) => return Err(hr),
+        }
+    } else {
+        None
+    };
     let source = read_source(request).map_err(|hr| fail(hr, "reading the source"))?;
     // The console's order: zlib first, then BCPack.
     let source = if bc != 0 && options & ZLIB != 0 {
@@ -2332,19 +2356,138 @@ fn sample(bc: u8, size: usize, source: &[u8]) {
 }
 
 /// The BCPack format's constant tables, parsed once for the process. If
-/// they do not parse every BCPack request fails: one warning, then debug.
+/// they do not parse every BCPack request is filled with neutral blocks
+/// ([`neutral`]), or fails with `VICTORY_BCPACK_NEUTRAL=0`: one warning,
+/// then debug.
 fn bcpack_tables() -> Result<&'static Tables, HRESULT> {
     static TABLES: OnceLock<Result<Tables, String>> = OnceLock::new();
     static WARNED: AtomicBool = AtomicBool::new(false);
     match TABLES.get_or_init(load_bcpack_tables) {
         Ok(tables) => Ok(tables),
         Err(why) if !WARNED.swap(true, Ordering::Relaxed) => {
-            tracing::warn!("dstorage: BCPack requests fail: {why} (more at debug)");
+            if neutral::on() {
+                tracing::warn!(
+                    "dstorage: BCPack textures are filled with flat grey blocks: {why}. Keep bcpack-tables.bin beside the title profile, \
+                     or load the profile again from the launcher (VICTORY_BCPACK_NEUTRAL=0: such requests fail instead)"
+                );
+            } else {
+                tracing::warn!("dstorage: BCPack requests fail: {why} (more at debug)");
+            }
             Err(E_NOTIMPL)
         }
         Err(_) => {
             tracing::debug!("dstorage: BCPack request failed: no tables");
             Err(E_NOTIMPL)
+        }
+    }
+}
+
+/// Without a BCPack table file (`VICTORY_BCPACK_NEUTRAL`, on; `0`: the
+/// request fails as before, and its destination keeps whatever its pages
+/// held: black, or another texture's bytes), a BCPack request completes
+/// with flat blocks of its BC kind: mid grey and opaque for colour (BC1,
+/// BC3, BC7), 0.5 for one or two channels (BC4; BC5, a flat normal), 0.5
+/// for HDR colour (BC6H). Counted; a line at most once a minute.
+mod neutral {
+    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+    pub(super) fn on() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("VICTORY_BCPACK_NEUTRAL").is_none_or(|v| v != "0"))
+    }
+
+    /// `bits` bits of `value` at bit `at` of a block (bit 0 = the first
+    /// byte's lowest).
+    fn put(block: &mut [u8; 16], at: usize, bits: usize, value: u32) {
+        for i in 0..bits {
+            if (value >> i) & 1 != 0 {
+                block[(at + i) / 8] |= 1 << ((at + i) % 8);
+            }
+        }
+    }
+
+    /// One flat block of BC kind `bc`, and its size (8 or 16 bytes).
+    pub(super) fn block(bc: u8) -> ([u8; 16], usize) {
+        // BC1 colour: both endpoints 565 mid grey (16, 32, 16), every index 0.
+        const GREY: [u8; 8] = [0x10, 0x84, 0x10, 0x84, 0, 0, 0, 0];
+        // BC4 channel: both endpoints 128, every index 0.
+        const HALF: [u8; 8] = [0x80, 0x80, 0, 0, 0, 0, 0, 0];
+        let mut b = [0u8; 16];
+        match bc {
+            1 => {
+                b[..8].copy_from_slice(&GREY);
+                (b, 8)
+            }
+            4 => {
+                b[..8].copy_from_slice(&HALF);
+                (b, 8)
+            }
+            3 => {
+                b[..8].copy_from_slice(&[0xff, 0xff, 0, 0, 0, 0, 0, 0]);
+                b[8..].copy_from_slice(&GREY);
+                (b, 16)
+            }
+            5 => {
+                b[..8].copy_from_slice(&HALF);
+                b[8..].copy_from_slice(&HALF);
+                (b, 16)
+            }
+            6 => {
+                // Mode 11 (one region, plain 10-bit endpoints): every
+                // channel of both endpoints 462, which comes out as half
+                // 0.5 (unsigned). Every index 0.
+                put(&mut b, 0, 5, 0b00011);
+                for at in [5, 15, 25, 35, 45, 55] {
+                    put(&mut b, at, 10, 462);
+                }
+                (b, 16)
+            }
+            7 => {
+                // Mode 6 (one subset, 7-bit RGBA endpoints and a p-bit each):
+                // colour (64 << 1) | 1 = 129, alpha (127 << 1) | 1 = 255. Every index 0.
+                put(&mut b, 0, 7, 1 << 6);
+                for at in [7, 14, 21, 28, 35, 42] {
+                    put(&mut b, at, 7, 64);
+                }
+                put(&mut b, 49, 7, 127);
+                put(&mut b, 56, 7, 127);
+                put(&mut b, 63, 1, 1);
+                put(&mut b, 64, 1, 1);
+                (b, 16)
+            }
+            _ => (b, 16),
+        }
+    }
+
+    /// Fills `out` with flat blocks of kind `bc`; a tail shorter than a block is zeroed.
+    pub(super) fn fill(bc: u8, out: &mut [u8]) {
+        let (b, n) = block(bc);
+        let mut chunks = out.chunks_exact_mut(n);
+        for chunk in &mut chunks {
+            chunk.copy_from_slice(&b[..n]);
+        }
+        chunks.into_remainder().fill(0);
+    }
+
+    static FILLS: AtomicU64 = AtomicU64::new(0);
+    static BYTES: AtomicU64 = AtomicU64::new(0);
+    /// Seconds since the first fill at the last line, plus one (0: none yet).
+    static SAID: AtomicU64 = AtomicU64::new(0);
+
+    /// Counts a filled request; a line at most once a minute.
+    pub(super) fn note(bytes: usize) {
+        static START: OnceLock<std::time::Instant> = OnceLock::new();
+        let n = FILLS.fetch_add(1, Relaxed) + 1;
+        let total = BYTES.fetch_add(bytes as u64, Relaxed) + bytes as u64;
+        let now = START.get_or_init(std::time::Instant::now).elapsed().as_secs() + 1;
+        let said = SAID.load(Relaxed);
+        if (said == 0 || now >= said + 60) && SAID.compare_exchange(said, now, Relaxed, Relaxed).is_ok() {
+            tracing::warn!(
+                requests = n,
+                mib = total / (1 << 20),
+                "dstorage: BCPack requests filled with flat grey blocks so far (no BCPack table file)"
+            );
         }
     }
 }
@@ -3423,5 +3566,53 @@ mod tests {
         assert_eq!(inflate(&bad_body, &mut out), Err(INVALID_DATA));
         assert_eq!(inflate(&packed, &mut out), Ok(plain.len()));
         assert_eq!(out, plain);
+    }
+
+    /// Reads `bits` bits at bit `at` of a block, as a BC6H/BC7 decoder does.
+    fn get(block: &[u8], at: usize, bits: usize) -> u64 {
+        (0..bits).map(|i| u64::from((block[(at + i) / 8] >> ((at + i) % 8)) & 1) << i).sum()
+    }
+
+    #[test]
+    fn neutral_blocks_are_flat_mid_values_of_each_kind() {
+        // BC1 (and BC3's colour half): both endpoints 565 grey, indices 0.
+        let (b, n) = neutral::block(1);
+        assert_eq!(n, 8);
+        let c0 = u16::from_le_bytes([b[0], b[1]]);
+        assert_eq!((c0 >> 11, (c0 >> 5) & 63, c0 & 31), (16, 32, 16));
+        assert_eq!(&b[4..8], &[0; 4]);
+        // BC3: opaque alpha, the same colour.
+        let (b3, n) = neutral::block(3);
+        assert_eq!((n, b3[0], b3[1]), (16, 255, 255));
+        assert_eq!(&b3[8..], &b[..8]);
+        // BC4 and BC5: 128 per channel.
+        assert_eq!(neutral::block(4).0[..2], [128, 128]);
+        let (b5, n) = neutral::block(5);
+        assert_eq!((n, b5[0], b5[8]), (16, 128, 128));
+        // BC6H mode 11: plain 10-bit endpoints of 462, which an unsigned
+        // decoder unquantizes to ((462 << 16) + 0x8000) >> 10 and finishes
+        // as (x * 31) >> 6: half 0x3801, about 0.5.
+        let (b6, _) = neutral::block(6);
+        assert_eq!(get(&b6, 0, 2), 0b11);
+        assert_eq!(get(&b6, 0, 5), 0b00011);
+        for at in [5, 15, 25, 35, 45, 55] {
+            assert_eq!(get(&b6, at, 10), 462);
+        }
+        let unquantized = ((462u64 << 16) + 0x8000) >> 10;
+        assert_eq!((unquantized * 31) >> 6, 0x3801);
+        assert_eq!(get(&b6, 65, 63), 0);
+        // BC7 mode 6: the mode is the lowest set bit; endpoints (e << 1) | p.
+        let (b7, _) = neutral::block(7);
+        assert_eq!(b7[0].trailing_zeros(), 6);
+        let p0 = get(&b7, 63, 1);
+        assert_eq!((get(&b7, 7, 7) << 1) | p0, 129);
+        assert_eq!((get(&b7, 49, 7) << 1) | p0, 255);
+        assert_eq!(get(&b7, 65, 63), 0);
+        // A tail shorter than a block is zeroed.
+        let mut out = vec![0xaa; 20];
+        neutral::fill(1, &mut out);
+        assert_eq!(&out[..8], &b[..8]);
+        assert_eq!(&out[8..16], &b[..8]);
+        assert_eq!(&out[16..], &[0; 4]);
     }
 }

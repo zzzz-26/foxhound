@@ -102,6 +102,8 @@ fn build() -> [u8; 32] {
             // Whether a host wave notes a page without a copy once.
             "VICTORY_FAULT_NOTES_WAVE",
             "VICTORY_WAVE_WIDE_REFUSED",
+            // The wave-wide form for every stuck wave64 program without a profile.
+            "VICTORY_WAVE_WIDE_GENERIC",
             // Per-wave meets for the programs the profile names (`meet_lowering`).
             "VICTORY_MEET_LOWERING",
             "VICTORY_INT_NATIVE",
@@ -132,6 +134,17 @@ fn build() -> [u8; 32] {
             "VICTORY_DIRTY_DESCRIPTOR_AUDIT",
             "VICTORY_DIRTY_DESCRIPTOR_DYNAMIC",
         ] {
+            bytes.extend_from_slice(name.as_bytes());
+            bytes.push(b'=');
+            if let Some(value) = std::env::var_os(name) {
+                bytes.extend_from_slice(value.as_encoded_bytes());
+            }
+            bytes.push(0);
+        }
+        // And every other switch the translator's source names (its `build.rs` lists them): the
+        // list above is kept by hand, and the water patches' three were missing from it, so a
+        // cache made with them served its translations to a run without.
+        for name in victory_shader::emit::switch_names() {
             bytes.extend_from_slice(name.as_bytes());
             bytes.push(b'=');
             if let Some(value) = std::env::var_os(name) {
@@ -212,8 +225,12 @@ pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
         }
     };
     let translate = |c: &[u8]| {
+        let started = std::time::Instant::now();
         let emit = || victory_shader::emit::translate(c).map_err(|e| e.to_string());
-        if unbounded(c) { victory_shader::emit::with_lds_unbounded(emit) } else { emit() }
+        let lds_unbounded = unbounded(c);
+        let shader = if lds_unbounded { victory_shader::emit::with_lds_unbounded(emit) } else { emit() };
+        say_notes(c, victory_shader::emit::take_notes(), lds_unbounded && shader.is_ok(), started.elapsed());
+        shader
     };
     let shader = match CACHE.get() {
         Some(cache) => cached(cache, &build(), container, translate),
@@ -223,6 +240,75 @@ pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
     #[cfg(windows)]
     crate::pipeline::samplers::know(&shader.static_samplers);
     Ok(shader)
+}
+
+/// Says what a translation did that 0.8.3 made default with little testing, each with its
+/// switch: a wave64 program widened from the profile's refused list, loops run past the stage's
+/// cap, typed stores at a scalar offset, a program without the shared-memory bound, shadow rays
+/// answered "occluded" while no structures are built. Each
+/// program once a translation (a cache hit translates nothing); the first 32 of each kind, then
+/// at powers of two.
+fn say_notes(c: &[u8], notes: victory_shader::emit::Notes, lds_unbounded: bool, took: std::time::Duration) {
+    static SAID: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+    let id = || {
+        let hash = blake3::hash(c);
+        format!("{:016x}", u64::from_be_bytes(hash.as_bytes()[..8].try_into().expect("eight bytes")))
+    };
+    let ms = took.as_secs_f64() * 1000.0;
+    let due = |kind: usize| {
+        let n = SAID[kind].fetch_add(1, Ordering::Relaxed) + 1;
+        (n <= 32 || n.is_power_of_two()).then_some(n)
+    };
+    if notes.widened_refused
+        && let Some(n) = due(0)
+    {
+        tracing::info!(
+            n,
+            program = id(),
+            ms = format_args!("{ms:.1}"),
+            "a wave64 program the title profile lists as refused on 32-lane cards translated in the wave-wide form \
+             (VICTORY_WAVE_WIDE_REFUSED=0 refuses it)"
+        );
+    }
+    if notes.loops_raised > 0
+        && let Some(n) = due(1)
+    {
+        tracing::info!(
+            n,
+            program = id(),
+            loops = notes.loops_raised,
+            most_turns = notes.most_trips,
+            "loops that run their own fixed count past the stage's cap (VICTORY_LOOP_TRIPS=0 cuts them at the cap)"
+        );
+    }
+    if notes.typed_stores_at_base > 0
+        && let Some(n) = due(2)
+    {
+        tracing::info!(
+            n,
+            program = id(),
+            stores = notes.typed_stores_at_base,
+            "typed buffer stores at a scalar or built offset, made where that offset is 0 \
+             (VICTORY_TYPED_STORE_BASE=0 refuses the program)"
+        );
+    }
+    if notes.shadow_rays_occluded
+        && let Some(n) = due(4)
+    {
+        tracing::info!(
+            n,
+            program = id(),
+            "a program of the title profile's shadow rays answers every ray \"occluded\" while no ray-tracing structures are built \
+             (VICTORY_SHADOW_RAYS_LIT=1 tests them as other rays)"
+        );
+    }
+    if lds_unbounded && let Some(n) = due(3) {
+        tracing::info!(
+            n,
+            program = id(),
+            "a program the title profile lists translated without the shared-memory bound (VICTORY_LDS_UNBOUNDED=0 bounds it)"
+        );
+    }
 }
 
 /// Whether the title profile's `lds_unbounded` programs translate without the shared-memory

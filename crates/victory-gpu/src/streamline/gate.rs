@@ -5,8 +5,9 @@
 //! generation by itself unless the player asked for this.
 //!
 //! Decided on the title's presents, before any frame is generated: on when 90 % of the frames of
-//! the last 5 seconds took a 30th of a second or less; off when the median of the last 2 seconds is
-//! slower than 28 a second; and after a switch, none for 2 seconds, so that it does not flap. Both
+//! the last 5 seconds took a 29th of a second or less (one frame a second of slack: at the title's
+//! own 30 cap about half the frames come a little over a 30th, so a 30th never turned it on); off
+//! when the median of the last 2 seconds is slower than 28 a second; and after a switch, none for 2 seconds, so that it does not flap. Both
 //! paths switch per present without making anything again (DLSS Frame Generation keeps its
 //! resources while off, FSR's context and swap chain stay), so a switch costs one call.
 
@@ -54,7 +55,9 @@ impl Gate {
         if self.switched != 0 && now.saturating_sub(self.switched) < HOLD_US {
             return Decision { on: self.on, switched: None };
         }
-        let fast = 1_000_000 / u64::from(min_fps);
+        // (One frame a second of slack for the switch on: a steady cap at `min_fps` jitters around
+        // its interval, half its frames a little over it.)
+        let fast = 1_000_000 / u64::from(min_fps.saturating_sub(1).max(1));
         let slow = 1_000_000 / u64::from(min_fps.saturating_sub(2).max(1));
         let next = if self.on {
             // Off when the median of the last 2 seconds is slower than `slow`.
@@ -171,6 +174,27 @@ mod tests {
         // Fast again at once: not back on within 2 s of the switch.
         let back = run(&mut gate, &mut now, 70, 25.0);
         assert!(back.iter().all(|d| !d.on));
+    }
+
+    /// The title's own 30 cap: frames of 33.3 ms, each up to 1 ms early or late. On after the
+    /// window fills, and it stays on.
+    #[test]
+    fn a_steady_thirty_with_jitter_turns_it_on() {
+        let (mut gate, mut now) = (Gate::default(), 0);
+        let jitter = [0.0, 1.0, -1.0, 0.6, -0.4, 0.9, -0.8, 0.3];
+        let mut decisions = Vec::new();
+        for k in 0..300 {
+            decisions.extend(run(&mut gate, &mut now, 1, 33.333 + jitter[k % jitter.len()]));
+        }
+        assert_eq!(decisions.iter().filter(|d| d.switched.is_some()).count(), 1);
+        assert!(decisions.last().unwrap().on);
+    }
+
+    /// Under the slack: a steady 28 a second never turns it on.
+    #[test]
+    fn a_steady_twenty_eight_does_not() {
+        let (mut gate, mut now) = (Gate::default(), 0);
+        assert!(run(&mut gate, &mut now, 300, 1000.0 / 28.0).iter().all(|d| !d.on));
     }
 
     #[test]

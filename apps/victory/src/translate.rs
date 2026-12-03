@@ -394,7 +394,7 @@ pub fn run(
 }
 
 /// Skip known texture, media, and metadata packs that cannot contain shader containers.
-fn may_hold_shaders(path: &std::path::Path) -> bool {
+pub(crate) fn may_hold_shaders(path: &std::path::Path) -> bool {
     match path.extension().and_then(|e| e.to_str()) {
         None => true,
         Some(ext) => !matches!(

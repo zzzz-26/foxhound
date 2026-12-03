@@ -28,8 +28,10 @@ own upscaling and our plain present run as before.
      Frame Generation).
    A newer `nvngx_dlss.dll` (the DLSS SDK, <https://github.com/NVIDIA/DLSS>,
    `lib\Windows_x86_64\rel`) can replace the one in that folder.
-2. `VICTORY_STREAMLINE_DIR=<that bin\x64 folder>`; the default is
-   `C:\dev\sdk\streamline-sdk-v2.14.16\bin\x64`.
+2. `VICTORY_STREAMLINE_DIR=<that bin\x64 folder>` (the launcher's Streamline
+   folder sets it). There is no default: without it DLSS and its frame
+   generation stay off, and AMD's upscaler and frame generation load no
+   Streamline at all.
 3. Check the PC without the program (a few seconds):
    - `victory upscaler-check`: Streamline loads, and what this GPU supports.
    - `victory upscaler-check --device`: the host device is made and handed over

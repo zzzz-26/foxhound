@@ -1439,12 +1439,35 @@ struct Hosted {
 /// shows are 1.2 and 1.6 GB of the 6.3 and 6.7 GB of such host copies, and
 /// most of what was found "changed" and uploaded again was other textures'
 /// bytes.
+///
+/// This is the rule for every texture at once: held levels on and no texture
+/// given its levels on demand (`crate::tiles`), for what is asked of a view
+/// without its texture ([`placed_bytes_from`]). A texture's own copy follows
+/// [`held_levels`] and [`held_for`].
 #[cfg(windows)]
 pub(crate) fn held_only() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var_os("VICTORY_HELD_LEVELS").is_none_or(|v| v != "0") && !crate::tiles::wanted()
-    })
+    *ON.get_or_init(|| held_levels() && !crate::tiles::wanted())
+}
+
+/// The switch of [`held_only`] alone (`VICTORY_HELD_LEVELS`, on unless `=0`):
+/// a host copy not given its levels on demand holds the levels viewed. In
+/// 0.8.3 "Detail on demand" turned it off for every copy, the many the card
+/// would not cut into tiles included, so every one of them held all its
+/// levels: on 8 GB cards some 11 GB of the card's memory against a budget of
+/// 7.2 GB (#441), the frame rate at 2.
+#[cfg(windows)]
+pub(crate) fn held_levels() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_HELD_LEVELS").is_none_or(|v| v != "0"))
+}
+
+/// Whether texture `this`'s copy is read, kept and uploaded from the level
+/// a view shows ([`held_levels`]): not if it is given its levels on demand,
+/// which uploads every level.
+#[cfg(windows)]
+pub(crate) fn held_for(this: This) -> bool {
+    held_levels() && (!crate::tiles::wanted() || host_tiled(this).is_none())
 }
 
 /// The first level a placed texture's view shows: of views of one 2D
@@ -1544,7 +1567,8 @@ pub(crate) static HELD: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::
 #[cfg(windows)]
 pub(crate) fn want_level(this: This, first: u32) {
     use std::sync::atomic::Ordering::Relaxed;
-    if this.is_null() || !held_only() {
+    // (A copy given its levels on demand begins at level 0 and returns below.)
+    if this.is_null() || !held_levels() {
         return;
     }
     let r = resource(this);
@@ -1598,7 +1622,7 @@ pub(crate) fn want_level(this: This, first: u32) {
 #[cfg(windows)]
 pub(crate) fn small_when_full() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_SMALL_WHEN_FULL").is_some_and(|v| v == "1")) && held_only()
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SMALL_WHEN_FULL").is_some_and(|v| v == "1")) && held_levels()
 }
 
 /// The most bytes of the console layout a host copy made for want of room
@@ -2235,7 +2259,9 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             && r.desc.depth_or_array_size == 1
             && r.desc.mip_levels > 1
             && r.desc.sample_count <= 1;
-        if shape_fits && r.host.placed.load(Relaxed) && crate::tiles::wanted() {
+        // (Not one made small for want of room: that one holds its small levels.)
+        if shape_fits && r.host.placed.load(Relaxed) && crate::tiles::wanted() && r.host.small.load(Relaxed) == 0 {
+            use crate::tiles::FellBack;
             let bytes = footprint(&r.desc).map_or(0, |f| f.size);
             let start = r.data() as u64;
             // What the upload can read: a console layout, no XOR mode
@@ -2251,6 +2277,16 @@ fn hosted(this: This, make: bool) -> Option<Made> {
                 .as_ref()
                 .zip(crate::host::host())
                 .and_then(|(t, host)| crate::tiles::Tiled::make(&host.device, t, u32::from(r.desc.mip_levels)));
+            // Why it was not made so, for the tiles' line (0.8.3 said nothing
+            // of it: no texture was, on the 8 GB cards of #441).
+            crate::tiles::fell_back(match () {
+                () if !readable => Some(FellBack::Unreadable),
+                () if bytes < crate::tiles::floor() => Some(FellBack::Small),
+                () if !partly => Some(FellBack::Whole),
+                () if reserved.is_none() => Some(FellBack::Refused),
+                () if cut.is_none() => Some(FellBack::NotCut),
+                () => None,
+            });
             // (Both or neither: a reserved texture the card will not cut
             // into tiles is dropped here, and the old kind is made below.)
             if cut.is_some() {
@@ -2258,10 +2294,11 @@ fn hosted(this: This, make: bool) -> Option<Made> {
                 texture = reserved;
             }
         }
-        // The levels views show ([`held_only`]), those of the slots shaders
-        // pick by index among them.
+        // The levels views show ([`held_levels`]), those of the slots shaders
+        // pick by index among them; a copy given its levels on demand has
+        // them all.
         let mut base = 0;
-        if shape_fits && r.host.placed.load(Relaxed) && held_only() && !is_aliased(this) {
+        if shape_fits && r.host.placed.load(Relaxed) && held_levels() && tiled.is_none() && !is_aliased(this) {
             let wanted = r.host.wanted.load(Relaxed);
             let viewed = crate::descriptor::host::first_viewed(r.data() as u64).unwrap_or(u32::MAX);
             let first = wanted.min(viewed);
@@ -2272,8 +2309,24 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             // on (a level the host can have as level 0, as `base` is).
             base = base.max(r.host.small.load(Relaxed));
         }
+        // Made by a first use (a list, not the texture pass, which asks for
+        // room itself) while the card's memory is past its budget: in free
+        // space of the texture blocks, else in the PC's memory, as the pass
+        // does ([`first_use_room`]).
+        let _first_use = (texture.is_none() && fills(&r.desc) && !IN_PC.get() && first_use_past_budget()).then(|| {
+            let n = FIRST_USE_ASIDE.fetch_add(1, Relaxed) + 1;
+            if n == 1 || n.is_multiple_of(1000) {
+                tracing::info!(
+                    so_far = n,
+                    "textures first used with the card's memory past its budget: made in free space of the texture blocks or in the PC's memory, not in a new block (VICTORY_FIRST_USE_ROOM=0: as before)"
+                );
+            }
+            InPc::new()
+        });
         MADE_IN_PC.set(false);
         NOT_RESIDENT.set(false);
+        // (Not an answer to the reserved texture asked for above.)
+        CREATE_ANSWER.set(None);
         let texture = match texture {
             Some(texture) => Some(texture),
             None => host_texture(&r.desc.level_from(base), r.host.state, clear),
@@ -2283,9 +2336,37 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         }
         let not_resident = NOT_RESIDENT.replace(false);
         let Some(texture) = texture else {
-            // A budget deferral is transient; do not poison this resource's
-            // lazy allocation permanently. The streaming slot stays due.
-            if !not_resident && !texture_deferred() { r.host.refused.store(true, Relaxed); }
+            // For good only when the host refused it with memory to spare (a shape it does
+            // not take). For want of memory (out of memory within the last half second, not
+            // made resident, the PC's memory pressed, the card's without room) it is tried
+            // again later: latched, one failure at the memory's ceiling left the texture
+            // without a host copy, and what shows it black, for the rest of the run. The
+            // rule after VIctory-Belobug-AMD 803a301c (eikkapine).
+            // The host's own answer decides where there is one: out of memory is a want of
+            // memory, any other refusal (a shape it does not take) is for good, even under
+            // pressure. Without an answer (no call was made) the state of memory decides,
+            // as before. 0.8.3 took every refusal under pressure for a want of memory, so a
+            // shape the host refuses was asked again every half second, each time with a
+            // warning.
+            let answer = CREATE_ANSWER.replace(None);
+            let out_of_memory = answer.is_some_and(|code| code == windows::Win32::Foundation::E_OUTOFMEMORY.0);
+            let transient = not_resident || texture_deferred()
+                || out_of_memory
+                || answer.is_none()
+                    && (crate::residency::upload_refused() || crate::residency::pressured() || !room_lately());
+            let n = if transient {
+                r.host.refused_at.store(crate::host::now_ms().max(1), Relaxed);
+                REFUSALS[0].fetch_add(1, Relaxed) + 1
+            } else {
+                r.host.refused.store(true, Relaxed);
+                REFUSALS[1].fetch_add(1, Relaxed) + 1
+            };
+            if n == 1 || n.is_multiple_of(200) {
+                let [again, for_good] = refusals();
+                tracing::warn!(
+                    "host textures that could not be made, since the start: {again} for want of memory (tried again after {REFUSED_RETRY_MS} ms), {for_good} refused with memory to spare (not tried again)"
+                );
+            }
             return None;
         };
         crate::descriptor::host::texture_made(this as usize, r.data() as u64);
@@ -2401,6 +2482,10 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
         // world makes in its first frame ([`targets_room_kept`]) counts as
         // used.
         Some([budget, used, ..]) => {
+            // With the blocks made since that look: their free part is room
+            // in `texture_room` at once, their bytes in `used` only at the
+            // next look (between two, a pass took that room twice).
+            let used = used + grown_since_look();
             let credited = used.saturating_sub(crate::pool::texture_room()) + (crate::shadow::card_room_kept() + crate::shadow::window_room_kept()) + targets_room_kept()
                 < room_line(budget);
             // The card's memory in use as the system counts it, with what
@@ -2438,6 +2523,88 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
         None => filled < WITHOUT_BUDGET,
     }
 }
+
+/// The card's memory at the last look of any thread
+/// (`crate::host::Host::sample_video_memory`), for what is made without
+/// asking for room: the budget, the card's memory in use, the PC's shared
+/// memory's budget and use (0: no look yet).
+#[cfg(windows)]
+static LAST_LOOK: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// Bytes of card memory blocks made since the start (texture blocks, the
+/// tiles' heaps): [`room`] adds what was made since the last look, which
+/// the system's numbers of that look do not have yet.
+#[cfg(windows)]
+pub(crate) static CARD_GROWN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// [`CARD_GROWN`] at the last look.
+#[cfg(windows)]
+static GROWN_AT_LOOK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// A look at the card's memory was taken: `memory` as
+/// `crate::host::Host::video_memory` gives it.
+#[cfg(windows)]
+pub(crate) fn note_video_memory(memory: [u64; 4]) {
+    use std::sync::atomic::Ordering::Relaxed;
+    GROWN_AT_LOOK.store(CARD_GROWN.load(Relaxed), Relaxed);
+    for (kept, now) in LAST_LOOK.iter().zip(memory) {
+        kept.store(now, Relaxed);
+    }
+}
+
+/// Bytes of card memory blocks made since the last look.
+#[cfg(windows)]
+fn grown_since_look() -> u64 {
+    use std::sync::atomic::Ordering::Relaxed;
+    CARD_GROWN.load(Relaxed).saturating_sub(GROWN_AT_LOOK.load(Relaxed))
+}
+
+/// Whether the card's memory in use, with the blocks made since the last
+/// look, is within [`REAL_MARGIN`] of its budget or past it: then no block
+/// is made ahead of need (`crate::pool`), no heap for levels on demand
+/// (`crate::tiles`), and a texture first used is made aside
+/// ([`first_use_room`]).
+#[cfg(windows)]
+pub(crate) fn over_budget() -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    let (budget, used) = (LAST_LOOK[0].load(Relaxed), LAST_LOOK[1].load(Relaxed));
+    budget > 0 && used + grown_since_look() + REAL_MARGIN > budget
+}
+
+/// Whether a texture the title fills, made at its first use in a list, goes
+/// to free space of the texture blocks or the PC's memory while the card is
+/// past its budget ([`over_budget`]), as the texture pass's do, instead of
+/// into a new block. 0.8.3 asked for room only in the texture pass: the
+/// lists' first uses grew blocks with no test, to 143 blocks and 11.3 GB in
+/// use against a budget of 7.2 GB (#441), and the system then moved the
+/// card's memory into the PC's. `VICTORY_FIRST_USE_ROOM`: unset, for a
+/// budget under 10 GB (the 8 GB cards; above it as before, until a test
+/// there); `=1` for every card; `=0` never.
+#[cfg(windows)]
+fn first_use_room() -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    static SET: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let set = *SET.get_or_init(|| match std::env::var("VICTORY_FIRST_USE_ROOM").ok().as_deref().map(str::trim) {
+        Some("1") => Some(true),
+        Some("0") => Some(false),
+        _ => None,
+    });
+    set.unwrap_or_else(|| {
+        let budget = LAST_LOOK[0].load(Relaxed);
+        budget > 0 && budget < 10 << 30
+    })
+}
+
+/// [`first_use_room`] applies now: the card past its budget, and the PC's
+/// memory with room for it ([`pc_room`]).
+#[cfg(windows)]
+fn first_use_past_budget() -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    first_use_room() && over_budget() && pc_room(Some(LAST_LOOK.each_ref().map(|v| v.load(Relaxed))))
+}
+
+/// Textures made aside at their first use ([`first_use_room`]), since the start.
+#[cfg(windows)]
+static FIRST_USE_ASIDE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Whether `VICTORY_ROOM_REAL` is enabled (on by default; `=0` disables it).
 #[cfg(windows)]
@@ -3892,6 +4059,9 @@ thread_local! {
     /// (set by [`host_texture_as`], taken by [`hosted`]).
     static NOT_RESIDENT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static MADE_IN_PC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The host's answer (an HRESULT) when it refused the last host texture this thread
+    /// asked for (set by [`host_texture_as`], taken by [`hosted`]).
+    static CREATE_ANSWER: std::cell::Cell<Option<i32>> = const { std::cell::Cell::new(None) };
     static BUDGET_TEXTURE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static BUDGET_DEFERRED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
@@ -4187,7 +4357,13 @@ fn host_texture_as(
     };
     if let Err(e) = &made {
         crate::residency::allocation_error(e);
-        tracing::warn!(error = %e, desc = ?d, reserved, "no host texture");
+        CREATE_ANSWER.set(Some(e.code().0));
+        // (The first eight, then at powers of two: a refusal may be asked again.)
+        static SAID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        if n <= 8 || n.is_power_of_two() {
+            tracing::warn!(error = %e, desc = ?d, reserved, so_far = n, "no host texture");
+        }
     }
     if !reserved
         && made.is_ok()
@@ -4806,7 +4982,9 @@ fn placed_seen(address: u64, desc: &[u32; 14], r: usize) {
     }
     PLACED_SEEN.with_borrow_mut(|seen| {
         if seen.len() >= 1 << 16 {
+            // (And its room: cleared alone, a full table kept some 9 MB a thread.)
             seen.clear();
+            seen.shrink_to(1 << 12);
         }
         seen.insert((address, *desc), r);
     });
@@ -4847,6 +5025,15 @@ pub(crate) fn texture_kind(this: This) -> Option<(u64, u32, u32)> {
     const TEXTURE_2D: u32 = 3;
     (r.desc.dimension == TEXTURE_2D && r.desc.sample_count <= 1)
         .then_some((r.desc.width, r.desc.height, r.desc.format))
+}
+
+/// Whether resource `this` may be drawn into: a render or depth target (its
+/// description's flags), for the slots' keep rule (`crate::descriptor::host`).
+#[cfg(windows)]
+pub(crate) fn drawn_into(this: This) -> bool {
+    /// `D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL`.
+    const TARGET: u32 = 0x3;
+    !this.is_null() && resource(this).desc.flags & TARGET != 0
 }
 
 /// Texture `this`'s console layout (one plane), where it lies in title

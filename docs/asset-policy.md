@@ -13,7 +13,7 @@ In any form (files, string literals, fixtures, snapshots, docs, comments):
 
 * assets: models, textures, shaders, audio, video, text, archives;
 * an executable or any part of it: data sections, strings, tables, resources, code;
-* anything derived from those: converted assets, decompiled or disassembled code, shader dumps, extracted tables,
+* anything derived from those: converted assets, decompiled or disassembled code, saved shaders, extracted tables,
   screenshots or footage;
 * what is specific to one title: hashes or identities of its executable or shaders, offsets or byte patterns in
   its code, names of its files, and descriptions of its internals;

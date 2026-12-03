@@ -24,7 +24,8 @@ param(
     # 1440: output and scene 2560x1440 (Series X, the image is patched); 3440: output and scene 3440x1440
     # ultrawide (Series X, the image is patched); 1080to1440: scene 1920x1080 upscaled by the program;
     # 4k: the stock Series X output (3840x2160).
-    [ValidateSet('1440', '1200', '3440', '1080to1440', '4k')][string]$Res = '1440',
+    # (0.8.3's 1200 is gone: no profile patches the output to 1920x1200.)
+    [ValidateSet('1440', '3440', '1080to1440', '4k')][string]$Res = '1440',
     # DLSS Super Resolution in place of the program's upscaling; needs NVIDIA Streamline (README).
     [ValidateSet('off', 'dlaa', 'quality', 'balanced', 'performance', 'ultraperformance')][string]$Dlss = 'balanced',
     # DLSS Frame Generation (RTX 40 or later, hardware-accelerated GPU scheduling on); needs DLSS.
@@ -46,9 +47,10 @@ $settings = @{
     VICTORY_WC_NO_BACK = '1'; VICTORY_WC_NO_BACK_MIN_KB = '1024'
     # The program's page-mapping copies kept without Windows views (no heavy scene freezes at scene cuts)
     VICTORY_SOFT_VIEWS = 'copies'
-    # Textures: pool with no blocks made ahead, 24 ms a pass, no catch-up, levels not on demand (sharp)
+    # Textures: pool with no blocks made ahead, no catch-up, levels not on demand (sharp); passes of 16 ms, the
+    # layer's own default again (0.8.3 set 24 here and in the launcher without an A/B)
     VICTORY_TEXTURE_POOL = '1'; VICTORY_RIPE_BLOCKS = '0'; VICTORY_TEXTURE_NO_WAIT = '1'; VICTORY_TEXTURE_CATCHUP = '0'
-    VICTORY_TEXTURE_STAGE_MS = '24'; VICTORY_LEVELS_ON_DEMAND = '0'
+    VICTORY_LEVELS_ON_DEMAND = '0'
     VICTORY_PRELUDE_UPLOADS = '1'; VICTORY_SHOW_NEW_LATER = '1'; VICTORY_POOL_SMALL = '0'; VICTORY_TABLED_REREAD = '1'
     VICTORY_QUEUE_HOST_TEXTURES = '0'
     # A frame's texture passes within 8 ms together; helpers woken at each submission's start (PR #13)
@@ -71,16 +73,13 @@ $settings = @{
     VICTORY_EARLY_DEPTH = '1'
     # Pipelines the program makes are written down, so `victory warm` can make them ahead
     VICTORY_PIPELINE_BOOK = '1'
-    # A rewritten texture slot keeps what it showed until the new texture is up; the texture queue taken as a
-    # snapshot (with 24 ms passes and, below, memory pressure by the PC's size: 19.9 -> 25.1 fps median at Recommended)
-    VICTORY_KEEP_SHOWN = '2'; VICTORY_QUEUE_SNAPSHOT = '1'
+    # (KEEP_SHOWN, QUEUE_SNAPSHOT and PRESSURE_RELATIVE are no longer set here: the layer's defaults decide, as for
+    # the launcher. 0.8.3 set KEEP_SHOWN=2, QUEUE_SNAPSHOT=1 and, above 16 GB of RAM, PRESSURE_RELATIVE=1 together
+    # with 24 ms texture passes; the gain was measured for the four together, never one by one.)
 }
-# More than 16 GB of RAM: memory pressure by the PC's own size (measured with 32 GB; 16 GB keeps the old rule)
-if ((Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory / 1GB -gt 16.5) { $settings.VICTORY_PRESSURE_RELATIVE = '1' }
 if (-not $SeriesS) {
     if ($Res -eq '1440') { $settings.VICTORY_NATIVE_1440P = '1' }
     elseif ($Res -eq '3440') { $settings.VICTORY_NATIVE_ULTRAWIDE = '1' }
-    elseif ($Res -eq '1200') { $settings.VICTORY_NATIVE_OUTPUT = '1920x1200' }
     elseif ($Res -eq '1080to1440') { $settings.VICTORY_RENDER_1080P = '1' }
 }
 if ($Dlss -ne 'off') {
@@ -122,7 +121,10 @@ if (-not $NoPrepare) {
         # Shaders: once per build and per set of switches (some change a translation; what is translated
         # already is found again, so a needless pass costs half a minute).
         $exeInfo = Get-Item $victory
-        $stamp = "$($exeInfo.Length) $($exeInfo.LastWriteTimeUtc.Ticks) $env:VICTORY_HOST_WAVE " + (($settings.GetEnumerator() | Sort-Object Name | ForEach-Object { "$($_.Name)=$($_.Value)" }) -join ' ')
+        # The title profile decides translations too: its state line (which profile, its tables and roles) is part
+        # of the stamp, so that a profile installed or changed later translates again.
+        $profileLine = @(& $victory title-profile status $Exe 2>$null | Where-Object { "$_" -like 'PROFILE *' }) -join ' '
+        $stamp = "$($exeInfo.Length) $($exeInfo.LastWriteTimeUtc.Ticks) $env:VICTORY_HOST_WAVE $profileLine " + (($settings.GetEnumerator() | Sort-Object Name | ForEach-Object { "$($_.Name)=$($_.Value)" }) -join ' ')
         $stampFile = Join-Path $env:LOCALAPPDATA "victory\prepared-$Build.txt"
         if ((Get-Content $stampFile -Raw -ErrorAction SilentlyContinue) -ne $stamp) {
             Write-Host 'Translating the program''s shaders (once per build: a few minutes, up to 15 on a first install; it uses the processor, not the card)...'

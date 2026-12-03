@@ -157,6 +157,22 @@ fn native(words: &[u32]) -> NativeProgram {
     }
 }
 
+/// A program with a node test, of either form, walks structures; the same program with the test
+/// taken out (its five words) does not. The check decodes, it does not translate.
+#[test]
+fn a_program_with_a_node_test_is_known_to_walk_structures() {
+    for wide in [false, true] {
+        let words = program(wide, WHOLE);
+        assert!(bvh::walks_structures(&native(&words)), "wide {wide}");
+        let at = words.iter().position(|&w| w == 0xF19C_9F07 || w == 0xF198_9F07).expect("the node test");
+        let mut without = words.clone();
+        without.drain(at..at + 5);
+        assert!(!bvh::walks_structures(&native(&without)), "wide {wide}");
+    }
+    // Code that does not decode is no walk.
+    assert!(!bvh::walks_structures(&native(&[0xFFFF_FFFF, 0xFFFF_FFFF])));
+}
+
 /// Lowers the program; the DXIL is validated when the validator is there.
 fn build(
     wide: bool,

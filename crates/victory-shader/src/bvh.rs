@@ -106,6 +106,16 @@ impl Ray {
     }
 }
 
+/// Whether `native` tests ray-tracing structure nodes: any `image_bvh_intersect_ray` or
+/// `image_bvh64_intersect_ray` in its code. Such a program walks structures a builder made, so
+/// while none is built it finds nothing (and [`user_node`] ends its walks at once). One decoding
+/// of the code, no translation: cheap enough to ask when the title creates a pipeline. False when
+/// the code does not decode.
+pub fn walks_structures(native: &crate::native::NativeProgram) -> bool {
+    crate::gfx10::decode(&native.code)
+        .is_ok_and(|insts| insts.iter().any(|i| i.name().is_some_and(|n| n.starts_with("image_bvh"))))
+}
+
 /// The kind of the node a pointer names.
 pub fn kind(pointer: u64) -> u32 {
     (pointer & 7) as u32

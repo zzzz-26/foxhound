@@ -449,7 +449,16 @@ extern "system" fn unknown_pipeline<const SLOT: usize>(
         // SAFETY: the title's out pointer (a local of its own).
         unsafe { *out = std::ptr::null() };
     }
-    if calls <= 4 || calls.is_power_of_two() {
+    // Said once a method in every build, by what it is taken for; with its words a few times more
+    // in diagnostics builds (release logs carried the same warning up to sixteen times).
+    if calls == 1 && !cfg!(feature = "diagnostics") {
+        tracing::warn!(
+            slot = format_args!("{:#x}", SLOT),
+            "device method not implemented: {} (the title goes without these pipelines, or makes them the usual way; said once; the calls are counted in the streaming log's E line when that log is on, VICTORY_DSTORAGE_LOG)",
+            if SLOT == 0x218 { "a pipeline made from compiled machine code and its metadata" } else { "a pipeline made from the console GPU's register state and two shaders" }
+        );
+    }
+    if cfg!(feature = "diagnostics") && (calls <= 4 || calls.is_power_of_two()) {
         // Sixteen 64-bit words at `at`, read through the kernel: neither
         // pointer is known to be mapped.
         #[cfg(windows)]

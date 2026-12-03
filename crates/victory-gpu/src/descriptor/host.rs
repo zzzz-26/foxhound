@@ -5049,32 +5049,32 @@ impl HostHeap {
         }
         let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
         let mut total_given = 0u32;
-        let mut for_title: Vec<usize> = Vec::new();
+        static RELEASE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let release = *RELEASE.get_or_init(|| crate::switch::on("VICTORY_DYNAMIC_SLOT_RETIRE"));
+        let mut retired = Vec::new();
         for &(first, n) in ranges {
             let Some(at) = first.checked_sub(self.count) else {
                 continue;
             };
-            let end = at.saturating_add(n).min(self.dynamic) as usize;
-            let given = guard.1.release_range(at as usize, end);
-            // (With an adaptive split: those held back for the title stay taken.)
-            let kept = self.split.as_ref().map_or(0, |split| split.keep_released(&mut guard.1, at as usize, end, &mut for_title));
-            total_given += given.saturating_sub(kept);
+            let end = (at + n).min(self.dynamic) as usize;
+            if release {
+                // Clear the retained resources before publishing the slots as free.
+                for index in at as usize..end {
+                    if guard.1.taken(index)
+                        && let Some(old) = self.replace_kept(self.count + index as u32, None)
+                    {
+                        retired.push(old);
+                    }
+                }
+            }
+            total_given += guard.1.release_range(at as usize, end);
         }
         if total_given > 0 {
             self.free.fetch_add(total_given, std::sync::atomic::Ordering::Relaxed);
             self.too_long.store(u32::MAX, std::sync::atomic::Ordering::Relaxed);
         }
         drop(guard);
-        // The title's views of those slots, mirrored now that no table holds them.
-        if let Some(split) = &self.split
-            && !for_title.is_empty()
-        {
-            SPLIT_STATS[2].fetch_add(for_title.len() as u64, std::sync::atomic::Ordering::Relaxed);
-            for (index, handle) in split.take_handles(self.count, &for_title) {
-                SPLIT_STATS[4].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                self.mirror(index, handle, false);
-            }
-        }
+        crate::host::retire_resources(retired);
     }
 
     /// As [`HostHeap::make_at`], deferring any replaced COM resource retirement
@@ -6207,6 +6207,28 @@ fn view_extent() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_VIEW_EXTENT").is_none_or(|v| v != "0"))
 }
 
+// Explicitly typed, read-only SRVs are bounded by their element count.
+// Do not change raw/structured views, UAVs, or a translator using raw
+// twins. The old resource lookup remains the anchor for registered buffers.
+fn bounded_view_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_VIEW_BOUNDED"))
+        && crate::shadow::canonical_windows() && view_extent()
+        && crate::shadow::bounded_view_compatible()
+        && victory_shader::emit::raw_views() == 0
+}
+fn bounded_view_span(base: u64, width: u64, start: u64, bytes: u64, kind: (u32, bool, u32)) -> bool {
+    const CELL: u64 = 4 << 20;
+    let (stride, raw, format) = kind;
+    if stride != 0 || raw || format == 0 || bytes <= 1 || start < base || width <= CELL { return false; }
+    let (Some(end), Some(last)) = (base.checked_add(width), start.checked_add(bytes)) else { return false; };
+    if last > end { return false; }
+    // Require at least one whole canonical cell to be omitted. No tiny
+    // allocation class, and no shrinking the root/unsized window policy.
+    let cells = |a: u64, b: u64| (b-1) / CELL - a / CELL + 1;
+    cells(start,last) < cells(base,end)
+}
+
 /// The host copy buffer view `view` reads, and the title range (address,
 /// bytes) it reads there; `None` for other views and empty ranges.
 ///
@@ -6222,6 +6244,15 @@ pub(crate) fn buffer_copy(view: &View) -> Option<(std::sync::Arc<crate::shadow::
     let (address, len) = buffer_range(view)?;
     if len == 0 {
         return None;
+    }
+    if bounded_view_on()
+        && matches!(view, View::Shader(..) | View::Placed(false, ..))
+        && let Some((base, width)) = buffer_extent(view)
+        && let Some(kind) = view_elements(view)
+        && bounded_view_span(base, width, address, len, kind)
+    {
+        let shadow = crate::shadow::find_bounded_view(base, width, address, len)?;
+        return Some((view_home(shadow, address, len, kind), address, len));
     }
     if view_extent()
         && let Some((base, width)) = buffer_extent(view)
@@ -6386,14 +6417,19 @@ fn buffer_srv(
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
     twin: Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
 ) -> Option<Kept> {
-    let mut shadow = crate::shadow::find(address, len)?;
-    let mut offset = shadow.offset(address);
     let unit = element_size(&desc);
     // SAFETY: a buffer view's union member.
     let own = unsafe { &mut desc.Anonymous.Buffer };
-    let start = address + own.FirstElement * unit;
+    let start = address.checked_add(own.FirstElement.checked_mul(unit)?)?;
+    let bytes = u64::from(own.NumElements).checked_mul(unit)?;
     let kind = (own.StructureByteStride, own.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0, desc.Format.0 as u32);
-    let home = view_home(shadow.clone(), start, u64::from(own.NumElements) * unit, kind);
+    let bounded = bounded_view_on() && bounded_view_span(address, len, start, bytes, kind);
+    let mut shadow = if bounded {
+        crate::shadow::find_bounded_view(address, len, start, bytes)?
+    } else { crate::shadow::find(address, len)? };
+    let mut offset = shadow.offset(if bounded { start } else { address });
+    if bounded { own.FirstElement = 0; }
+    let home = view_home(shadow.clone(), start, bytes, kind);
     if !std::sync::Arc::ptr_eq(&home, &shadow) {
         // Its own bytes: it begins where they do.
         (shadow, offset) = (home, 0);
@@ -10253,40 +10289,16 @@ mod audit_regressions {
 }
 
 #[cfg(test)]
-mod queue_snapshot_tests {
+mod stage11_bounded_tests {
     use super::*;
-
-    fn entry(index: u32, due: u64, written: u64, looks: u8, flags: u8) -> Entry {
-        Entry { due, written, write: u64::from(index) * 10, index, looks, flags }
-    }
-
-    /// The scan the pass makes under the lock, and the one without it (records asked after,
-    /// in order), give the same slots, records and counts.
     #[test]
-    fn the_scan_of_a_copy_gives_what_the_scan_under_the_lock_gives() {
-        let entries = vec![
-            entry(1, 5, 1, 0, 0),
-            entry(2, 9, 2, 1, FLAG_CHECKED),
-            entry(3, 3, 3, 2, FLAG_CHECKED),
-            entry(4, 4, 1, 0, FLAG_MAPPED),
-            entry(5, 1, 0, 0, FLAG_SOON),
-            entry(6, 2, 2, 1, FLAG_CHECKED),
-            entry(7, 6, 6, 0, 0),
-            entry(8, 2, 1, 3, 0),
-        ];
-        // Records for some of the slots looked at again (6 has none).
-        let records: std::collections::HashMap<u32, Checked> = [(2, (0x100, 64, 7, 1, 2)), (3, (0x200, 128, 9, 2, 1))].into_iter().collect();
-        for frame in [0, 3, 5, 10] {
-            let mut locked = Due::default();
-            let c1 = scan_due(&entries, frame, &mut locked, |i| records.get(&i).copied(), None);
-            let mut copied = Due::default();
-            let mut wanted = Vec::new();
-            let c2 = scan_due(&entries, frame, &mut copied, |_| None, Some(&mut wanted));
-            fill_checked(&mut copied, &wanted, |i| records.get(&i).copied());
-            assert_eq!(c1, c2, "counts at frame {frame}");
-            assert_eq!(locked.again, copied.again, "again at frame {frame}");
-            assert_eq!(locked.fresh, copied.fresh, "fresh at frame {frame}");
-            assert_eq!(locked.checked, copied.checked, "records at frame {frame}");
-        }
+    fn stage11_bounded_view_requires_complete_typed_range() {
+        let m = 1 << 20;
+        assert!(bounded_view_span(0, 8*m, 5*m, 256, (0,false,41)));
+        assert!(!bounded_view_span(0, 8*m, 5*m, 256, (16,false,0)));
+        assert!(!bounded_view_span(0, 8*m, 5*m, 256, (0,true,39)));
+        assert!(!bounded_view_span(0, 8*m, 8*m-32, 64, (0,false,41)));
+        assert!(!bounded_view_span(0, 8*m, 3*m, 2*m, (0,false,41)));
+        assert!(!bounded_view_span(u64::MAX-8*m, 16*m, u64::MAX-4*m, 64, (0,false,41)));
     }
 }

@@ -1343,6 +1343,8 @@ pub(crate) struct HostTexture {
     pub(crate) state: std::sync::atomic::AtomicU32,
     /// The bytes the host gives it.
     bytes: u64,
+    /// Local texture-pool membership, recorded at creation for drainage.
+    pool_block: Option<usize>,
     /// Whether its contents come from title memory ([`fills`]): counted in
     /// [`KINDS`] while it lives.
     filled: bool,
@@ -2279,30 +2281,11 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         if MADE_IN_PC.replace(false) {
             IN_PC_LIST.lock().unwrap_or_else(|e| e.into_inner()).push(this as usize);
         }
+        let not_resident = NOT_RESIDENT.replace(false);
         let Some(texture) = texture else {
-            // For good only when the host refused it with memory to spare (a shape it does
-            // not take). For want of memory (out of memory within the last half second, not
-            // made resident, the PC's memory pressed, the card's without room) it is tried
-            // again later: latched, one failure at the memory's ceiling left the texture
-            // without a host copy, and what shows it black, for the rest of the run. The
-            // rule after VIctory-Belobug-AMD 803a301c (eikkapine).
-            let transient = NOT_RESIDENT.replace(false)
-                || crate::residency::upload_refused()
-                || crate::residency::pressured()
-                || !room_lately();
-            let n = if transient {
-                r.host.refused_at.store(crate::host::now_ms().max(1), Relaxed);
-                REFUSALS[0].fetch_add(1, Relaxed) + 1
-            } else {
-                r.host.refused.store(true, Relaxed);
-                REFUSALS[1].fetch_add(1, Relaxed) + 1
-            };
-            if n == 1 || n.is_multiple_of(200) {
-                let [again, for_good] = refusals();
-                tracing::warn!(
-                    "host textures that could not be made, since the start: {again} for want of memory (tried again after {REFUSED_RETRY_MS} ms), {for_good} refused with memory to spare (not tried again)"
-                );
-            }
+            // A budget deferral is transient; do not poison this resource's
+            // lazy allocation permanently. The streaming slot stays due.
+            if !not_resident && !texture_deferred() { r.host.refused.store(true, Relaxed); }
             return None;
         };
         crate::descriptor::host::texture_made(this as usize, r.data() as u64);
@@ -2418,7 +2401,7 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
         // world makes in its first frame ([`targets_room_kept`]) counts as
         // used.
         Some([budget, used, ..]) => {
-            let credited = used.saturating_sub(crate::pool::texture_room()) + crate::shadow::card_room_kept() + targets_room_kept()
+            let credited = used.saturating_sub(crate::pool::texture_room()) + (crate::shadow::card_room_kept() + crate::shadow::window_room_kept()) + targets_room_kept()
                 < room_line(budget);
             // The card's memory in use as the system counts it, with what
             // lies free in texture blocks (`VICTORY_ROOM_REAL`, on by default;
@@ -2631,7 +2614,7 @@ pub(crate) fn room_terms(memory: Option<[u64; 4]>) -> Option<[u64; 6]> {
             budget,
             used,
             crate::pool::texture_room(),
-            crate::shadow::card_room_kept(),
+            (crate::shadow::card_room_kept() + crate::shadow::window_room_kept()),
             targets_room_kept(),
             room_line(budget),
         ]
@@ -2988,20 +2971,46 @@ pub(crate) fn let_go_idle() {
     let keep = *KEEP
         .get_or_init(|| !matches!(std::env::var("VICTORY_TEXTURE_KEEP").as_deref(), Ok("0") | Ok("1")));
     let (idle_ms, most) = match memory {
-        Some([budget, used, ..]) if keep => sweep_budget(
-            budget,
-            used,
-            crate::pool::texture_room(),
-            crate::shadow::card_room_kept() + targets_room_kept(),
-            room_line(budget),
-            room_real(),
-        ),
+        Some([budget, used, ..]) if keep => {
+            let used = used.saturating_sub(crate::pool::texture_room())
+                + (crate::shadow::card_room_kept() + crate::shadow::window_room_kept())
+                + targets_room_kept();
+            crate::host::vram_keep_below(budget, used, room_line(budget))
+        }
         _ => (crate::host::vram_idle_ms(memory), u64::MAX),
     };
     // For the trail (`crate::host::trail`): how many went, their bytes,
     // and the first one.
     let (mut went, mut bytes, mut first) = (0u64, 0u64, None);
     let all = textures();
+    // Drain a bounded amount of cold, reconstructible textures in the
+    // marked heaps before the ordinary age-based sweep. Snapshot the block
+    // indices first; no pool lock is held while taking texture locks.
+    const DRAIN_IDLE_MS: u64 = 5_000;
+    const DRAIN_BYTES: u64 = 64 << 20;
+    let draining = crate::pool::draining_blocks();
+    let mut drain_candidates = Vec::new();
+    if !draining.is_empty() {
+        for &at in all.iter() {
+            // SAFETY: the texture table is held, just as in the main sweep.
+            let r = unsafe { &*(at as *const Resource) };
+            let used = r.host.used.load(Relaxed);
+            if used == 0 || !fills(&r.desc) || !crate::host::long_ago(used, DRAIN_IDLE_MS, IDLE_FRAMES) { continue; }
+            if let Ok(made) = r.host.made.try_lock()
+                && made.as_ref().is_some_and(|(host, _)| host.pool_block.is_some_and(|b| draining.contains(&b))
+                    && std::sync::Arc::strong_count(host) == 1)
+            {
+                drain_candidates.push((used & 0xffff_ffff, at));
+            }
+        }
+        drain_candidates.sort_unstable();
+    }
+    if crate::pool::relocate_enabled() {
+        relocate_cold(&drain_candidates, &draining);
+        // A failed relocation must not turn into passive retirement.
+        drain_candidates.clear();
+    }
+    let (mut drain_count, mut drain_bytes) = (0u64, 0u64);
     // With a limit, the longest idle first.
     let mut by_age: Vec<(u64, usize)> = Vec::new();
     if most != u64::MAX {
@@ -3034,13 +3043,14 @@ pub(crate) fn let_go_idle() {
     let mut stale_checks = 0usize;
     let gone_ms = textures_gone_ms();
     let began = std::time::Instant::now();
+    let regular = all.range(from..).take(part).copied().chain(by_age.iter().map(|&(_, at)| at));
     let local_only = most != u64::MAX;
-    for at in all.range(from..).take(part).copied().chain(by_age.iter().map(|&(_, at)| at)) {
-        if bytes >= most {
-            break;
-        }
-        looked += 1;
-        if part == PART {
+    for (at, drain) in drain_candidates.into_iter().map(|(_, at)| (at, true)).chain(regular.map(|at| (at, false))) {
+        if drain && drain_bytes >= DRAIN_BYTES { continue; }
+        if !drain && bytes >= most { break; }
+        let idle_ms = if drain { DRAIN_IDLE_MS } else { idle_ms };
+        if !drain { looked += 1; }
+        if !drain && part == PART {
             FROM.store(if looked == PART { at + 1 } else { 0 }, Relaxed);
         }
         // SAFETY: a texture leaves the table before it is freed, under the
@@ -3077,6 +3087,8 @@ pub(crate) fn let_go_idle() {
                     && crate::host::long_ago(r.host.used.load(Relaxed), idle_here, IDLE_FRAMES)
                     && std::sync::Arc::strong_count(host) == 1
                     && crate::host::references(&host.texture) == 1
+                    && (!drain || (host.pool_block.is_some_and(|b| draining.contains(&b))
+                        && host.bytes <= DRAIN_BYTES.saturating_sub(drain_bytes)))
             });
             if idle {
                 // Under the lock: the next use must not find the staging
@@ -3112,11 +3124,18 @@ pub(crate) fn let_go_idle() {
             KINDS[3].fetch_add(host.bytes, Relaxed);
             went += 1;
             bytes += host.bytes;
+            if drain {
+                drain_count += 1;
+                drain_bytes += host.bytes;
+            }
             if first.is_none() {
                 first = Some(at);
             }
             crate::host::retire(host);
         }
+    }
+    if drain_count != 0 {
+        tracing::info!(textures = drain_count, logical_kib = drain_bytes >> 10, "stage7 texture drain cold retirements");
     }
     back_to_card(&all, memory);
     let_go_pc_idle(&all);
@@ -3131,6 +3150,65 @@ pub(crate) fn let_go_idle() {
                 first.unwrap_or(0)
             )
         });
+    }
+}
+
+/// Reserve a compatible replacement in an existing fuller heap, then
+/// publish it as a fresh texture whose bytes must be uploaded on next use.
+/// This is deliberately reconstruction, not a GPU copy of live resources.
+/// The ordinary upload path provides initialization and alias barriers.
+#[cfg(windows)]
+fn relocate_cold(candidates: &[(u64, usize)], draining: &[usize]) {
+    use std::sync::atomic::Ordering::Relaxed;
+    use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATES;
+    // Without slot lifetime tracking the reference checks cannot prove
+    // that stale descriptors do not name the previous resource.
+    if std::env::var_os("VICTORY_SLOT_HOLDS").is_some_and(|v| v == "0") { return; }
+    let Some(device) = crate::host::host() else { return; };
+    let mut bytes = 0u64;
+    let mut moved = 0usize;
+    let mut attempted = 0usize;
+    for &(_, at) in candidates {
+        if moved >= 32 || bytes >= 16 << 20 || attempted >= 128 { break; }
+        // SAFETY: caller holds the table for the entire sweep.
+        let r = unsafe { &*(at as *const Resource) };
+        let Ok(mut made) = r.host.made.try_lock() else { continue; };
+        let Some((old, twin)) = made.as_ref() else { continue; };
+        let Some(source) = old.pool_block else { continue; };
+        if !draining.contains(&source) || !fills(&r.desc) || twin.is_some()
+            || old.tiled.is_some() || old.base != 0 || old.flags != 0 || old.grown.load(Relaxed)
+            || old.bytes > (16u64 << 20).saturating_sub(bytes)
+            || r.host.used.load(Relaxed) == 0
+            || !crate::host::long_ago(r.host.used.load(Relaxed), 5_000, 4)
+            || crate::texture::host_wrote(at)
+            || std::sync::Arc::strong_count(old) != 1
+            || crate::host::references(&old.texture) != 1 { continue; }
+        // Use exactly the existing host shape, not the console format.
+        let desc = unsafe { old.texture.GetDesc() };
+        let state = crate::host::legal_for(old.flags, crate::host::texture_state(r.host.state));
+        attempted += 1;
+        let Some(replacement) = crate::pool::texture_relocation(&device.device, &desc,
+            D3D12_RESOURCE_STATES(state as i32), source) else { continue; };
+        // No contents of the old allocation are carried over. Eligibility
+        // matches the ordinary reconstructible-texture sweep; clear the
+        // upload cache before publishing the fresh host copy.
+        let mut replacement = HostTexture::new(replacement, state);
+        replacement.filled = true;
+        KINDS[0].fetch_add(1, Relaxed);
+        KINDS[1].fetch_add(replacement.bytes, Relaxed);
+        KINDS[6].fetch_add(1, Relaxed);
+        bytes += old.bytes;
+        crate::texture::unstage(at as This);
+        let old = made.replace((std::sync::Arc::new(replacement), None));
+        // Do not retire the fresh replacement again in the same sweep.
+        r.host.used.store(crate::host::moment(), Relaxed);
+        crate::descriptor::texture_made(at);
+        drop(made);
+        if let Some(old) = old { crate::host::retire(old); }
+        moved += 1;
+    }
+    if attempted != 0 {
+        tracing::info!(attempted, moved, logical_kib = bytes >> 10, "stage8 texture relocation");
     }
 }
 
@@ -3155,18 +3233,26 @@ fn back_to_card(all: &std::collections::BTreeSet<usize>, memory: Option<[u64; 4]
     const IDLE_MS: u64 = 2_000;
     const IDLE_FRAMES: u64 = 4;
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if !*ON.get_or_init(|| std::env::var("VICTORY_TEXTURES_BACK").map_or(true, |v| v.trim() != "0")) {
-        return;
-    }
-    let Some([budget, used, ..]) = memory else { return };
-    if budget == 0 {
-        return;
-    }
-    let credited = used.saturating_sub(crate::pool::texture_room()) + crate::shadow::card_room_kept() + targets_room_kept();
-    let room = back_room_with_real(room_line(budget), credited, budget, used, room_real());
-    if room == 0 {
-        return;
-    }
+    static PRESSURE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let migration = *ON.get_or_init(|| std::env::var("VICTORY_TEXTURES_BACK").map_or(true, |v| v.trim() != "0"));
+    let pressure = *PRESSURE.get_or_init(|| crate::switch::on("VICTORY_PRESSURE_PC_TEXTURES"))
+        && crate::residency::pressured();
+    let room = if migration {
+        memory.filter(|m| m[0] != 0).map_or(0, |[budget, used, ..]| {
+            let used = used.saturating_sub(crate::pool::texture_room())
+                + crate::shadow::card_room_kept() + crate::shadow::window_room_kept() + targets_room_kept();
+            back_room(room_line(budget), used)
+        })
+    } else { 0 };
+    // With no local room, cold nonlocal textures otherwise remain indefinitely
+    // under this path, even if the host is running out of commitment. Reuse the
+    // same ownership and retirement rules but allow bounded pressure eviction.
+    static BOUNDED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let bounded = *BOUNDED.get_or_init(|| crate::switch::on("VICTORY_PC_RECLAIM_BOUNDED"));
+    let pressure_only = pressure && (room == 0 || bounded);
+    let room = if pressure_only { 64 << 20 } else { room };
+    let idle_ms = if pressure_only { 10_000 } else { IDLE_MS };
+    if room == 0 { return; }
     // Taken out of the list, and the list's lock let go: [`hosted`] takes
     // it while it holds a texture's `made`, which is taken here below.
     let mut list = std::mem::take(&mut *IN_PC_LIST.lock().unwrap_or_else(|e| e.into_inner()));
@@ -3174,6 +3260,10 @@ fn back_to_card(all: &std::collections::BTreeSet<usize>, memory: Option<[u64; 4]
         return;
     }
     let (mut went, mut bytes) = (0u64, 0u64);
+    // Rotate the inspected prefix to the end so cold entries behind hot
+    // ones eventually get a turn. The uninspected suffix is not locked.
+    let mut later = if bounded && list.len() > 8192 { list.split_off(8192) } else { Vec::new() };
+    let inspected = list.len();
     list.retain(|&at| {
         // Freed: out of the list.
         if !all.contains(&at) {
@@ -3184,7 +3274,6 @@ fn back_to_card(all: &std::collections::BTreeSet<usize>, memory: Option<[u64; 4]
         }
         // SAFETY: in the table, held by the caller: not freed meanwhile.
         let r = unsafe { &*(at as *const Resource) };
-        let used = r.host.used.load(Relaxed);
         let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
         let Some((host, _)) = made.as_ref() else {
             // Let go already (the next copy is made where there is room).
@@ -3193,15 +3282,14 @@ fn back_to_card(all: &std::collections::BTreeSet<usize>, memory: Option<[u64; 4]
         if !in_pc_heap(&host.texture) {
             return false;
         }
-        if !fits_promotion(bytes, host.bytes, room) {
-            return true;
-        }
+        let used = r.host.used.load(Relaxed);
         let idle = used != 0
-            && crate::host::long_ago(used, IDLE_MS, IDLE_FRAMES)
+            && (!bounded || fills(&r.desc))
+            && crate::host::long_ago(used, idle_ms, IDLE_FRAMES)
             && !crate::texture::host_wrote(at)
             && std::sync::Arc::strong_count(host) == 1
             && crate::host::references(&host.texture) == 1;
-        if !idle {
+        if !idle || (pressure_only && host.bytes > room.saturating_sub(bytes)) {
             return true;
         }
         // As the sweep lets one go (`let_go_idle`): its staging state with
@@ -3218,8 +3306,15 @@ fn back_to_card(all: &std::collections::BTreeSet<usize>, memory: Option<[u64; 4]
         false
     });
     // Back with those added meanwhile.
-    IN_PC_LIST.lock().unwrap_or_else(|e| e.into_inner()).extend(list);
-    if went > 0 {
+    later.extend(list);
+    IN_PC_LIST.lock().unwrap_or_else(|e| e.into_inner()).extend(later);
+    if bounded && went != 0 {
+        tracing::info!(inspected, textures = went, logical_mib = bytes >> 20, pressure_only, "stage8 nonlocal reclaim");
+    }
+    if went > 0 && pressure_only {
+        tracing::info!(textures = went, retired_mib = bytes >> 20,
+            "stage5 cold nonlocal textures retired under host pressure");
+    } else if went > 0 {
         let n = IN_PC_BACK[0].fetch_add(went, Relaxed) + went;
         IN_PC_BACK[1].fetch_add(bytes, Relaxed);
         if n == went || n / 500 != (n - went) / 500 {
@@ -3638,6 +3733,7 @@ impl HostTexture {
     fn new(texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource, state: u32) -> HostTexture {
         use std::sync::atomic::Ordering::Relaxed;
         let bytes = host_bytes(&texture);
+        let pool_block = crate::pool::local_block(&texture);
         // SAFETY: a live texture.
         let flags = unsafe { texture.GetDesc() }.Flags.0 as u32;
         HOST_TEXTURES[0].fetch_add(1, Relaxed);
@@ -3646,6 +3742,7 @@ impl HostTexture {
             texture,
             state: std::sync::atomic::AtomicU32::new(state),
             bytes,
+            pool_block,
             filled: false,
             tiled: None,
             base: 0,
@@ -3672,6 +3769,7 @@ impl HostTexture {
             texture,
             state: std::sync::atomic::AtomicU32::new(state),
             bytes: 0,
+            pool_block: None,
             filled: false,
             tiled: Some(tiled),
             base: 0,
@@ -3792,10 +3890,71 @@ thread_local! {
     static IN_PC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// The last host texture this thread made went into the PC's memory
     /// (set by [`host_texture_as`], taken by [`hosted`]).
-    static MADE_IN_PC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    /// The last host texture this thread asked for was made and could not be made resident
-    /// (set by [`host_texture_as`], taken by [`hosted`]): a want of memory.
     static NOT_RESIDENT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static MADE_IN_PC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static BUDGET_TEXTURE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static BUDGET_DEFERRED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Only speculative bindless streaming may be deferred. Required draws,
+/// render targets, synchronous bakes, and ordinary resource calls are not
+/// subject to this policy.
+#[cfg(windows)]
+pub(crate) struct TextureAdmission(bool, bool);
+#[cfg(windows)]
+impl TextureAdmission {
+    pub(crate) fn new(optional: bool) -> Self {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        Self(BUDGET_TEXTURE.replace(optional && *ON.get_or_init(|| crate::switch::on("VICTORY_TEXTURE_ADMISSION_V2"))),
+            BUDGET_DEFERRED.replace(false))
+    }
+}
+#[cfg(windows)]
+impl Drop for TextureAdmission {
+    fn drop(&mut self) { BUDGET_TEXTURE.set(self.0); BUDGET_DEFERRED.set(self.1); }
+}
+#[cfg(windows)]
+pub(crate) fn texture_deferred() -> bool { BUDGET_DEFERRED.get() }
+
+// Actual new heap/committed allocation cost, not free bytes in other heaps.
+// Keep a small real margin for unbudgeted allocations. Queries are only
+// made on growth, never per pooled allocation; this is an admission check,
+// not a reservation against concurrent allocations by the driver/title.
+#[cfg(any(windows, test))]
+fn new_texture_fits(budget: u64, used: u64, bytes: u64, margin: u64) -> bool {
+    budget != 0 && bytes != 0 && used.checked_add(bytes).is_some_and(|n| n <= budget.saturating_sub(margin))
+}
+#[cfg(windows)]
+static TEXTURE_ADMISSION_STATS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+#[cfg(windows)]
+pub(crate) fn texture_growth_allowed(pc: bool, bytes: u64) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    if !BUDGET_TEXTURE.get() { return true; }
+    let Some([budget, used, pc_budget, pc_used]) = crate::host::host().and_then(|h| h.video_memory()) else { return true; };
+    let allowed = if pc {
+        textures_in_pc() && crate::residency::allow_staging_growth(false)
+            && new_texture_fits(pc_budget / 4 * 3, pc_used, bytes, 0)
+            && crate::residency::commit_headroom() >= bytes.saturating_add(512 << 20)
+    } else {
+        let reserved = crate::shadow::card_room_kept().saturating_add(crate::shadow::window_room_kept()).saturating_add(targets_room_kept());
+        new_texture_fits(budget, used, bytes, REAL_MARGIN.max(reserved))
+    };
+    TEXTURE_ADMISSION_STATS[usize::from(pc) * 2 + usize::from(!allowed)].fetch_add(1, Relaxed);
+    allowed
+}
+#[cfg(windows)]
+pub(crate) fn texture_growth_permit(pc: bool, bytes: u64) -> Option<crate::residency::GrowthPermit> {
+    if !texture_growth_allowed(pc, bytes) { return None; }
+    use crate::memory_admission::GrowthKind;
+    crate::residency::reserve_growth(if pc { GrowthKind::Nonlocal } else { GrowthKind::Local }, bytes, BUDGET_TEXTURE.get())
+}
+#[cfg(windows)]
+pub(crate) fn log_texture_admission() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let [local_allowed, local_denied, pc_allowed, pc_denied] = TEXTURE_ADMISSION_STATS.each_ref().map(|s| s.swap(0, Relaxed));
+    if (local_allowed | local_denied | pc_allowed | pc_denied) != 0 {
+        tracing::info!(local_allowed, local_denied, pc_allowed, pc_denied, "stage9 texture growth admission");
+    }
 }
 
 /// Title textures (by address) whose host copy was made in the PC's memory
@@ -3915,20 +4074,9 @@ fn host_texture_as(
     });
     // In the PC's memory ([`in_pc`]): a texture the title fills that only
     // shaders read, with no memory given level by level.
-    let pc = IN_PC.get() && !reserved && fills(desc) && clear_value.is_none() && d.flags & PC_FLAGS == 0;
-    let heap = if pc {
-        D3D12_HEAP_PROPERTIES {
-            Type: D3D12_HEAP_TYPE_CUSTOM,
-            CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_NOT_AVAILABLE,
-            MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
-            ..Default::default()
-        }
-    } else {
-        D3D12_HEAP_PROPERTIES {
-            Type: D3D12_HEAP_TYPE_DEFAULT,
-            ..Default::default()
-        }
-    };
+    let eligible = !reserved && fills(desc) && clear_value.is_none() && d.flags & PC_FLAGS == 0;
+    let budgeted = eligible && BUDGET_TEXTURE.get();
+    let mut pc = IN_PC.get() && eligible;
     // A texture the title fills, whose every subresource is uploaded before
     // anything reads it: cut from a block (what the piece held before shows
     // in no texel).
@@ -3969,6 +4117,41 @@ fn host_texture_as(
         });
         return Some(t);
     }
+    let mut growth = None;
+    if budgeted {
+        // Pool miss: separately decide whether the exact committed size fits.
+        // A heap-growth denial does not imply the smaller committed resource
+        // must also be denied. If local cannot fit, try existing nonlocal
+        // holes before considering new nonlocal commitment.
+        let host_desc = unsafe { *(&raw const d).cast::<D3D12_RESOURCE_DESC>() };
+        let bytes = unsafe { host.device.GetResourceAllocationInfo(0, &[host_desc]) }.SizeInBytes;
+        if bytes == u64::MAX { return None; }
+        if !pc { growth = texture_growth_permit(false, bytes); }
+        if !pc && growth.is_none() {
+            if !textures_in_pc() { BUDGET_DEFERRED.set(true); return None; }
+            pc = true;
+            if crate::pool::on() && d.sample_count <= 1
+                && texture_layout(desc).is_some_and(|t| !t.planes[0].layout.desc.swizzle.xor())
+            {
+                let state = D3D12_RESOURCE_STATES(crate::host::legal_for(d.flags, crate::host::texture_state(state)) as i32);
+                if let Some(t) = unsafe { crate::pool::texture_pc(&host.device, (&raw const d).cast(), state) } {
+                    note_in_pc(&host.device, &t);
+                    return Some(t);
+                }
+            }
+        }
+        if pc {
+            growth = texture_growth_permit(true, bytes);
+            if growth.is_none() { BUDGET_DEFERRED.set(true); return None; }
+        }
+    }
+    let heap = if pc {
+        D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_CUSTOM,
+            CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_NOT_AVAILABLE,
+            MemoryPoolPreference: D3D12_MEMORY_POOL_L0, ..Default::default() }
+    } else {
+        D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() }
+    };
     let mut texture: Option<ID3D12Resource> = None;
     let made = if reserved {
         // The card's own layout of 64 KiB tiles, which a reserved texture
@@ -4018,6 +4201,7 @@ fn host_texture_as(
         NOT_RESIDENT.set(true);
         texture = None;
     }
+    if let Some(growth) = growth { growth.finish(texture.is_some()); }
     if let Some(t) = &texture {
         if pc {
             note_in_pc(&host.device, t);
@@ -6468,6 +6652,15 @@ float4 lit() : SV_Target { return 1.0; }
         assert_eq!(texture_floor_bytes(Some(12 * GIB)), 2 * GIB);
         assert_eq!(texture_floor_bytes(Some(24 * GIB)), 2 * GIB);
         assert_eq!(texture_floor_bytes(Some(32 * GIB)), 2 * GIB);
+    }
+
+    #[test]
+    fn stage9_growth_admission_charges_actual_capacity() {
+        let mib = 1u64 << 20;
+        assert!(!new_texture_fits(1024*mib, 760*mib, 16*mib, 256*mib));
+        assert!(new_texture_fits(1024*mib, 760*mib, 8*mib, 256*mib));
+        assert!(!new_texture_fits(1024*mib, 1100*mib, 1, 0));
+        assert!(!new_texture_fits(u64::MAX, u64::MAX, 1, 0));
     }
 
     /// The texture queue's line: the budget less 768 MiB or 5 %, never under

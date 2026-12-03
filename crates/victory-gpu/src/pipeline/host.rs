@@ -579,7 +579,7 @@ impl HostPipeline {
                     // needs no size, and in a table it would need an
                     // acceleration-structure view, not a raw one).
                     let ours = if uav {
-                        slot == victory_shader::emit::SLOT_FAULTS
+                        matches!(slot, victory_shader::emit::SLOT_FAULTS | victory_shader::emit::SLOT_DIRTY)
                     } else {
                         slot == victory_shader::emit::SLOT_STRIDES
                             || slot == victory_shader::emit::SLOT_TABLE_STRIDES

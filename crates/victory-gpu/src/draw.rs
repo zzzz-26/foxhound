@@ -1626,8 +1626,25 @@ fn root_view(list: &HostList, address: u64, srv: bool) -> Option<u64> {
             .and_then(|v| v.parse::<u64>().ok())
             .map_or(u64::MAX, |mb| mb << 20)
     });
-    // (`VICTORY_STREAM_BOUND`: a shader resource view up to the next texture.)
-    let shadow = if srv { crate::shadow::find_stream(address)? } else { crate::shadow::find(address, 1)? };
+    if !srv && crate::shadow::root_cbv_demand() && crate::shadow::in_buffer(address,1).is_none() {
+        let len = crate::shadow::root_cbv_len(address);
+        // On the old canonical grid this unaligned root would allocate a
+        // full persistent window merely to make a transient upload copy.
+        if !address.is_multiple_of(256) {
+            crate::shadow::root_cbv_scratch();
+            return list.fill_scratch(address as *const u8,len);
+        }
+        if let Some(shadow) = crate::shadow::root_cbv_owner(address,len) {
+            let gpu = shadow.gpu(address);
+            if gpu.is_multiple_of(256) {
+                shadow.refresh(list,address,len);
+                #[cfg(feature = "diagnostics")]
+                crate::book::root(gpu,len);
+                return Some(gpu);
+            }
+        }
+    }
+    let shadow = crate::shadow::find(address, 1)?;
     let len = shadow
         .left(address)
         .min(if srv { limit } else { 1 << 16 });
@@ -2269,6 +2286,11 @@ impl State {
         if kind == victory_shader::emit::USER_DISPATCH_THREADS_X {
             return 0;
         }
+        if kind == victory_shader::emit::USER_DIRTY_UNPROVEN { return 0; }
+        if kind == victory_shader::emit::USER_DIRTY_VIEW_ADDRESS || kind == victory_shader::emit::USER_DIRTY_VIEW_ADDRESS + 1 {
+            let address=self.view_address(compute,slot,dword);
+            return if kind==victory_shader::emit::USER_DIRTY_VIEW_ADDRESS {address as u32} else {(address>>32) as u32};
+        }
         if kind == USER_ROOT_ADDRESS || kind == USER_ROOT_ADDRESS + 1 {
             return match self.roots_ref(compute).get(usize::from(slot)) {
                 Some(&Root::View(address)) if kind == USER_ROOT_ADDRESS => address as u32,
@@ -2568,6 +2590,9 @@ impl State {
         }
         for stage in &p.stages {
             let t = stage.translated();
+            if victory_shader::emit::dirty_descriptor_audit() {
+                list.note_descriptor_dirty(t.dirty_root_proof);
+            }
             STORES.set(t.stores);
             if t.stores && crate::picked::on() && crate::picked::picks(&stage.shader, &t.picks) {
                 crate::picked::runs_in(list);
@@ -2715,7 +2740,10 @@ impl State {
                                     l.SetGraphicsRootShaderResourceView(param, gpu);
                                 }
                             },
-                            None => once!("a shader inspects table view kinds without a view heap set"),
+                            None => {
+                                once!("a shader inspects table view kinds without a view heap set");
+                                if victory_shader::emit::dirty_descriptor_dynamic() {return false;}
+                            },
                         }
                         continue;
                     }
@@ -2766,6 +2794,17 @@ impl State {
                 }
             }
             for &(slot, param) in &stage.root_uavs {
+                if slot == victory_shader::emit::SLOT_DIRTY {
+                    let Some(gpu)=crate::host::descriptor_dirty_gpu() else {
+                        once!("descriptor dirty audit buffer allocation failed: draw dropped");
+                        return false;
+                    };
+                    unsafe {
+                        if compute {l.SetComputeRootUnorderedAccessView(param,gpu);}
+                        else {l.SetGraphicsRootUnorderedAccessView(param,gpu);}
+                    }
+                    continue;
+                }
                 if slot == victory_shader::emit::SLOT_FAULTS {
                     // Ours: where shaders note the pages they found empty.
                     if let Some(m) = &memory {
@@ -2844,7 +2883,8 @@ impl State {
             if writes {
                 #[cfg(feature = "diagnostics")]
                 crate::host::wide_write(a, len, pipeline);
-                s.shader_writes(list, a, len);
+                crate::host::hash_producer(len, true);
+                s.gpu_writes(list, a, len);
             }
         };
         if !crate::pipeline::host::bounded_root_srvs() {
@@ -4359,6 +4399,7 @@ impl State {
             // from here on (the mirror, or the upload after it): to the end of
             // the slot's turn.
             let _in_pc = in_pc.then(crate::resource::InPc::new);
+            let _admission = crate::resource::TextureAdmission::new(!required && !baking && sync.is_none());
             // Gate new host texture creation / staging on commit reserve after
             // `mapped == 0` reclamation (`texture_slot_gone`) has run, and
             // before mirroring a slot to an unuploaded texture.
@@ -4396,6 +4437,13 @@ impl State {
                     (heap.handle(index).and_then(|handle| host.mirror(index, handle, true)), None)
                 }
             });
+            if crate::resource::texture_deferred() {
+                outcome(slot_outcome::HELD);
+                tells.tell(index, write, Told::Held(frame + most));
+                refused += 1;
+                if refused > 1024 { break; }
+                continue;
+            }
             // (`nothing`: the slot has nothing to bring up to date.)
             let at_once = |nothing: bool| {
                 if (late || bake_key.is_some()) && let Some(handle) = heap.handle(index) {
@@ -4422,6 +4470,13 @@ impl State {
                 }
             };
             let texture = timed(5, || crate::resource::host_resource(resource));
+            if crate::resource::texture_deferred() {
+                outcome(slot_outcome::HELD);
+                tells.tell(index, write, Told::Held(frame + most));
+                refused += 1;
+                if refused > 1024 { break; }
+                continue;
+            }
             if crate::residency::upload_refused() {
                 served = false;
                 end = End::Budget;
@@ -4569,6 +4624,13 @@ impl State {
             // A failed or deferred staging allocation leaves this slot due.
             // Publishing it or marking it served would lose the only retry for
             // some materials.
+            if crate::resource::texture_deferred() {
+                outcome(slot_outcome::HELD);
+                tells.tell(index, write, Told::Held(frame + most));
+                refused += 1;
+                if refused > 1024 { break; }
+                continue;
+            }
             if ahead.is_none()
                 && (crate::residency::take_staging_deferred() || crate::residency::upload_refused())
             {
@@ -4832,7 +4894,7 @@ impl State {
         crate::pipeline::builder_barrier(self.pipeline as This, list);
         self.prof_mark(list, crate::host::prof::DISPATCH);
         // SAFETY: an open list with everything set.
-        unsafe { list.list.Dispatch(x, y, z) };
+        list.time_pipeline("dispatch", &p.name, || unsafe { list.list.Dispatch(x, y, z) });
         self.buffers_written();
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
         if let Some(role) = p.stages.first().and_then(|s| s.shader.ambient)
@@ -5449,7 +5511,7 @@ impl State {
             }
             self.prof_mark(list, crate::host::prof::MESH);
             // SAFETY: an open list with everything set.
-            unsafe { l6.DispatchMesh(x.min(65_535), 1, 1) };
+            list.time_pipeline("mesh", &p.name, || unsafe { l6.DispatchMesh(x.min(65_535), 1, 1) });
             self.drew(Some(p));
             self.mesh_scissor(list, false);
             DRAWN.fetch_add(1, Ordering::Relaxed);
@@ -5845,6 +5907,10 @@ impl State {
                 }
                 match crate::descriptor::view(table + u64::from(k) * 32) {
                     Some(View::Constant(address, size)) => {
+                        if let Some((buffer, gpu)) = list.ordered_constant(address, u64::from(size)) {
+                            host.constant_at_into(index, &buffer, gpu, size, &mut batch);
+                            continue;
+                        }
                         let Some((buffer, gpu, to)) = list.scratch_held(u64::from(size)) else {
                             host.make_null_into(index, &mut batch);
                             continue;
@@ -5990,10 +6056,9 @@ impl State {
             }
             self.prof_mark(list, crate::host::prof::DRAW);
             // SAFETY: an open list with everything set.
-            unsafe {
-                list.list
-                    .DrawInstanced(count, instances, from, first_instance)
-            };
+            list.time_pipeline("draw", pipeline.map_or("", |p| p.name.as_str()), || unsafe {
+                list.list.DrawInstanced(count, instances, from, first_instance)
+            });
             if frontend.is_some() {
                 viewports(list, &self.viewports);
             }
@@ -6202,10 +6267,9 @@ impl State {
             list.note_op(|| self.op_text(format!("indexed {indices}x{instances}"), false));
             self.prof_mark(list, crate::host::prof::INDEXED);
             // SAFETY: an open list with everything set.
-            unsafe {
-                list.list
-                    .DrawIndexedInstanced(indices, instances, first, base, first_instance)
-            };
+            list.time_pipeline("indexed", pipeline.map_or("", |p| p.name.as_str()), || unsafe {
+                list.list.DrawIndexedInstanced(indices, instances, first, base, first_instance)
+            });
             self.drew(pipeline);
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
@@ -6584,7 +6648,7 @@ impl State {
                 self.prof_mark(list, if kind == DISPATCH { crate::host::prof::INDIRECT_DISPATCH } else { crate::host::prof::INDIRECT_DRAW });
                 // SAFETY: an open list with everything set; the scratch buffer and
                 // host copies are kept alive by the list, and the signature is cached.
-                unsafe {
+                list.time_pipeline("indirect", &p.name, || unsafe {
                     list.list.ExecuteIndirect(
                         signature,
                         max,
@@ -6593,7 +6657,7 @@ impl State {
                         counter.as_ref().map(|(s, _)| &s.buffer),
                         counter.as_ref().map_or(0, |(s, at)| s.offset(*at)),
                     )
-                };
+                });
                 if kind == MESH {
                     self.mesh_scissor(list, false);
                 }
@@ -6975,7 +7039,8 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
             if STORES.get() || !write_skip() {
                 #[cfg(feature = "diagnostics")]
                 crate::host::wide_write(address, len, 0);
-                shadow.shader_writes(list, address, len);
+                crate::host::hash_producer(len, false);
+                shadow.gpu_writes(list, address, len);
             } else {
                 #[cfg(feature = "diagnostics")]
                 {

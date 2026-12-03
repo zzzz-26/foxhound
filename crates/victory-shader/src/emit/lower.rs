@@ -3947,7 +3947,7 @@ impl<'a> Lower<'a> {
     /// is the null view.
     fn memory(&mut self, lo: V, hi: V, guard: Option<V>, store: bool) -> (V, V) {
         let page = self.memory_page(lo, hi);
-        let (slot, start, there) = self.memory_entry(page, guard, store);
+        let (slot, start, there) = self.memory_entry(page, guard, store.then_some(lo));
         self.page_there = Some(there);
         self.memory_view(slot, start, lo)
     }
@@ -3980,8 +3980,8 @@ impl<'a> Lower<'a> {
     /// page's first byte in that view, and whether there is a copy. Leaves
     /// the number of a page without one for the host, for lanes that run
     /// (`guard`). Goes on in another block.
-    fn memory_entry(&mut self, page: V, guard: Option<V>, store: bool) -> (V, V, V) {
-        use super::shader::{MEMORY_FAULTS, MEMORY_READ_ONLY, SLOT_FAULTS, SLOT_MEMORY, USER_MEMORY_BASE};
+    fn memory_entry(&mut self, page: V, guard: Option<V>, store: Option<V>) -> (V, V, V) {
+        use super::shader::{MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, SLOT_FAULTS, SLOT_MEMORY, USER_MEMORY_BASE};
         let c = self.cur;
         let (i32t, res) = (self.s.t.i32, self.s.t.res_ret);
         let k = |l: &mut Self, v: u32| l.s.m.i32(v);
@@ -4050,9 +4050,45 @@ impl<'a> Lower<'a> {
             self.end_guarded(once, &[]);
         }
         self.end_guarded(noting, &[]);
+        if let Some(lo) = store
+            && super::dirty_address_audit()
+        {
+            // All addressed stores/atomics pass here before the actual
+            // operation. Only mapped writable pages count. Atomic OR makes
+            // the bitmap monotonic even when many lanes write one page.
+            let c = self.cur;
+            let mut valid = self.s.m.cmp(c,pred::SGT,number,zero);
+            if let Some(g)=guard { valid=self.s.m.bin(c,Bin::And,valid,g); }
+            let scope=self.begin_guarded(Some(valid));
+            let mark=|l:&mut Self,p:V| {
+                let c=l.cur;
+                let (five,mask31,base,two,one,or)=(l.s.m.i32(5),l.s.m.i32(31),l.s.m.i32(super::shader::ADDRESS_AUDIT_BASE),l.s.m.i32(2),l.s.m.i32(1),l.s.m.i32(2));
+                let word=l.s.m.bin(c,Bin::LShr,p,five);
+                let word=l.s.m.bin(c,Bin::Add,word,base);
+                let byte=l.s.m.bin(c,Bin::Shl,word,two);
+                let bit=l.s.m.bin(c,Bin::And,p,mask31);
+                let bit=l.s.m.bin(c,Bin::Shl,one,bit);
+                l.s.op(c,"atomicBinOp.i32",Attr::NoUnwind,i32t,78,&[faults,or,byte,iu,iu,bit]);
+            };
+            mark(self,page);
+            // At most 16 bytes in the supported addressed store forms;
+            // conservatively mark the next page at the boundary. The last
+            // directory slot is a sentinel and cannot go out of the UAV.
+            let c=self.cur;
+            let (within,edge,one,last)=(self.s.m.i32(65535),self.s.m.i32(65520),self.s.m.i32(1),self.s.m.i32(MEMORY_PAGES-1));
+            let within=self.s.m.bin(c,Bin::And,lo,within);
+            let edge=self.s.m.cmp(c,pred::IUGE,within,edge);
+            let room=self.s.m.cmp(c,pred::IULT,page,last);
+            let edge=self.s.m.bin(c,Bin::And,edge,room);
+            let next=self.s.m.bin(c,Bin::Add,page,one);
+            let cross=self.begin_guarded(Some(edge));
+            mark(self,next);
+            self.end_guarded(cross,&[]);
+            self.end_guarded(scope,&[]);
+        }
         let c = self.cur;
         let there = self.s.m.cmp(c, pred::NE, copy, zero);
-        let copy = if store {
+        let copy = if store.is_some() {
             let closed = self.s.m.cmp(c, pred::SLT, number, zero);
             self.s.m.select(c, closed, zero, copy)
         } else {
@@ -4103,7 +4139,7 @@ impl<'a> Lower<'a> {
         }
         let page = self.memory_page(lo, hi);
         let (slot, start, there) = match self.look_before(base) {
-            None => self.memory_entry(page, guard, false),
+            None => self.memory_entry(page, guard, None),
             Some(earlier) => {
                 let look = self.looks[earlier];
                 let head = self.cur;
@@ -4112,7 +4148,7 @@ impl<'a> Lower<'a> {
                 let (far, join) = (self.s.m.new_block(), self.s.m.new_block());
                 self.s.m.terminate(head, Term::CondBr(near, join, far));
                 self.cur = far;
-                let (slot, start, there) = self.memory_entry(page, guard, false);
+                let (slot, start, there) = self.memory_entry(page, guard, None);
                 let far_end = self.cur;
                 self.s.m.terminate(far_end, Term::Br(join));
                 self.cur = join;
@@ -4174,7 +4210,7 @@ impl<'a> Lower<'a> {
     fn memory_near_words(&mut self, lo: V, hi: V, base: (V, V), guard: Option<V>, n: u8) -> Vec<V> {
         let page = self.memory_page(lo, hi);
         let Some(earlier) = self.look_before(base) else {
-            let (slot, start, there) = self.memory_entry(page, guard, false);
+            let (slot, start, there) = self.memory_entry(page, guard, None);
             self.page_there = Some(there);
             let (view, byte) = self.memory_view(slot, start, lo);
             self.looks.push(Look {
@@ -4213,7 +4249,7 @@ impl<'a> Lower<'a> {
         self.s.m.terminate(short, Term::Br(join));
         // Another page: a look of its own.
         self.cur = far;
-        let (slot, start, there) = self.memory_entry(page, guard, false);
+        let (slot, start, there) = self.memory_entry(page, guard, None);
         let (view, byte) = self.memory_view(slot, start, lo);
         let far_words = self.memory_words(view, byte, n);
         let far_end = self.cur;
@@ -13535,6 +13571,137 @@ impl<'a> Lower<'a> {
         })
     }
 
+    // Direct root UAVs and fixed raw buffer descriptors. A fixed table
+    // descriptor is useful for the audit, but its recording-time address
+    // cannot certify a slot that may be rewritten at submission.
+    fn dirty_buffer_store(&mut self, src: &Source, off: V, index: Option<V>, typed: bool, guard: Option<V>) {
+        use super::shader::{MEMORY_FAULTS, MEMORY_PAGES, SLOT_DIRTY, USER_DIRTY_UNPROVEN,
+            USER_DIRTY_VIEW_ADDRESS, USER_ROOT_ADDRESS, USER_VIEW_BIAS};
+        if !super::dirty_descriptor_audit() { return; }
+        let used = self.used_kind(src);
+        let stride = used.map(|u|u.stride);
+        let mut root = false;
+        let mut address = None;
+        if !typed && let Some(u) = used && u.kind == ResourceType::Uav {
+            if let Source::Built { address: a, .. } = src {
+                if !crate::spill::is_spilled(self.x.native)
+                    && let Some(rp) = self.x.native.layout.get(a.param).copied()
+                    && rp.root == RootType::Descriptor {
+                    root = true;
+                    address = Some((self.host_word(RootType::Other(USER_ROOT_ADDRESS),rp.slot,0),
+                                    self.host_word(RootType::Other(USER_ROOT_ADDRESS+1),rp.slot,0),
+                                    Some(self.host_word(RootType::Other(USER_VIEW_BIAS),rp.slot,0))));
+                }
+            } else if let Some((param, byte)) = self.entry(src)
+                && let Some(rp) = self.x.native.layout.get(param).copied()
+                && rp.root == RootType::Table && u.dwords == 4 && byte % 4 == 0
+                && u.table_offset_dwords == byte / 4 {
+                address = Some((self.host_word(RootType::Other(USER_DIRTY_VIEW_ADDRESS),rp.slot,byte/4),
+                                self.host_word(RootType::Other(USER_DIRTY_VIEW_ADDRESS+1),rp.slot,byte/4),None));
+            }
+        }
+        // Use the same pre-twin descriptor index as the actual handle.
+        // Raw twins cover the same title bytes; a volatile slot is audit-only.
+        if !root && !typed && super::dirty_descriptor_dynamic() {
+            let slot = match src {
+                Source::Loaded {load,first} => self.heap_index(*load,*first,false).ok(),
+                Source::Fetched {load,first} => self.fetched_index(*load,*first,false).ok(),
+                Source::Phi {block,args} => self.descriptor_phi(*block,args,false,8).ok(),
+                Source::Select {..} | Source::Lanes {..} | Source::LanePhi {..} => self.lane_heap_index(src,false).ok(),
+                _ => None,
+            };
+            if let Some(slot)=slot {
+                let c=self.cur;
+                let i32t=self.s.t.i32;
+                let limit=super::shader::view_heap_limit();
+                let limit=if limit==0 {super::shader::SLOT_STRIDES_COUNT-1} else {limit.min(super::shader::SLOT_STRIDES_COUNT-1)};
+                let last=self.s.m.i32(limit);
+                let slot=self.s.op(c,"binary.i32",Attr::ReadNone,i32t,40,&[slot,last]);
+                let three=self.s.m.i32(3);
+                let base=self.s.m.i32(super::shader::DIRTY_METADATA_OFFSET);
+                let byte=self.s.m.bin(c,Bin::Shl,slot,three);
+                let byte=self.s.m.bin(c,Bin::Add,byte,base);
+                let h=self.s.root_srv_handle(super::shader::SLOT_TABLE_STRIDES);
+                let iu=self.s.m.undef(i32t);
+                let mask=self.s.m.i8(3);
+                let align=self.s.m.i32(4);
+                let r=self.s.op(c,"rawBufferLoad.f32",Attr::ReadOnly,self.s.t.res_ret,139,&[h,byte,iu,mask,align]);
+                let lo=self.s.m.extract(c,r,0);
+                let hi=self.s.m.extract(c,r,1);
+                address=Some((self.as_int(lo),self.as_int(hi),None));
+            }
+        }
+        let byte = match (index,stride) {
+            (None,_) => Some(off),
+            (Some(i),Some(s)) if s==1 || s>=4 && s.is_multiple_of(4) => {
+                let k=self.s.m.i32(s);
+                let at=self.s.m.bin(self.cur,Bin::Mul,i,k);
+                Some(self.s.m.bin(self.cur,Bin::Add,at,off))
+            }
+            _=>None,
+        };
+        // This marker is in the host metadata even when its unused load
+        // is removed by DCE. Only direct-root writes can be certified.
+        if !root || address.is_none() || byte.is_none() {
+            self.host_word(RootType::Other(USER_DIRTY_UNPROVEN),0,0);
+        }
+        let (Some((lo,hi,bias)),Some(mut byte))=(address,byte) else {return;};
+        let c=self.cur;
+        let i32t=self.s.t.i32;
+        // Root offset includes the view's leading alignment bias. Subtract
+        // it from the root address first, including the borrow at 4 GiB.
+        let (lo,hi)=if let Some(bias)=bias {
+            let base=self.s.m.bin(c,Bin::Sub,lo,bias);
+            let borrow=self.s.m.cmp(c,pred::IUGT,base,lo);
+            let borrow=self.s.m.cast(c,Cast::ZExt,borrow,i32t);
+            (base,self.s.m.bin(c,Bin::Sub,hi,borrow))
+        } else {(lo,hi)};
+        // Raw sub-dword stores may update the dword containing the byte.
+        // Overmark 20 bytes from its alignment, including a second page.
+        let align=self.s.m.i32(!3u32);
+        byte=self.s.m.bin(c,Bin::And,byte,align);
+        let at=self.s.m.bin(c,Bin::Add,lo,byte);
+        let carry=self.s.m.cmp(c,pred::IULT,at,lo);
+        let carry=self.s.m.cast(c,Cast::ZExt,carry,i32t);
+        let high=self.s.m.bin(c,Bin::Add,hi,carry);
+        let k16=self.s.m.i32(16);
+        let low_page=self.s.m.bin(c,Bin::LShr,at,k16);
+        let high_page=self.s.m.bin(c,Bin::Shl,high,k16);
+        let page=self.s.m.bin(c,Bin::Or,low_page,high_page);
+        let zero=self.s.m.i32(0);
+        let high_limit=self.s.m.i32(32);
+        let valid_hi=self.s.m.cmp(c,pred::IULT,high,high_limit);
+        let base=self.s.m.bin(c,Bin::Or,lo,hi);
+        let valid_base=self.s.m.cmp(c,pred::NE,base,zero);
+        let mut valid=self.s.m.bin(c,Bin::And,valid_hi,valid_base);
+        if let Some(g)=guard {valid=self.s.m.bin(c,Bin::And,valid,g);}
+        let bitmap=self.s.root_uav_handle(SLOT_DIRTY);
+        let scope=self.begin_guarded(Some(valid));
+        let mark=|l:&mut Self,p:V| {
+            let c=l.cur;
+            let (five,mask31,base,two,one,or)=(l.s.m.i32(5),l.s.m.i32(31),l.s.m.i32(MEMORY_FAULTS),l.s.m.i32(2),l.s.m.i32(1),l.s.m.i32(2));
+            let word=l.s.m.bin(c,Bin::LShr,p,five);
+            let word=l.s.m.bin(c,Bin::Add,word,base);
+            let pos=l.s.m.bin(c,Bin::Shl,word,two);
+            let bit=l.s.m.bin(c,Bin::And,p,mask31);
+            let bit=l.s.m.bin(c,Bin::Shl,one,bit);
+            let iu=l.s.m.undef(i32t);
+            l.s.op(c,"atomicBinOp.i32",Attr::NoUnwind,i32t,78,&[bitmap,or,pos,iu,iu,bit]);
+        };
+        mark(self,page);
+        let c=self.cur;
+        let (mask,edge,one,last)=(self.s.m.i32(65535),self.s.m.i32(65516),self.s.m.i32(1),self.s.m.i32(MEMORY_PAGES-1));
+        let within=self.s.m.bin(c,Bin::And,at,mask);
+        let near=self.s.m.cmp(c,pred::IUGE,within,edge);
+        let room=self.s.m.cmp(c,pred::IULT,page,last);
+        let cross=self.s.m.bin(c,Bin::And,near,room);
+        let next=self.s.m.bin(c,Bin::Add,page,one);
+        let branch=self.begin_guarded(Some(cross));
+        mark(self,next);
+        self.end_guarded(branch,&[]);
+        self.end_guarded(scope,&[]);
+    }
+
     fn buffer(&mut self, inst: &Inst, b: usize, i: usize) -> Result<(), Why> {
         self.root_copy = None;
         let Fields::Buffer {
@@ -13711,6 +13878,10 @@ impl<'a> Lower<'a> {
             }
             return Ok(());
         }
+        if store || atomic.is_some() {
+            self.dirty_buffer_store(src,off,index,typed,guard);
+        }
+        let c=self.cur;
         if self.root_address(src).is_some() {
             // Title memory by address: the byte in the host copy from here on.
             if let Some(element) = index {

@@ -28,10 +28,10 @@ that need a profile off, and the log says so. Measurements and known faults: [do
 
 ## What this fork changes
 
-This branch ports sorted GPU write ranges, optional root binding batches, indirect clamp batch
-counters, and `victory warm --store` to upstream 0.8.3. The
-[merge notes](docs/benchmarks/upstream-integration.md) cover the choices and the switches
-for an in-game comparison. The [optimization report](docs/benchmarks/foxhound-optimizations.md)
+This branch brings the fork's optimization stack to upstream 0.8.3, including descriptor
+and refresh caches, memory admission and pools, GPU transfers and profiling, and
+`victory warm --store`. The [merge notes](docs/benchmarks/upstream-integration.md) explain
+how the overlapping code was combined. The [optimization report](docs/benchmarks/foxhound-optimizations.md)
 records measurements from the earlier fork branch.
 
 ## What you need

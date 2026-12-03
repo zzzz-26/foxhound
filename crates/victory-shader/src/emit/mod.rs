@@ -124,11 +124,13 @@ pub use sampler::StaticSampler;
 pub use lower::{host_settings, lane_width_reasons, set_host_max_wave, set_host_nvidia, set_host_rdna, with_lds_unbounded};
 pub use rect::rect_list_gs;
 pub use shader::{
-    FAULTS_CUT_LANES, FAULTS_DWORDS, kind_site, KIND_SITES, KIND_SITES_BASE, MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS,
-    SLOT_MEMORY, SLOT_RT_STRUCTURE, SLOT_STRIDES, SLOT_STRIDES_COUNT, SLOT_TABLE_STRIDES, SLOT_VIEW_ADDRESSES_OFFSET, heap_view_addresses,
-    USER_DATA_SPACE, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_RT_TOP, USER_ROOT_ADDRESS,
-    USER_VIEW_ADDRESS, USER_VIEW_BIAS, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, raw_views,
-    set_raw_views, set_view_heap_limit, view_heap_limit,
+    ADDRESS_AUDIT_BASE, DIRTY_METADATA_OFFSET, FAULTS_CUT_LANES, FAULTS_DWORDS, KIND_SITES, KIND_SITES_BASE,
+    MEMORY_DIRTY_COUNTERS, MEMORY_DIRTY_WORDS, MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, ROOT_CBV_SPACE,
+    SAMPLER_SPACE, SLOT_DIRTY, SLOT_FAULTS, SLOT_MEMORY, SLOT_RT_STRUCTURE, SLOT_STRIDES, SLOT_STRIDES_COUNT,
+    SLOT_TABLE_STRIDES, SLOT_VIEW_ADDRESSES_OFFSET, USER_DATA_SPACE, USER_DIRTY_UNPROVEN, USER_DIRTY_VIEW_ADDRESS,
+    USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_RT_TOP, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
+    VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, heap_view_addresses, kind_site, raw_views, set_raw_views,
+    set_view_heap_limit, view_heap_limit,
 };
 
 /// Whether atomic subtractions are written as compare-exchange loops
@@ -365,13 +367,34 @@ pub fn builder_bounds() -> bool {
 ///   32 a first-lane read of two host waves without the round that asks
 ///   which half has a lane (where every lane has one).
 ///   64 the dwords of one console load read by one call for every four
-///   (not on unless asked: `127` is every pass with it).
+///   (not on unless asked), 128 read reuse across straight-line CFG edges,
+///   256 integer operation chains and canonical comparisons. 512 integer strength reduction. `1023` enables all.
 ///
 /// Part of the translation: the shader cache keys on it (`victory-gpu`'s
 /// does).
 pub fn shader_opt() -> u32 {
     static PASSES: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     *PASSES.get_or_init(|| parse_shader_opt(std::env::var("VICTORY_SHADER_OPT").ok().as_deref()))
+}
+
+/// Stage 15 transformations applied during shader translation, since launch.
+/// A cached shader does not repeat these counts.
+pub fn stage15_opt_stats() -> [u64;3] { bitcode::opt::stage15_stats() }
+pub fn stage16_opt_stats() -> u64 { bitcode::opt::stage16_stats() }
+/// Store-side instrumentation shares the already-bound by-address fault UAV.
+pub fn dirty_descriptor_audit() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_DIRTY_DESCRIPTOR_AUDIT").is_some_and(|v|v=="1"))
+}
+/// Audit dynamically selected raw descriptor stores using the host heap's
+/// address sidecar. Not a writeback proof: volatile slots can change.
+pub fn dirty_descriptor_dynamic() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    dirty_descriptor_audit() && *ON.get_or_init(|| std::env::var_os("VICTORY_DIRTY_DESCRIPTOR_DYNAMIC").is_some_and(|v|v=="1"))
+}
+pub fn dirty_address_audit() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_DIRTY_ADDRESS_AUDIT").is_some_and(|v|v=="1"))
 }
 
 /// On a host whose shaders run on the console's own kind of hardware (AMD
@@ -1773,7 +1796,9 @@ mod tests {
         assert_eq!(parse_shader_opt(Some("0")), 0);
         assert_eq!(parse_shader_opt(Some(" 1 ")), 1);
         assert_eq!(parse_shader_opt(Some("0x1")), 1);
-        assert_eq!(parse_shader_opt(Some("127")), all);
+        assert_eq!(parse_shader_opt(Some("127")), 127);
+        assert_eq!(parse_shader_opt(Some("511")), 511);
+        assert_eq!(parse_shader_opt(Some("1023")), all);
         assert_eq!(parse_shader_opt(Some("0xffffffff")), all);
         assert_eq!(parse_shader_opt(Some("on")), usual);
     }

@@ -44,13 +44,12 @@ pub const VIEW_INTEGER: u32 = 1 << 31;
 pub const VIEW_SIGNED: u32 = 1 << 30;
 /// Number of heap slots with metadata in [`SLOT_STRIDES`].
 pub const SLOT_STRIDES_COUNT: u32 = 1 << 21;
-/// Byte offset of the 64-bit title address for slot zero in [`SLOT_STRIDES`].
+/// Byte offset of the 64-bit title address for slot zero in the stride SRV.
 pub const SLOT_VIEW_ADDRESSES_OFFSET: u32 = SLOT_STRIDES_COUNT * 4;
+/// The dirty descriptor audit reads the same title-address sidecar.
+pub const DIRTY_METADATA_OFFSET: u32 = SLOT_VIEW_ADDRESSES_OFFSET;
 
-/// Whether shaders that pick a buffer from the view heap by a computed index and decode its
-/// address are given the heap's view addresses (on by default; `VICTORY_HEAP_VIEW_ADDRESSES=0`:
-/// those programs refused, as before, and no address table beside each view heap, 16 MiB of
-/// upload memory a heap). Part of the translation: the shader cache keys on it.
+/// Whether bindless shaders can read title addresses from the view heap.
 pub fn heap_view_addresses() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_HEAP_VIEW_ADDRESSES").is_none_or(|v| v != "0"))
@@ -77,6 +76,13 @@ pub fn heap_view_addresses() -> bool {
 pub const SLOT_MEMORY: u8 = 254;
 /// See [`SLOT_MEMORY`].
 pub const SLOT_FAULTS: u8 = 253;
+/// GPU-local per-submission write bitmap, independent of raw-address faults.
+pub const SLOT_DIRTY: u8 = 251;
+/// Host-provided address of a fixed descriptor (audit only), low/high.
+pub const USER_DIRTY_VIEW_ADDRESS: u32 = 0x10a;
+/// Metadata marker: this shader has a store we cannot certify as a root write.
+pub const USER_DIRTY_UNPROVEN: u32 = 0x109;
+
 /// Entries of the [`SLOT_MEMORY`] directory: title addresses below 128 GiB.
 pub const MEMORY_PAGES: u32 = 1 << 21;
 /// In a directory entry's first dword: shaders do not store there by address
@@ -84,30 +90,28 @@ pub const MEMORY_PAGES: u32 = 1 << 21;
 pub const MEMORY_READ_ONLY: u32 = 1 << 31;
 /// Dwords of the [`SLOT_FAULTS`] buffer's page notes.
 pub const MEMORY_FAULTS: u32 = 4096;
-/// The [`SLOT_FAULTS`] buffer's dword after the notes: lanes of programs that have the buffer cut
-/// short by the loop limit (`lower.rs` `count_iteration`), added to by each such lane, read and
-/// cleared by the host for the log.
+/// Dword used by upstream to count lanes cut short by the loop limit.
 pub const FAULTS_CUT_LANES: u32 = MEMORY_FAULTS;
-/// The [`SLOT_FAULTS`] buffer's node-kind table after the count, for the ray-tracing census
-/// (`VICTORY_HW_RT_CENSUS=1`, off): [`KIND_SITES`] slots of 4 dwords (boxes, triangles,
-/// instances or procedural nodes, unused) that a node test adds to, one per emitted node test
-/// (its slot a hash of the program's digest and the test's place, [`kind_site`]).
+/// First dword of the optional ray-tracing node census.
 pub const KIND_SITES_BASE: u32 = FAULTS_CUT_LANES + 1;
-/// Slots of the node-kind table.
+/// Number of four-dword slots in the node census.
 pub const KIND_SITES: u32 = 8192;
-/// Dwords of the [`SLOT_FAULTS`] buffer with the node-kind table: the host makes it this long only
-/// with the census on (whose translations write the table), else [`KIND_SITES_BASE`] long.
+/// Dwords reserved in the faults buffer with the census enabled.
 pub const FAULTS_DWORDS: u32 = KIND_SITES_BASE + KIND_SITES * 4;
+/// Start of the address audit bitmap. Leave space for the optional census.
+pub const ADDRESS_AUDIT_BASE: u32 = FAULTS_DWORDS.next_multiple_of(64);
 
-/// The node-kind table's slot of the node test at instruction `inst` of block `block` of the
-/// program of container digest `digest` (FNV-1a, so that a translation in another process, or one
-/// read from the shader cache, counts in the same slot; two tests may share one, which the
-/// census's own lines show).
+/// Stable slot for a node test, including when the shader is read from cache.
 pub fn kind_site(digest: &[u8; 16], block: u32, inst: u32) -> u32 {
     let bytes = digest.iter().copied().chain(block.to_le_bytes()).chain(inst.to_le_bytes());
     let h = bytes.fold(0xcbf2_9ce4_8422_2325_u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3));
     (h % u64::from(KIND_SITES)) as u32
 }
+/// Extra dwords appended to the fault UAV only with dirty-address auditing.
+/// One bit per 64 KiB title page, monotonically set for the process lifetime.
+pub const MEMORY_DIRTY_WORDS: u32 = MEMORY_PAGES / 32;
+/// Three sets of 64 sharded counters for clean candidates, mismatches, skips.
+pub const MEMORY_DIRTY_COUNTERS: u32 = 192;
 /// `RootType::Other` code of a user-data dword the host computes: the view
 /// heap slot of the memory copies' views ([`SLOT_MEMORY`]).
 pub const USER_MEMORY_BASE: u32 = 0x100;

@@ -54,10 +54,42 @@ fn parts_on() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_PAGE_PARTS").is_none_or(|v| v != "0"))
 }
 
+// Coarse generation summaries are opt-in until measured on the title's
+// write-heavy workloads. Only the existing publication proof can authorize
+// a skip; these summaries just avoid detailed journal iteration.
+const EPOCH_PAGES: usize = 256;
+fn refresh_epoch() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_REFRESH_EPOCH"))
+}
+
+fn note_epoch(regions: &mut BTreeMap<usize, u64>, page: usize, now: u64) {
+    let epoch = regions.entry(page / EPOCH_PAGES).or_default();
+    *epoch = (*epoch).max(now);
+}
+
+fn epoch_clean(regions: &BTreeMap<usize, u64>, first: usize, last: usize, taken: u64) -> bool {
+    taken != 0 && first < last && regions.range(first / EPOCH_PAGES..=(last - 1) / EPOCH_PAGES)
+        .all(|(_, &at)| at <= taken)
+}
+
+const VERSION_PAGES: usize = 16;
+
+pub(crate) fn version_refresh() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_REFRESH_VERSIONS"))
+}
+
 impl Journal {
     /// Page `page` was found written by asking `now`: the parts in `parts`
     /// (a bit each). The asking that found it written before (0: none).
     fn note(&mut self, page: usize, parts: u16, now: u64) -> u64 {
+        self.latest_write = self.latest_write.max(now);
+        if version_refresh() {
+            self.version = self.version.checked_add(1).expect("journal version exhausted");
+            self.versions.insert(page / VERSION_PAGES, self.version);
+        }
+        if refresh_epoch() { note_epoch(&mut self.epochs, page, now); }
         let before = self.written.insert(page, now).unwrap_or(0);
         self.written_fast.insert(page, now);
         if parts == WHOLE || !parts_on() {
@@ -119,7 +151,57 @@ fn next_asking() -> u64 {
 pub(crate) struct Tracked {
     start: usize,
     end: usize,
-    seen: Mutex<BTreeMap<usize, u64>>,
+    seen: Mutex<TrackedSeen>,
+}
+
+// A descriptor heap usually spans only hundreds or thousands of pages.
+// Use a compact indexed serial array there; large/sparse ranges keep the map.
+// 0 is the old missing-entry sentinel (real write serials start at 1).
+#[derive(Default)]
+enum TrackedSeen {
+    #[default]
+    Empty,
+    Dense { first: usize, serials: Vec<u64> },
+    Sparse(BTreeMap<usize, u64>),
+}
+impl TrackedSeen {
+    fn new(start: usize, end: usize, dense: bool) -> Self {
+        let first = start / PAGE;
+        let n = end.div_ceil(PAGE) - first;
+        if dense && n <= 8192 {
+            Self::Dense { first, serials: vec![0; n] }
+        } else {
+            Self::Sparse(BTreeMap::new())
+        }
+    }
+    fn get(&self, page: usize) -> Option<u64> {
+        match self {
+            Self::Dense { first, serials } => serials.get(page.checked_sub(*first)?).copied().filter(|&v| v != 0),
+            Self::Sparse(m) => m.get(&page).copied(),
+            Self::Empty => None,
+        }
+    }
+    fn set(&mut self, page: usize, write: u64) {
+        match self {
+            Self::Dense { first, serials } => {
+                if let Some(v) = page.checked_sub(*first).and_then(|p| serials.get_mut(p)) { *v = write; }
+            }
+            Self::Sparse(m) => { m.insert(page, write); }
+            Self::Empty => { *self = Self::Sparse(BTreeMap::from([(page, write)])); }
+        }
+    }
+}
+fn dense_tracked() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_WATCH_TRACKED_DENSE"))
+}
+static TRACKED_STATS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+pub(crate) fn tracked_line() {
+    if dense_tracked() {
+        use std::sync::atomic::Ordering::Relaxed;
+        tracing::info!(dense_pages = TRACKED_STATS[0].swap(0, Relaxed),
+            sparse_pages = TRACKED_STATS[1].swap(0, Relaxed), "stage19 descriptor watch serials");
+    }
 }
 
 /// Tracks a runtime GPU-memory range, including physical-page views when
@@ -132,12 +214,19 @@ pub(crate) fn track(start: usize, len: usize, views: bool) -> Option<Tracked> {
     Some(Tracked {
         start,
         end,
-        seen: Mutex::default(),
+        seen: Mutex::new(TrackedSeen::new(start, end, dense_tracked())),
     })
 }
 
 struct Journal {
-    /// Page number → the asking that last found it written.
+    /// Conservative upper bound for all recorded writes. Kept under the same lock.
+    latest_write: u64,
+    // A serial of mutations, not the write-watch timestamp (notes can arrive
+    // out of order). Each region holds the serial of its latest mutation.
+    version: u64,
+    versions: BTreeMap<usize, u64>,
+    epochs: BTreeMap<usize, u64>,
+    /// Page number â†’ the asking that last found it written.
     written: BTreeMap<usize, u64>,
     /// O(1) lookup mirror of `written` for narrow page spans.
     written_fast: std::collections::HashMap<usize, u64, std::hash::BuildHasherDefault<PageHash>>,
@@ -160,12 +249,6 @@ impl Journal {
     fn ahead_contains(&self, first: usize, last: usize) -> bool {
         let pos = self.ahead.partition_point(|&(a, _)| a <= first);
         pos > 0 && self.ahead[pos - 1].1 >= last
-    }
-
-    fn written_in(&self, first: usize, last: usize) -> Vec<(usize, u64)> {
-        let mut out = Vec::with_capacity(last.saturating_sub(first).min(16));
-        self.written_in_into(first, last, &mut out);
-        out
     }
 
     fn written_in_into(&self, first: usize, last: usize, out: &mut Vec<(usize, u64)>) {
@@ -236,6 +319,10 @@ fn merge_ahead(ahead: &mut Vec<(usize, usize)>) {
 /// the submitting thread, and one in six of those at the six threads beside
 /// it, found it waiting for that lock (run pooloff1).
 static JOURNAL: RwLock<Journal> = RwLock::new(Journal {
+    latest_write: 0,
+    version: 0,
+    versions: BTreeMap::new(),
+    epochs: BTreeMap::new(),
     written: BTreeMap::new(),
     written_fast: std::collections::HashMap::with_hasher(std::hash::BuildHasherDefault::new()),
     parts: std::collections::HashMap::with_hasher(std::hash::BuildHasherDefault::new()),
@@ -1169,10 +1256,14 @@ fn ask_run(pieces: &[(usize, usize)], asked: &mut Vec<(usize, usize)>, written: 
 /// pages written since tracking began and the asking that last found each
 /// written, with the number of the asking that stands (as [`writes`] gives
 /// it). `None` if the kernel would have to be asked.
-pub(crate) fn asked(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)> {
+pub(crate) fn asked_into(start: usize, end: usize, out: &mut Vec<(usize, u64)>) -> Option<u64> {
+    out.clear();
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
     let j = journal();
-    j.ahead_contains(first, last).then(|| (j.ahead_asked, j.written_in(first, last)))
+    j.ahead_contains(first, last).then(|| {
+        j.written_in_into(first, last, out);
+        j.ahead_asked
+    })
 }
 
 /// The pages of `[start, end)` (whole pages) as last written, for pages
@@ -1410,6 +1501,22 @@ pub(crate) fn read_journal() -> JournalRead {
     JournalRead(journal())
 }
 
+/// A certificate is only created after the normal exact refresh check.
+/// Reuse requires the same publication/asking proof and no mutation of the
+/// journal in any region it covers. Adjacent writes may cause false misses.
+pub(crate) fn refresh_version(j: &JournalRead) -> u64 { j.0.version }
+
+fn unchanged_regions(versions: &BTreeMap<usize, u64>, first: usize, last: usize, version: u64) -> bool {
+    first < last && versions.range(first / VERSION_PAGES..=(last - 1) / VERSION_PAGES)
+        .all(|(_, &serial)| serial <= version)
+}
+
+pub(crate) fn refresh_proof(j: &JournalRead, start: usize, end: usize, version: u64) -> bool {
+    let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+    if !published(start, end) && !j.0.ahead_contains(first, last) { return false; }
+    first < last && (j.0.version == version || unchanged_regions(&j.0.versions, first, last, version))
+}
+
 /// Fast lock-free check when every page of the copy is already known to be at least `min_taken`.
 pub(crate) fn nothing_new_min(j: &JournalRead, start: usize, end: usize, min_taken: u64) -> bool {
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
@@ -1451,6 +1558,16 @@ pub(crate) fn nothing_new_in(j: &JournalRead, start: usize, end: usize, base: us
     let Some(taken) = first.checked_sub(base).and_then(|from| copied.get(from..last - base)) else {
         return false;
     };
+    // The existing publication/asking proof and bounds checks above still
+    // apply. A complete range taken after the last recorded write needs no
+    // per-page tree lookup. Zero must retain its "never copied" meaning.
+    if ranged != 0 && ranged >= j.latest_write {
+        return true;
+    }
+    if ranged != 0 && last.saturating_sub(first) >= 32 && refresh_epoch()
+        && epoch_clean(&j.epochs, first, last, ranged) {
+        return true;
+    }
     if !(all_taken || ranged != 0 || taken.iter().all(|&at| at != 0)) {
         return false;
     }
@@ -1480,9 +1597,13 @@ impl Tracked {
             return Vec::new();
         };
         let mut seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
+        if dense_tracked() {
+            use std::sync::atomic::Ordering::Relaxed;
+            TRACKED_STATS[usize::from(!matches!(&*seen, TrackedSeen::Dense { .. }))].fetch_add(pages.len() as u64, Relaxed);
+        }
         let mut new: Vec<(usize, u64)> = Vec::new();
         for (page, write) in pages {
-            let last = seen.get(&page).copied();
+            let last = seen.get(page);
             if last.is_some_and(|last| last >= write) || (page * PAGE).max(from) >= ((page + 1) * PAGE).min(to) {
                 continue;
             }
@@ -1490,7 +1611,7 @@ impl Tracked {
             if (page * PAGE).max(self.start) >= from
                 && ((page + 1) * PAGE).min(self.end) <= to
             {
-                seen.insert(page, write);
+                seen.set(page, write);
             }
             new.push((page, last.unwrap_or(0)));
         }
@@ -4666,9 +4787,51 @@ mod parts_tests {
     use super::*;
 
     #[test]
+    fn coarse_refresh_epoch_never_hides_a_newer_write() {
+        let mut regions = BTreeMap::new();
+        let mut pages = BTreeMap::new();
+        let mut seed = 101u64;
+        for i in 1..=2000u64 {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let page = ((seed >> 32) % 8192) as usize;
+            note_epoch(&mut regions, page, i);
+            pages.insert(page, i);
+            let first = ((seed >> 16) % 8192) as usize;
+            let last = first + 1 + (seed as usize % 512);
+            let taken = i.saturating_sub(seed % 128);
+            if epoch_clean(&regions, first, last, taken) {
+                assert!(pages.range(first..last).all(|(_, &at)| at <= taken));
+            }
+        }
+        note_epoch(&mut regions, 0, 9999);
+        note_epoch(&mut regions, 1, 1);
+        assert!(!epoch_clean(&regions, 0, 1, 9998));
+        assert!(epoch_clean(&regions, 0, 1, 9999));
+        assert!(!epoch_clean(&regions, 0, 1, 0));
+    }
+
+    #[test]
+    fn stage10_region_version_proof_rejects_new_notes_even_if_their_timestamp_is_old() {
+        let mut versions = BTreeMap::new();
+        versions.insert(0, 20);
+        versions.insert(1, 30);
+        versions.insert(2, 40);
+        assert!(unchanged_regions(&versions, 0, 16, 20));
+        assert!(!unchanged_regions(&versions, 15, 17, 20));
+        assert!(unchanged_regions(&versions, 16, 32, 30));
+        versions.insert(1, 41);
+        assert!(!unchanged_regions(&versions, 16, 32, 30));
+        assert!(unchanged_regions(&versions, 0, 16, 20));
+    }
+
+    #[test]
     fn the_parts_of_a_page_written_since_it_was_taken() {
         let _one = crate::watch::test_books::one_at_a_time();
         let mut j = Journal {
+            latest_write: 0,
+            version: 0,
+            versions: BTreeMap::new(),
+            epochs: BTreeMap::new(),
             written: BTreeMap::new(),
             written_fast: std::collections::HashMap::with_hasher(std::hash::BuildHasherDefault::new()),
             parts: std::collections::HashMap::with_hasher(std::hash::BuildHasherDefault::new()),
@@ -4691,6 +4854,10 @@ mod parts_tests {
         assert_eq!(j.parts_since(7, 7), WHOLE);
         // A page never written before: what was not named was never written.
         assert_eq!(j.note(9, 0b100, 9), 0);
+        assert_eq!(j.latest_write, 9);
+        // Out-of-order notes cannot lower the conservative bound.
+        j.note(10, WHOLE, 4);
+        assert_eq!(j.latest_write, 9);
         assert_eq!(j.parts_since(9, 5), 0b100);
     }
 }
@@ -7119,5 +7286,20 @@ mod ask_holds {
         assert!(j.any_written_after(10, 20, 7));
         assert!(j.any_written_after(10, 20, 5));
         assert!(!j.any_written_after(20, 30, 1));
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn stage19_dense_tracked_matches_sparse() {
+    let mut a = TrackedSeen::new(19, PAGE * 70 + 5, true);
+    let mut b = TrackedSeen::new(19, PAGE * 70 + 5, false);
+    let mut seed = 17u64;
+    for serial in 1..10000 {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+        let page = (seed >> 32) as usize % 71;
+        assert_eq!(a.get(page), b.get(page));
+        if seed & 1 == 0 { a.set(page, serial); b.set(page, serial); }
+        assert_eq!(a.get(page), b.get(page));
     }
 }

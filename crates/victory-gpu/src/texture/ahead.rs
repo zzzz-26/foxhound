@@ -385,7 +385,7 @@ fn finish(jobs: Vec<Arc<Job>>) {
     // their `FLIPS` entries so `drain()` observes every flip ready to apply.
     {
         let mut way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
-        way.retain(|(serial, _)| !jobs.iter().any(|job| job.copy.serial == *serial));
+        crate::submission_batch::remove_completed(&mut way, &jobs, |job| job.copy.serial);
         IN_FLIGHT.store(way.len(), std::sync::atomic::Ordering::Release);
         LANDED.notify_all();
     }

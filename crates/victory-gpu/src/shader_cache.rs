@@ -127,8 +127,10 @@ fn build() -> [u8; 32] {
             // the other way.
             "VICTORY_LOOPS_WAVE",
             "VICTORY_LDS_FIRST_INIT",
-            // Whether walker loads take an earlier directory lookup of the same page.
             "VICTORY_MEMORY_NEAR",
+            "VICTORY_DIRTY_ADDRESS_AUDIT",
+            "VICTORY_DIRTY_DESCRIPTOR_AUDIT",
+            "VICTORY_DIRTY_DESCRIPTOR_DYNAMIC",
         ] {
             bytes.extend_from_slice(name.as_bytes());
             bytes.push(b'=');
@@ -148,11 +150,12 @@ fn build() -> [u8; 32] {
             bytes.push(0);
         }
         // And which clean-up passes ran over the translated code.
-        bytes.extend_from_slice(&victory_shader::emit::shader_opt().to_le_bytes());
-        // And the title profile's roles and code patches for the translator: none and some kept
-        // apart. `FIXED` is filled at the first translation lookup, so the profile must be
-        // installed before anything translates (run, `victory shaders` and `victory warm` do so);
-        // a lookup before it would key every translation of the run as "no profile".
+        let opt = victory_shader::emit::shader_opt();
+        tracing::info!(opt, "shader optimization mask (VICTORY_SHADER_OPT)");
+        bytes.extend_from_slice(&opt.to_le_bytes());
+        // Keep profiles and the integrated shader metadata layout apart
+        // from translations cached by the earlier builds.
+        bytes.extend_from_slice(b"foxhound-full-fork-layout-v1");
         match victory_profile::translation_key() {
             None => bytes.push(0),
             Some(key) => {

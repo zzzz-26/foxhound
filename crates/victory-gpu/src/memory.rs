@@ -69,7 +69,21 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use victory_shader::emit::{FAULTS_CUT_LANES, FAULTS_DWORDS, KIND_SITES, KIND_SITES_BASE, MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY};
+use victory_shader::emit::{
+    ADDRESS_AUDIT_BASE, FAULTS_CUT_LANES, FAULTS_DWORDS, KIND_SITES, KIND_SITES_BASE,
+    MEMORY_DIRTY_COUNTERS, MEMORY_DIRTY_WORDS, MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY,
+};
+fn by_address_unwatched() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_BY_ADDRESS_UNWATCHED").is_some_and(|v| v == "1"))
+}
+
+/// Since the start: pages turned down because they are not committed, or
+/// committed with no answer from the write watch; and pages taken although
+/// unwatched ([`by_address_unwatched`]). For the by-address line.
+pub(crate) static TURNED_DOWN: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+static DIRTY_GPU: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub(crate) fn dirty_gpu() -> u64 { DIRTY_GPU.load(std::sync::atomic::Ordering::Acquire) }
 use windows::Win32::Graphics::Direct3D12::*;
 
 use crate::descriptor::host::HostHeap;
@@ -83,22 +97,18 @@ const PAGE: u64 = 1 << 16;
 /// An arena's bytes.
 const ARENA: u64 = 64 << 20;
 
-/// `VICTORY_BY_ADDRESS_UNWATCHED=1` (off): a page shaders touch by address
-/// that is committed but has no answer from the write watch (title memory
-/// reserved at an address of the title's own, neither write-watched nor a
-/// view) is given an arena page anyway, taken whole at every look
-/// ([`Memory::bring`]), instead of being turned down every frame (its reads
-/// then gave 0: the w5f street drive, a page a frame; the software ray
-/// tracing stash, about 300 a frame). Read once.
-fn by_address_unwatched() -> bool {
+fn sized_address_arenas() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_BY_ADDRESS_UNWATCHED").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| crate::switch::on("VICTORY_ADDRESS_ARENAS_SIZED"))
 }
 
-/// Since the start: pages turned down because they are not committed, or
-/// committed with no answer from the write watch; and pages taken although
-/// unwatched ([`by_address_unwatched`]). For the by-address line.
-pub(crate) static TURNED_DOWN: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+// Address-only readers can touch just a handful of pages. Start with 4 MiB,
+// then grow geometrically as demand is observed; keep the existing 64 MiB
+// ceiling and the builder's explicit spare-page requirement.
+fn arena_bytes(existing: usize, sized: bool) -> u64 {
+    if sized { (4u64 << 20) << existing.min(4) } else { ARENA }
+}
+
 /// What is compared at a time.
 const PIECE: usize = 4096;
 /// Pages held, at most (3 GiB).
@@ -240,18 +250,35 @@ impl Memory {
     fn new() -> Option<Memory> {
         let host = host()?;
         let bytes = u64::from(MEMORY_PAGES) * 8;
+        // Allocate faults first so a failure cannot strand the directory.
+        let audit = victory_shader::emit::dirty_address_audit();
+        let words = if audit {
+            ADDRESS_AUDIT_BASE + MEMORY_DIRTY_WORDS + MEMORY_DIRTY_COUNTERS
+        } else if kind_census_on() {
+            FAULTS_DWORDS
+        } else {
+            KIND_SITES_BASE
+        };
+        let (faults, data) = host.shared_buffer(u64::from(words) * 4)?;
         // Zeroed, and watched for writes as the title's memory is.
         let entries = crate::upload::reserve(bytes as usize)?;
-        let directory = crate::shadow::by_address(entries as u64, bytes)?;
+        let Some(directory) = crate::shadow::by_address(entries as u64, bytes) else {
+            crate::upload::release_unpublished(entries);
+            return None;
+        };
         crate::host::name(&directory.buffer, || "title memory by address: directory".into());
-        // The census's node-kind table only with the census (whose translations write it).
-        let dwords = if kind_census_on() { FAULTS_DWORDS } else { KIND_SITES_BASE };
-        let (faults, data) = host.shared_buffer(u64::from(dwords) * 4)?;
         crate::host::name(&faults, || "title memory by address: faults".into());
         // SAFETY: a fresh mapping of at least that many bytes.
-        unsafe { std::ptr::write_bytes(data, 0, dwords as usize * 4) };
+        unsafe { std::ptr::write_bytes(data, 0, words as usize * 4) };
         // SAFETY: a live buffer.
         let gpu = unsafe { faults.GetGPUVirtualAddress() };
+        if audit {
+            // Audit consumers use MEMORY_FAULTS as the bitmap offset, for
+            // both this buffer and the separate descriptor audit buffer.
+            let view = gpu + u64::from(ADDRESS_AUDIT_BASE - MEMORY_FAULTS) * 4;
+            DIRTY_GPU.store(view, std::sync::atomic::Ordering::Release);
+            tracing::info!(bitmap_kib=MEMORY_DIRTY_WORDS*4/1024,"stage16 addressed dirty bitmap enabled");
+        }
         tracing::info!("title memory by address: a shader reads or writes through raw addresses");
         Some(Memory {
             directory: (entries as *mut u32, directory),
@@ -442,41 +469,27 @@ impl Memory {
     /// not be made is given back, not left behind. (Port of VIctory-NVIDIA
     /// 30b979ee, by Yorivel.)
     fn another(&mut self) -> bool {
-        use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-        static FAILED: AtomicU64 = AtomicU64::new(u64::MAX);
-        static WHY: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
-        let frame = crate::frame::current();
-        if FAILED.load(Relaxed) == frame {
-            return false;
-        }
-        let arenas = self.arenas.len();
-        let failed = |why: usize| {
-            FAILED.store(frame, Relaxed);
-            let n = WHY[why].fetch_add(1, Relaxed) + 1;
-            if n.is_power_of_two() {
-                tracing::warn!(
-                    arenas,
-                    times = n,
-                    "title memory by address: no other arena ({}); none tried again this frame",
-                    ["the address range has no room for one", "its copy could not be made"][why]
-                );
-            }
-        };
-        let Some(at) = crate::upload::reserve(ARENA as usize) else {
-            failed(0);
+        if self.copies.len() >= COPIES as usize { return false; }
+        let bytes = arena_bytes(self.arenas.len(), sized_address_arenas());
+        let Some(at) = crate::upload::reserve(bytes as usize) else {
             return false;
         };
-        let Some(n) = crate::shadow::by_address(at as u64, ARENA).and_then(|s| self.number(s)) else {
-            failed(1);
-            // SAFETY: the reservation just made, which nothing else knows of.
-            unsafe {
-                windows_sys::Win32::System::Memory::VirtualFree(at as *mut _, 0, windows_sys::Win32::System::Memory::MEM_RELEASE)
-            };
+        let Some(shadow) = crate::shadow::by_address(at as u64, bytes) else {
+            crate::upload::release_unpublished(at);
+            return false;
+        };
+        let Some(n) = self.number(shadow) else {
+            crate::upload::release_unpublished(at);
             return false;
         };
         self.arenas.push((n, at));
         // The lowest first.
-        self.free.extend((0..(ARENA / PAGE) as usize).rev().map(|i| (n, at + i * PAGE as usize)));
+        self.free.extend((0..(bytes / PAGE) as usize).rev().map(|i| (n, at + i * PAGE as usize)));
+        if sized_address_arenas() {
+            let capacity: u64 = self.arenas.iter().map(|&(n, _)| self.copies[n].span().1).sum();
+            tracing::info!(arena_mib = bytes >> 20, capacity_mib = capacity >> 20,
+                arenas = self.arenas.len(), free_pages = self.free.len(), "stage10 address arena growth");
+        }
         true
     }
 
@@ -586,7 +599,8 @@ impl Memory {
             return;
         }
         let started = std::time::Instant::now();
-        let answer = crate::watch::writes((first * PAGE) as usize, (end * PAGE) as usize, true);
+        let mut written = crate::submission_batch::JournalScratch::take();
+        let answer = crate::watch::writes_into((first * PAGE) as usize, (end * PAGE) as usize, true, &mut written);
         for page in first..end {
             let Some(held) = self.pages.get_mut(&page) else {
                 continue;
@@ -596,10 +610,8 @@ impl Memory {
             }
             held.looked = frame;
             self.stats.looked += 1;
-            let wrote = answer
-                .as_ref()
-                .map(|(_, w)| w.binary_search_by_key(&(page as usize), |w| w.0).map_or(0, |i| w[i].1));
-            let now = answer.as_ref().map_or(1, |a| a.0);
+            let wrote = answer.map(|_| written.binary_search_by_key(&(page as usize), |w| w.0).map_or(0, |i| written[i].1));
+            let now = answer.unwrap_or(1);
             let stale = held.taken == 0 || wrote.is_none_or(|w| w > held.taken);
             if !stale {
                 continue;
@@ -825,7 +837,7 @@ impl Memory {
                 && !self.pages.contains_key(&page)
             {
                 self.copies[k].refresh(list, at, n);
-                self.copies[k].shader_writes(list, at, n);
+                self.copies[k].gpu_writes_addressed(list, at, n);
                 self.stats.back += 1;
             }
             at += n;
@@ -835,11 +847,12 @@ impl Memory {
     /// Every copy is brought up to date when `list` is submitted, after what
     /// it deferred so far (once until a copy of the title's intervenes).
     fn bring_up(&self, list: &HostList) {
-        let (start, len) = self.directory.1.span();
-        self.directory.1.refresh(list, start, len);
-        for shadow in &self.copies {
-            let (start, len) = shadow.span();
-            shadow.refresh(list, start, len);
+        // A directory-only refresh has no batch to amortize; keep the direct path.
+        if self.copies.is_empty() {
+            let (start, len) = self.directory.1.span();
+            self.directory.1.refresh(list, start, len);
+        } else {
+            list.defer_refresh_all(std::iter::once(&self.directory.1).chain(self.copies.iter()));
         }
     }
 
@@ -852,6 +865,21 @@ impl Memory {
         }
         let frames = self.frame.wrapping_sub(frame).max(1) as f64;
         let s = std::mem::take(&mut self.stats);
+        if victory_shader::emit::dirty_address_audit() {
+            // Monotonic diagnostics only: CPU samples may lag the GPU, and
+            // are never used to decide whether a hash or landing is needed.
+            let mut pages=0u64;
+            let mut counters=[0u64;3];
+            unsafe {
+                let base=self.faults.1.add(ADDRESS_AUDIT_BASE as usize);
+                for i in 0..MEMORY_DIRTY_WORDS as usize { pages+=u64::from(base.add(i).read_volatile().count_ones()); }
+                for (i,n) in counters.iter_mut().enumerate() {
+                    for j in 0..64 { *n+=u64::from(base.add(MEMORY_DIRTY_WORDS as usize+i*64+j).read_volatile()); }
+                }
+            }
+            let [clean,mismatched,skipped]=counters;
+            tracing::info!(pages_ever_written=pages,clean,mismatched,skipped,"stage16 addressed dirty audit (cumulative, asynchronous)");
+        }
         tracing::info!(
             "title memory by address: {} pages ({} MB) in {} arenas, {} copies in all; per frame {:.0} dispatches that read, {:.0} that build, \
              {:.1} pages that had no copy, {:.1} pages turned down, {:.1} results brought back; {:.0} pages looked at, {:.1} KB changed, \
@@ -1275,7 +1303,7 @@ mod dump {
         /// and the last frame, how often.
         pub(super) built: std::collections::BTreeMap<u64, (u64, u64, u64)>,
         /// The frame it is written at, and the copies.
-        due: Option<(u64, Vec<(ID3D12Resource, usize)>)>,
+        due: Option<(u64, Vec<(ID3D12Resource, usize, usize)>)>,
         done: bool,
     }
 
@@ -1335,10 +1363,10 @@ mod dump {
                     text += &format!("{:#x} {arena} {at:#x}\n", page * PAGE);
                 }
                 let _ = std::fs::write(folder.join("pages.txt"), text);
-                for (n, (_, data)) in copies.iter().enumerate() {
+                for (n, (_, data, len)) in copies.iter().enumerate() {
                     // SAFETY: a mapping of an arena's bytes; the copies ran
                     // frames ago.
-                    let bytes = unsafe { std::slice::from_raw_parts(*data as *const u8, ARENA as usize) };
+                    let bytes = unsafe { std::slice::from_raw_parts(*data as *const u8, *len) };
                     let _ = std::fs::write(folder.join(format!("arena-{n}.bin")), bytes);
                 }
                 tracing::info!(arenas = copies.len(), "title memory by address: the arenas are written out");
@@ -1352,16 +1380,17 @@ mod dump {
             let mut copies = Vec::new();
             for &(n, _) in &self.arenas {
                 let buffer = &self.copies[n].buffer;
-                let Some((to, data)) = host.shared_buffer(ARENA) else { break };
+                let len = self.copies[n].span().1;
+                let Some((to, data)) = host.shared_buffer(len) else { break };
                 // SAFETY: an open list; live buffers of those sizes. The list
                 // has not used the arena yet.
                 unsafe {
                     list.list.ResourceBarrier(&[turn(buffer, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
-                    list.list.CopyBufferRegion(&to, 0, buffer, 0, ARENA);
+                    list.list.CopyBufferRegion(&to, 0, buffer, 0, len);
                     list.list.ResourceBarrier(&[turn(buffer, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON)]);
                 }
                 list.keep(&to);
-                copies.push((to, data as usize));
+                copies.push((to, data as usize, len as usize));
             }
             self.dump.due = Some((self.frame + 12, copies));
         }
@@ -1436,6 +1465,14 @@ fn cut_lanes(n: u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stage10_address_arena_capacity_grows_geometrically() {
+        let mib = 1 << 20;
+        assert_eq!((0..7).map(|i| arena_bytes(i, true) / mib).collect::<Vec<_>>(), vec![4, 8, 16, 32, 64, 64, 64]);
+        assert_eq!(arena_bytes(0, false), ARENA);
+        assert_eq!(arena_bytes(usize::MAX, true), ARENA);
+    }
 
     #[test]
     fn a_piece_takes_what_changed() {

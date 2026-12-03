@@ -738,10 +738,27 @@ void main() {
     /// compare before it, also a change back.
     #[test]
     fn warp_card_compare_stores_the_hash_it_made_when_told() {
-        let Some(mut warp) = WarpHarness::new() else {
-            return;
-        };
-        let compare = compile_cs(&warp.device, crate::host::CARD_COMPARE).expect("the card compare must compile on WARP");
+        card_compare_store_cases(false, false);
+    }
+
+    #[test]
+    fn warp_card_compare_stage4_variants() {
+        for (fast, tree) in [(true, false), (false, true), (true, true)] {
+            card_compare_store_cases(fast, tree);
+        }
+    }
+
+    #[test]
+    fn stage15_wide_hash_matches_cpu_and_detects_changes() {
+        for lanes in [128, 256] { card_compare_store_cases_lanes(false, false, lanes); }
+    }
+
+    fn card_compare_store_cases(fast: bool, tree: bool) { card_compare_store_cases_lanes(fast, tree, 64); }
+
+    fn card_compare_store_cases_lanes(fast: bool, tree: bool, lanes: u32) {
+        let mut warp = WarpHarness::new().expect("WARP adapter required for compare correctness");
+        let source = if lanes == 64 { crate::host::card_hash_source(crate::host::CARD_COMPARE, fast, tree) } else { crate::host::card_hash_parallel_source(crate::host::CARD_COMPARE, lanes) };
+        let compare = compile_cs(&warp.device, &source).expect("the card compare must compile on WARP");
         const PIECE: usize = 64 << 10;
         const PIECES: u32 = 3;
         let size = PIECE * PIECES as usize;
@@ -779,7 +796,8 @@ void main() {
             for (piece, d) in found.iter().enumerate() {
                 // SAFETY: inside the mapping, which the card has read.
                 let bytes = unsafe { std::slice::from_raw_parts(now_ptr.add(piece * PIECE).cast_const(), PIECE) };
-                assert_eq!(d >> 1, crate::host::piece_hash(bytes), "piece {piece}");
+                let expected = if lanes != 64 { crate::host::piece_hash_parallel(bytes, lanes) } else if tree { crate::host::piece_hash_tree(bytes) } else { crate::host::piece_hash(bytes) };
+                assert_eq!(d >> 1, expected, "piece {piece}, fast {fast}, tree {tree}");
             }
             found.map(|d| d & 1)
         };
@@ -813,11 +831,32 @@ void main() {
     /// scattered non-contiguous pieces, and non-zero `job_base`.
     #[test]
     fn warp_card_compare_batch_matches_single_pass() {
-        let Some(mut warp) = WarpHarness::new() else {
-            return;
-        };
-        let single = compile_cs(&warp.device, crate::host::CARD_COMPARE).expect("CARD_COMPARE must compile");
-        let batch = compile_cs(&warp.device, crate::host::CARD_COMPARE_BATCH).expect("CARD_COMPARE_BATCH must compile");
+        card_compare_pair(false, false, false);
+    }
+
+    #[test]
+    fn warp_card_compare_stage4_partial_and_batch() {
+        // Fast remains bit-identical to the old shader, including partial pieces.
+        card_compare_pair(true, false, false);
+        card_compare_pair(false, true, false);
+        // Tree variants share the new reduction, but their loads must still agree.
+        card_compare_pair(false, false, true);
+        card_compare_pair(true, false, true);
+        card_compare_pair(false, true, true);
+    }
+
+    #[test]
+    fn stage15_wide_hash_partial_and_batch() {
+        for lanes in [128, 256] { card_compare_pair_lanes(false, false, false, lanes); }
+    }
+
+    fn card_compare_pair(single_fast: bool, batch_fast: bool, tree: bool) { card_compare_pair_lanes(single_fast, batch_fast, tree, 64); }
+
+    fn card_compare_pair_lanes(single_fast: bool, batch_fast: bool, tree: bool, lanes: u32) {
+        let mut warp = WarpHarness::new().expect("WARP adapter required for compare correctness");
+        let source = |s,fast| if lanes == 64 { crate::host::card_hash_source(s, fast, tree) } else { crate::host::card_hash_parallel_source(s, lanes) };
+        let single = compile_cs(&warp.device, &source(crate::host::CARD_COMPARE, single_fast)).expect("CARD_COMPARE must compile");
+        let batch = compile_cs(&warp.device, &source(crate::host::CARD_COMPARE_BATCH, batch_fast)).expect("CARD_COMPARE_BATCH must compile");
         const PIECE: usize = 64 << 10;
         const PIECES: u32 = 6;
         const SKEW: u32 = 4096;
@@ -876,6 +915,15 @@ void main() {
                 let h_s = std::slice::from_raw_parts(h_single_ptr.cast_const(), 16 * PIECES as usize);
                 let h_b = std::slice::from_raw_parts(h_batch_ptr.cast_const(), 16 * PIECES as usize);
                 assert_eq!(h_s, h_b, "hashes mismatch for mode {mode}");
+                if mode != 0 {
+                    for &(piece, slot) in pairs {
+                        let lo = (piece as usize * PIECE).saturating_sub(SKEW as usize) & !15;
+                        let hi = (((piece as usize + 1) * PIECE - SKEW as usize).min(size) + 15) & !15;
+                        let bytes = std::slice::from_raw_parts(now_ptr.add(lo).cast_const(), hi - lo);
+                        let expected = if lanes != 64 { crate::host::piece_hash_parallel(bytes, lanes) } else if tree { crate::host::piece_hash_tree(bytes) } else { crate::host::piece_hash(bytes) };
+                        assert_eq!(d_s[slot as usize] >> 1, expected, "partial piece {piece}, tree {tree}");
+                    }
+                }
             }
         };
         run_both(&mut warp, dup_mode0, 0);
@@ -889,6 +937,122 @@ void main() {
         run_both(&mut warp, scattered, 1);
         run_both(&mut warp, scattered, 2);
         run_both(&mut warp, scattered, 2);
+    }
+
+    /// Hardware GPU timestamp comparison. No title, no per-list timing mode.
+    /// Each variant initializes its own hash state before timing mode 1 or 2.
+    #[test]
+    #[ignore = "hardware GPU measurement; run with the game closed"]
+    fn card_compare_stage4_costs() {
+        card_compare_costs_variants(&[("baseline",false,false,64),("fast",true,false,64),("tree",false,true,64),("fast-tree",true,true,64)],"STAGE4_GPU");
+    }
+
+    #[test]
+    #[ignore = "hardware GPU measurement; run with the game closed"]
+    fn stage15_card_hash_costs() {
+        card_compare_costs_variants(&[("fast64",true,false,64),("wide128",false,false,128),("wide256",false,false,256)],"STAGE15_GPU");
+    }
+
+    fn card_compare_costs_variants(variants: &[(&str,bool,bool,u32)], label: &str) {
+        let mut gpu = WarpHarness::on(false).expect("hardware D3D12 adapter required");
+        let psos: Vec<_> = variants.iter().map(|&(_,fast,tree,lanes)| {
+            let source = if lanes == 64 { crate::host::card_hash_source(crate::host::CARD_COMPARE,fast,tree) }
+                else { crate::host::card_hash_parallel_source(crate::host::CARD_COMPARE,lanes) };
+            compile_cs(&gpu.device,&source).expect("compare shader")
+        }).collect();
+        const BYTES: u64 = 256 << 20;
+        let (upload, data, upload_gpu) = gpu.upload_buffer(BYTES);
+        let local = gpu.default_uav(BYTES);
+        let hashes = gpu.default_uav(64 << 10);
+        let differs = gpu.default_uav(64 << 10);
+        // SAFETY: the mapped upload range is ours, then all buffers live
+        // until the queue has completed. Use deterministic nonconstant data.
+        unsafe {
+            let mut x = 0x4a77d36bu32;
+            for i in 0..(BYTES as usize / 4) {
+                x ^= x << 13; x ^= x >> 17; x ^= x << 5;
+                data.cast::<u32>().add(i).write(x);
+            }
+            gpu.list.CopyBufferRegion(&local, 0, &upload, 0, BYTES);
+        }
+        gpu.submit_and_wait();
+        let (stamps, readback, frequency, local_gpu, hashes_gpu, differs_gpu) = unsafe {
+            let mut stamps: Option<ID3D12QueryHeap> = None;
+            gpu.device.CreateQueryHeap(&D3D12_QUERY_HEAP_DESC {
+                Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP, Count: 2, NodeMask: 0,
+            }, &mut stamps).unwrap();
+            let mut back: Option<ID3D12Resource> = None;
+            gpu.device.CreateCommittedResource(
+                &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() },
+                D3D12_HEAP_FLAG_NONE,
+                &D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_BUFFER, Width: 16,
+                    Height: 1, DepthOrArraySize: 1, MipLevels: 1,
+                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ..Default::default() },
+                D3D12_RESOURCE_STATE_COPY_DEST, None, &mut back,
+            ).unwrap();
+            let adapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
+                .and_then(|f| f.EnumAdapterByLuid::<IDXGIAdapter1>(gpu.device.GetAdapterLuid()))
+                .and_then(|a| a.GetDesc1()).unwrap();
+            println!("stage4 adapter: {}", String::from_utf16_lossy(&adapter.Description).trim_end_matches('\0'));
+            (stamps.unwrap(), back.unwrap(), gpu.queue.GetTimestampFrequency().unwrap().max(1),
+                local.GetGPUVirtualAddress(), hashes.GetGPUVirtualAddress(), differs.GetGPUVirtualAddress())
+        };
+        println!("{label},placement,mib,mode,variant,sample,gpu_ms");
+        for (placement, source_gpu) in [("local", local_gpu), ("upload", upload_gpu)] {
+            for mib in [1u32, 16, 64, 174, 256] {
+                let pieces = mib * 16;
+                let size = mib << 20;
+                for mode in [0u32, 1, 2] {
+                    // Six measured samples, with alternating order; one warmup.
+                    for sample in 0..7 {
+                        for i in 0..variants.len() {
+                            let idx = if sample % 2 == 0 { i } else { variants.len() - 1 - i };
+                            let pso = &psos[idx];
+                            let bind = |list: &ID3D12GraphicsCommandList, pass: u32| unsafe {
+                                list.SetComputeRootSignature(&pso.root);
+                                list.SetPipelineState(&pso.pso);
+                                list.SetComputeRootShaderResourceView(1, source_gpu);
+                                list.SetComputeRootUnorderedAccessView(2, hashes_gpu);
+                                list.SetComputeRootUnorderedAccessView(3, differs_gpu);
+                                let constants = [0, 0, size, pieces, 0, pass];
+                                list.SetComputeRoot32BitConstants(0, 6, constants.as_ptr().cast(), 0);
+                            };
+                            // Initialize and wait outside timed region. The shader
+                            // state is never carried from one hash variant to another.
+                            unsafe { bind(&gpu.list, 0); gpu.list.Dispatch(pieces, 1, 1); }
+                            gpu.submit_and_wait();
+                            // SAFETY: initialized buffers, timestamp heap and
+                            // readback live until the fence signals.
+                            unsafe {
+                                bind(&gpu.list, mode);
+                                gpu.list.EndQuery(&stamps, D3D12_QUERY_TYPE_TIMESTAMP, 0);
+                                for _ in 0..3 {
+                                    gpu.list.Dispatch(pieces, 1, 1);
+                                    gpu.list.ResourceBarrier(&[uav_barrier()]);
+                                }
+                                gpu.list.EndQuery(&stamps, D3D12_QUERY_TYPE_TIMESTAMP, 1);
+                                gpu.list.ResolveQueryData(&stamps, D3D12_QUERY_TYPE_TIMESTAMP, 0, 2, &readback, 0);
+                            }
+                            gpu.submit_and_wait();
+                            let ticks = unsafe {
+                                let mut mapped = std::ptr::null_mut();
+                                readback.Map(0, Some(&D3D12_RANGE { Begin: 0, End: 16 }), Some(&mut mapped)).unwrap();
+                                let values = std::slice::from_raw_parts(mapped.cast::<u64>(), 2);
+                                let elapsed = values[1].checked_sub(values[0]).expect("GPU timestamps ordered");
+                                readback.Unmap(0, Some(&D3D12_RANGE { Begin: 0, End: 0 }));
+                                elapsed
+                            };
+                            assert!(ticks > 0, "GPU timestamps were not recorded");
+                            if sample != 0 {
+                                let ms = ticks as f64 * 1000.0 / frequency as f64 / 3.0;
+                                println!("{label},{placement},{mib},{mode},{},{sample},{ms:.6}", variants[idx].0);
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     /// What the passes over copies in the card's memory cost on the card

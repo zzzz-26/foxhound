@@ -167,12 +167,42 @@ pub(super) fn folded(result: u32) -> u32 {
 /// The hash the compare on the card ([`CARD_COMPARE`]) makes of a piece
 /// that holds `bytes` (a multiple of 16 of them), as [`folded`].
 pub(super) fn hash(bytes: &[u8]) -> u32 {
+    let lanes = super::card_hash_lanes();
+    if lanes == 64 { hash_variant(bytes, super::card_hash_tree()) }
+    else { hash_parallel(bytes, lanes as usize) }
+}
+
+pub(super) fn hash_variant(bytes: &[u8], tree: bool) -> u32 {
     #[cfg(target_arch = "x86_64")]
     if std::is_x86_feature_detected!("avx2") {
         // SAFETY: the feature is there.
-        return unsafe { hash_avx2(bytes) };
+        return unsafe { hash_avx2(bytes, tree) };
     }
-    hash_plain(bytes)
+    hash_plain(bytes, tree)
+}
+
+// Match the wider GPU group's stripes and descending-span reduction.
+// Called only by optional torn-fetch checks; the normal path stays AVX2.
+pub(super) fn hash_parallel(bytes: &[u8], lanes: usize) -> u32 {
+    assert!(matches!(lanes, 128 | 256));
+    let mut parts = [[0u32; 4]; 256];
+    for (i, p) in parts[..lanes].iter_mut().enumerate() {
+        *p = SEED.map(|s| s.wrapping_add(i as u32));
+    }
+    for (i, chunk) in bytes.chunks_exact(16).enumerate() {
+        let with = std::array::from_fn(|j| u32::from_le_bytes(chunk[j*4..j*4+4].try_into().unwrap()));
+        step(&mut parts[i % lanes], with);
+    }
+    let mut span = lanes / 2;
+    while span != 0 {
+        for i in 0..span {
+            let right = parts[i + span];
+            step(&mut parts[i], right);
+        }
+        span /= 2;
+    }
+    let h = parts[0];
+    (h[0] ^ h[1].wrapping_mul(3) ^ h[2].wrapping_mul(5) ^ h[3].wrapping_mul(7)) & 0x7FFF_FFFF
 }
 
 const MUL: [u32; 4] = [0x0100_0193, 0x9E37_79B1, 0x85EB_CA77, 0xC2B2_AE3D];
@@ -184,10 +214,19 @@ fn step(h: &mut [u32; 4], with: [u32; 4]) {
 }
 
 /// The 64 threads' hashes as one, folded to 31 bits.
-fn finish(parts: &[[u32; 4]; 64]) -> u32 {
+fn finish(parts: &[[u32; 4]; 64], tree: bool) -> u32 {
     let mut h = parts[0];
-    for part in &parts[1..] {
-        step(&mut h, *part);
+    if tree {
+        let mut all = *parts;
+        for stride in [1, 2, 4, 8, 16, 32] {
+            for i in (0..64).step_by(2 * stride) {
+                let right = all[i + stride];
+                step(&mut all[i], right);
+            }
+        }
+        h = all[0];
+    } else {
+        for part in &parts[1..] { step(&mut h, *part); }
     }
     let f = h[0] ^ h[1].wrapping_mul(3) ^ h[2].wrapping_mul(5) ^ h[3].wrapping_mul(7);
     f & 0x7FFF_FFFF
@@ -204,17 +243,17 @@ fn tail(parts: &mut [[u32; 4]; 64], bytes: &[u8]) {
     }
 }
 
-fn hash_plain(bytes: &[u8]) -> u32 {
+fn hash_plain(bytes: &[u8], tree: bool) -> u32 {
     let mut parts = seeds();
     for row in bytes.chunks(1024) {
         tail(&mut parts, row);
     }
-    finish(&parts)
+    finish(&parts, tree)
 }
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
-fn hash_avx2(bytes: &[u8]) -> u32 {
+fn hash_avx2(bytes: &[u8], tree: bool) -> u32 {
     use std::arch::x86_64::*;
     let mut parts = seeds();
     let rows = bytes.chunks_exact(1024);
@@ -238,7 +277,7 @@ fn hash_avx2(bytes: &[u8]) -> u32 {
         }
     }
     tail(&mut parts, rest);
-    finish(&parts)
+    finish(&parts, tree)
 }
 
 #[cfg(test)]
@@ -249,7 +288,9 @@ mod tests {
     fn the_wide_hash_is_the_plain_one() {
         let bytes: Vec<u8> = (0..65_536u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8).collect();
         for n in [0usize, 16, 32, 1008, 1024, 1040, 5000 & !15, 65_536] {
-            assert_eq!(hash(&bytes[..n]), hash_plain(&bytes[..n]), "{n} bytes");
+            for tree in [false, true] {
+                assert_eq!(hash_variant(&bytes[..n], tree), hash_plain(&bytes[..n], tree), "{n} bytes, tree {tree}");
+            }
         }
         let mut other = bytes.clone();
         other[40_000] ^= 1;

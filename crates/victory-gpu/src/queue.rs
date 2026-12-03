@@ -400,6 +400,7 @@ pub(crate) fn release_held(all: bool) {
                                 match crate::host::host() {
                                     Some(host) => {
                                         host.execute(&runs);
+                                        for list in &runs { list.pipeline_time_completed(); }
                                         true
                                     }
                                     None => false,
@@ -1015,6 +1016,13 @@ extern "system" fn present(
         if frame >= 256 {
             let (hits, misses) = crate::shader_cache::counts();
             tracing::info!(hits, misses, "shaders from the cache and translated so far");
+            if victory_shader::emit::shader_opt() & 384 != 0 {
+                let [integer_chains, comparisons_reused, linear_reads_reused] = victory_shader::emit::stage15_opt_stats();
+                tracing::info!(integer_chains,comparisons_reused,linear_reads_reused,"stage15 translated shader optimization totals");
+            }
+            if victory_shader::emit::shader_opt() & 512 != 0 {
+                tracing::info!(strength_reduced=victory_shader::emit::stage16_opt_stats(),"stage16 shader strength reduction");
+            }
             // `VICTORY_EARLY_DEPTH`: what became of the console's early depth
             // test in the pixel programs translated so far.
             let [given, off, exports] = victory_shader::emit::early_depth_counts();

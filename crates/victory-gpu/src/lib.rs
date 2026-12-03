@@ -17,6 +17,8 @@
 
 #[cfg(windows)]
 mod ahead;
+#[cfg(any(windows, test))]
+mod memory_admission;
 #[cfg(windows)]
 mod pooled;
 mod ambient;
@@ -80,12 +82,16 @@ pub mod queue;
 pub mod replay;
 #[cfg(windows)]
 mod residency;
+mod idle_pool;
+mod write_ranges;
 #[cfg(any(windows, test))]
 mod hot_ranges;
+#[cfg(any(windows, test))]
+mod card_jobs;
 #[cfg(test)]
 mod hot_ranges_baseline;
 #[cfg(any(windows, test))]
-mod write_ranges;
+mod submission_batch;
 pub mod resource;
 pub mod root;
 #[cfg(windows)]

@@ -99,6 +99,7 @@ pub(super) struct Memory {
     data: usize,
     gpu: u64,
     size: u64,
+    returned_ms: u64,
 }
 
 // SAFETY: a D3D12 object (free-threaded) and its mapping, with one owner.
@@ -133,42 +134,169 @@ fn writeback() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_SEND_WB").is_some_and(|v| v == "1"))
 }
 
-fn memory(host: &Host, size: u64) -> Option<Memory> {
-    {
-        let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
-        let fit = spare.iter().enumerate().filter(|(_, m)| m.size >= size).min_by_key(|(_, m)| m.size).map(|(i, _)| i);
-        if let Some(i) = fit {
-            return Some(spare.swap_remove(i));
-        }
+fn sized() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_SEND_SIZED"))
+}
+
+fn send_capacity(size: u64, sized: bool) -> Option<u64> {
+    size.max(if sized { 64 << 10 } else { 8 << 20 }).checked_next_power_of_two()
+}
+
+// Requested/assigned bytes and allocation/cache reuse counts. Live capacity
+// includes both in-flight immutable sends and completed cached sends.
+use std::sync::atomic::AtomicU64;
+static SIZED_STATS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+static SEND_LIVE: AtomicU64 = AtomicU64::new(0);
+static SEND_PEAK: AtomicU64 = AtomicU64::new(0);
+
+impl Drop for Memory {
+    fn drop(&mut self) {
+        if sized() { SEND_LIVE.fetch_sub(self.size, Ordering::Relaxed); }
     }
-    // By doubles, so that the next of about this size finds it: what
-    // submissions send differs from frame to frame.
-    let size = size.max(8 << 20).next_power_of_two();
-    let mapped = if on_card() { host.mapped_card_buffer(size, false) } else { None };
-    let (buffer, data) = match mapped {
-        Some(made) => made,
-        None if writeback() => host.writeback_upload_buffer(size).or_else(|| host.upload_buffer(size))?,
-        None => host.upload_buffer(size)?,
+}
+
+fn take_spare(size: u64, max: u64) -> Option<Memory> {
+    let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+    let fit = spare.iter().enumerate().filter(|(_, m)| size <= m.size && m.size <= max)
+        .min_by_key(|(_, m)| m.size).map(|(i, _)| i)?;
+    Some(spare.swap_remove(fit))
+}
+
+fn memory(host: &Host, needed: u64) -> Option<Memory> {
+    let on = sized();
+    let capacity = send_capacity(needed, on)?;
+    // Under pressure, prefer an already-committed large buffer to a new
+    // allocation. Otherwise keep large classes available for large sends.
+    let max = if !on || crate::residency::pressured() { u64::MAX } else { capacity.saturating_mul(2) };
+    let note = |m: Memory, reused: bool| {
+        if on {
+            SIZED_STATS[0].fetch_add(needed, Ordering::Relaxed);
+            SIZED_STATS[1].fetch_add(m.size, Ordering::Relaxed);
+            SIZED_STATS[if reused { 3 } else { 2 }].fetch_add(1, Ordering::Relaxed);
+        }
+        m
+    };
+    if let Some(m) = take_spare(needed, max) { return Some(note(m, true)); }
+    let mapped = if on_card() { host.mapped_card_buffer(capacity, false) } else { None };
+    let allocation = match mapped {
+        Some(made) => Some(made),
+        None if writeback() => host.writeback_upload_buffer(capacity).or_else(|| host.upload_buffer(capacity)),
+        None => host.upload_buffer(capacity),
+    };
+    let Some((buffer, data)) = allocation else {
+        return take_spare(needed, u64::MAX).map(|m| note(m, true));
     };
     name(&buffer, || "bytes a submission sends up".into());
     // SAFETY: a live upload/card buffer.
     let gpu = unsafe { buffer.GetGPUVirtualAddress() };
-    Some(Memory {
-        buffer,
-        data: data as usize,
-        gpu,
-        size,
-    })
+    if on {
+        let live = SEND_LIVE.fetch_add(capacity, Ordering::Relaxed) + capacity;
+        SEND_PEAK.fetch_max(live, Ordering::Relaxed);
+    }
+    Some(note(Memory { buffer, data: data as usize, gpu, size: capacity, returned_ms: 0 }, false))
+}
+
+pub(super) fn log_sized(frames: f64) {
+    if !sized() { return; }
+    let [required, assigned, made, hits] = SIZED_STATS.each_ref().map(|n| n.swap(0, Ordering::Relaxed));
+    tracing::info!(required_mib_per_frame = required as f64 / frames / (1 << 20) as f64,
+        assigned_mib_per_frame = assigned as f64 / frames / (1 << 20) as f64,
+        made, hits, live_mib = SEND_LIVE.load(Ordering::Relaxed) >> 20,
+        peak_mib = SEND_PEAK.load(Ordering::Relaxed) >> 20, "stage7 submission send storage");
 }
 
 /// The submission has run.
-pub(super) fn give_back(memory: Memory) {
+pub(super) fn adaptive() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_SEND_ADAPTIVE"))
+}
+
+static ADAPT_RELEASED: AtomicU64 = AtomicU64::new(0);
+
+// Keep recently returned buffers available for the next burst. Only an
+// emergency commitment shortage overrides the idle-age protection.
+fn adaptive_policy(pressure: bool, commit: u64, normal: u64) -> (u64, u64, u64) {
+    if commit < 512 << 20 { (64 << 20, 0, 128 << 20) }
+    else if pressure { (normal.min(256 << 20), 15_000, 64 << 20) }
+    else { (normal.min(512 << 20), 60_000, 64 << 20) }
+}
+
+pub(super) fn trim_adaptive() {
+    if !adaptive() { return; }
+    let now = crate::host::coarse_ms();
+    let pressure = if on_card() {
+        host().and_then(|h| h.video_memory()).is_some_and(|[budget, used, ..]| budget != 0 && used >= budget.saturating_sub(512 << 20))
+    } else { crate::residency::pressured() };
+    let commit = if on_card() { u64::MAX } else if crate::residency::physical_critical() { 0 }
+        else { crate::residency::commit_headroom() };
+    let (target, age, batch) = adaptive_policy(pressure, commit, kept());
+    let (dead, remaining) = {
+        let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+        let mut total: u64 = spare.iter().map(|m| m.size).sum();
+        spare.sort_by_key(|m| (m.returned_ms, std::cmp::Reverse(m.size)));
+        let mut dead = Vec::new();
+        let mut bytes = 0u64;
+        while total > target && bytes < batch && spare.first().is_some_and(|m| now.saturating_sub(m.returned_ms) >= age) {
+            let m = spare.remove(0);
+            total -= m.size;
+            bytes += m.size;
+            dead.push(m);
+        }
+        (dead, total)
+    };
+    let bytes = dead.iter().map(|m| m.size).sum::<u64>();
+    if bytes != 0 {
+        let total = ADAPT_RELEASED.fetch_add(bytes, Ordering::Relaxed) + bytes;
+        tracing::info!(released_mib = bytes >> 20, remaining_mib = remaining >> 20,
+            released_total_mib = total >> 20, target_mib = target >> 20, "stage8 adaptive send cache");
+    }
+    drop(dead);
+}
+
+pub(super) fn give_back(mut memory: Memory) {
+    memory.returned_ms = crate::host::coarse_ms();
     let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
     spare.push(memory);
-    spare.sort_by_key(|m| std::cmp::Reverse(m.size));
-    while spare.iter().map(|m| m.size).sum::<u64>() > kept() {
-        spare.remove(0);
+    if adaptive() {
+        // Hard normal cache ceiling; pressure trimming is done only by the
+        // once-per-second sweep. Oldest entries leave first.
+        spare.sort_by_key(|m| (m.returned_ms, std::cmp::Reverse(m.size)));
+        let dead = trim_to(&mut spare, kept());
+        drop(spare);
+        drop(dead);
+        return;
     }
+    spare.sort_by_key(|m| std::cmp::Reverse(m.size));
+    let limit = if crate::residency::trim_speculative() && crate::residency::pressured() { 64 << 20 } else { kept() };
+    let dead = trim_to(&mut spare, limit);
+    drop(spare);
+    drop(dead);
+}
+
+// Every entry here was returned by a completed CardPlan, not an in-flight send.
+fn trim_to(spare: &mut Vec<Memory>, limit: u64) -> Vec<Memory> {
+    let mut total = spare.iter().map(|m| m.size).sum::<u64>();
+    let mut n = 0;
+    for m in spare.iter() {
+        if total <= limit { break; }
+        total -= m.size;
+        n += 1;
+    }
+    spare.drain(..n).collect()
+}
+
+pub(super) fn trim_spare() {
+    if adaptive() { return; }
+    let dead = {
+        let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+        // swap_remove on checkout can disturb size order.
+        spare.sort_by_key(|m| std::cmp::Reverse(m.size));
+        trim_to(&mut spare, 64 << 20)
+    };
+    let bytes = dead.iter().map(|m| m.size).sum::<u64>();
+    if bytes != 0 { tracing::info!(mib = bytes >> 20, "unused submission send buffers released under pressure"); }
+    drop(dead);
 }
 
 /// Since the last frame-rate line: bytes copied, runs copied, words stored,
@@ -503,6 +631,14 @@ mod tests {
     use super::{COPY_TASK_BYTES, copy_upload, pack_copy_tasks, stream_fence};
 
     #[test]
+    fn stage8_cache_policy_preserves_recent_buffers_except_emergency() {
+        use super::adaptive_policy;
+        assert_eq!(adaptive_policy(true, 1024 << 20, 768 << 20), (256 << 20, 15_000, 64 << 20));
+        assert_eq!(adaptive_policy(true, 400 << 20, 768 << 20), (64 << 20, 0, 128 << 20));
+        assert_eq!(adaptive_policy(false, u64::MAX, 256 << 20), (256 << 20, 60_000, 64 << 20));
+    }
+
+    #[test]
     fn stream_copy_handles_unaligned_dst_src_and_tails() {
         let sizes = [0usize, 1, 31, 32, 127, 4096, 4096 + 17, 16384 + 131];
         let max_len = *sizes.iter().max().unwrap();
@@ -573,5 +709,18 @@ mod tests {
         assert_eq!(reconstructed[2], (0x10_0000, 0x20_0000, COPY_TASK_BYTES));
         assert_eq!(reconstructed[3], (0x10_0000 + COPY_TASK_BYTES, 0x20_0000 + COPY_TASK_BYTES, COPY_TASK_BYTES));
         assert_eq!(reconstructed[4], (0x10_0000 + COPY_TASK_BYTES * 2, 0x20_0000 + COPY_TASK_BYTES * 2, 5000));
+    }
+}
+
+#[cfg(test)]
+mod stage7_send_tests {
+    use super::send_capacity;
+    #[test]
+    fn send_classes_hold_the_exact_request() {
+        assert_eq!(send_capacity(1, false), Some(8 << 20));
+        assert_eq!(send_capacity(1, true), Some(64 << 10));
+        assert_eq!(send_capacity(65537, true), Some(128 << 10));
+        assert_eq!(send_capacity(9 << 20, true), Some(16 << 20));
+        assert_eq!(send_capacity(u64::MAX, true), None);
     }
 }

@@ -455,7 +455,7 @@ enum Job {
     Lists(usize, Recordings),
     /// Parts taken along with a submission ([`crate::host::joins`]): where they
     /// begin in the order, and the signals given behind them.
-    Joined(usize, Vec<crate::list::Detached>, Vec<usize>, Vec<usize>, Vec<(usize, u64)>),
+    Joined(usize, Vec<crate::list::Detached>, Vec<usize>, Vec<usize>, Vec<(usize, u64)>, Option<Vec<(usize,usize)>>),
     /// A signal of the queue's.
     Signal(usize, u64),
     /// A frame is shown: the base texture (and optional overlay plane) and the states their lists leave them in.
@@ -560,12 +560,13 @@ impl Work for Job {
             return Err(next);
         }
         // Nothing but waits and signals that a submission may follow.
-        let (queue, count, lists, signals) = match self {
-            Job::Run(queue, lists, order) => (*queue, 1, (&*lists, &*order), &[][..]),
-            Job::Joined(queue, lists, order, parts, signals) => (*queue, 1 + parts.len(), (&*lists, &*order), &signals[..]),
+        let (queue, count, lists, signals, cached) = match self {
+            Job::Run(queue, lists, order) => (*queue, 1, (&*lists, &*order), &[][..], None),
+            Job::Joined(queue, lists, order, parts, signals, cached) => (*queue, 1 + parts.len(), (&*lists, &*order), &signals[..], cached.as_ref()),
             _ => return Err(next),
         };
         let hosts = || lists.1.iter().map(|&i| lists.0[i].host());
+        let mut updated=None;
         match &next {
             Job::Value(_, wait) => {
                 let met = wait.met();
@@ -587,16 +588,23 @@ impl Work for Job {
             Job::Signal(..) => {}
             Job::Run(_, more, order) => {
                 let runs: Vec<&crate::host::HostList> = order.iter().map(|&i| more[i].host()).collect();
-                if count >= most || lists.1.len() + runs.len() > most_lists || !crate::host::joinable(hosts(), &runs) {
-                    return Err(next);
-                }
+                if count >= most || lists.1.len() + runs.len() > most_lists {return Err(next);}
+                if crate::host::incremental_hash_join() {
+                    let mut ranges=if let Some(cached)=cached {
+                        crate::host::note_join_reused();
+                        cached.clone()
+                    } else {crate::host::join_write_ranges(hosts())};
+                    if !crate::host::joinable_ranges(&ranges,&runs) {return Err(next);}
+                    crate::host::extend_join_writes(&mut ranges,&runs);
+                    updated=Some(ranges);
+                } else if !crate::host::joinable(hosts(),&runs) {return Err(next);}
             }
             Job::Joined(..) | Job::Present(..) | Job::Lists(..) => return Err(next),
         }
         let taken = std::mem::replace(self, Job::Wait(0, 0));
-        let (queue, mut lists, mut order, mut parts, mut signals) = match taken {
-            Job::Run(queue, lists, order) => (queue, lists, order, Vec::new(), Vec::new()),
-            Job::Joined(queue, lists, order, parts, signals) => (queue, lists, order, parts, signals),
+        let (queue, mut lists, mut order, mut parts, mut signals, cached) = match taken {
+            Job::Run(queue, lists, order) => (queue, lists, order, Vec::new(), Vec::new(), None),
+            Job::Joined(queue, lists, order, parts, signals, cached) => (queue, lists, order, parts, signals, cached),
             other => {
                 *self = other;
                 return Err(next);
@@ -613,7 +621,7 @@ impl Work for Job {
             Job::Signal(fence, value) => signals.push((fence, value)),
             _ => {}
         }
-        *self = Job::Joined(queue, lists, order, parts, signals);
+        *self = Job::Joined(queue, lists, order, parts, signals, updated.or(cached));
         Ok(run)
     }
 
@@ -651,7 +659,7 @@ impl Work for Job {
                 });
                 QUEUED.fetch_sub(1, Relaxed);
             }
-            Job::Joined(queue, lists, order, parts, signals) => {
+            Job::Joined(queue, lists, order, parts, signals, _) => {
                 #[cfg(feature = "diagnostics")]
                 crate::capture::op(queue, || {
                     format!("RUN {} parts of submissions in one, {} lists (its thread's)", 1 + parts.len(), order.len())

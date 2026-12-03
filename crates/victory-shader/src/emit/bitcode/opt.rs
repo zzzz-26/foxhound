@@ -61,13 +61,24 @@ pub const FIRST: u32 = 32;
 /// ms (12 loops) and 18.23 -> 18.16 (5 loops): the driver joins the loads.
 pub const WIDE: u32 = 64;
 /// The passes over the module.
-pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS;
+/// Reuse mutable-memory reads along a unique unconditional CFG edge.
+pub const LINEAR_LOADS: u32 = 128;
+/// Canonical comparisons and repeated integer masks/shifts.
+pub const INTEGER_CHAINS: u32 = 256;
+pub const STRENGTH: u32 = 512;
+pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | LINEAR_LOADS | INTEGER_CHAINS | STRENGTH;
 /// Every pass.
 pub const ALL: u32 = MODULE | FIRST | WIDE;
-/// The passes that run when nothing says which: every one but [`WIDE`],
-/// which no card has shown a gain for yet (`VICTORY_SHADER_OPT=127` asks
-/// for it).
-pub const DEFAULT: u32 = ALL & !WIDE;
+/// Default stays at the prior 63 bits. The wider loads and new Stage 15
+/// passes are opt-in (`VICTORY_SHADER_OPT=1023` enables all).
+pub const DEFAULT: u32 = ALL & !(WIDE | LINEAR_LOADS | INTEGER_CHAINS | STRENGTH);
+static STAGE16: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub(crate) fn stage16_stats() -> u64 { STAGE16.load(std::sync::atomic::Ordering::Relaxed) }
+static STAGE15: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+pub(crate) fn stage15_stats() -> [u64; 3] {
+    STAGE15.each_ref().map(|n| n.load(std::sync::atomic::Ordering::Relaxed))
+}
+fn count15(i: usize) { STAGE15[i].fetch_add(1, std::sync::atomic::Ordering::Relaxed); }
 
 /// What the instructions a module writes use, of the features a shader
 /// declares by flag (the validator's "flags must match usage").
@@ -229,7 +240,7 @@ pub(super) fn effect(f: &Func) -> Effect {
 impl Module {
     /// Runs the clean-up passes named in `passes` ([`ALL`]: every one).
     pub(crate) fn optimise(&mut self, passes: u32) {
-        if passes & (FOLD | REUSE | FACTS | LOADS) != 0 {
+        if passes & (FOLD | REUSE | FACTS | LOADS | LINEAR_LOADS | INTEGER_CHAINS | STRENGTH) != 0 {
             // Values merged in one round can make two joins the same in
             // the next (a loop's registers that only go round), and a
             // branch that goes one way leaves blocks with one way in.
@@ -694,6 +705,91 @@ impl Module {
         }
     }
 
+    // Integer identities with no float reassociation or changes to rounding.
+    // Collapse consecutive operations with constant masks (a frequent pattern
+    // in descriptor addresses and EXEC tests) and consecutive logical shifts.
+    fn integer_chain(&mut self, i: u32, changed: &mut bool) -> Option<V> {
+        let ty = self.insts[i as usize].ty;
+        let Op::Bin(op, a, b) = self.insts[i as usize].op else { return None; };
+        let bits = self.int_bits(ty)?;
+        if a == b && matches!(op, Bin::Xor | Bin::Sub) {
+            count15(0);
+            return Some(self.k(ty, bits, 0));
+        }
+        let commutes = matches!(op, Bin::And | Bin::Or | Bin::Xor | Bin::Add | Bin::Mul);
+        let (inner, outer) = if self.int_k(b).is_some() { (a, b) }
+            else if commutes && self.int_k(a).is_some() { (b, a) } else { return None; };
+        let (_, y) = self.int_k(outer)?;
+        let V::Inst(j) = inner else { return None; };
+        let Op::Bin(prior, x, k) = self.insts[j as usize].op else { return None; };
+        if prior != op { return None; }
+        let (v, k) = if self.int_k(k).is_some() { (x, k) }
+            else if commutes && self.int_k(x).is_some() { (k, x) } else { return None; };
+        let (_, z) = self.int_k(k)?;
+        let folded = match op {
+            Bin::And => z & y, Bin::Or => z | y, Bin::Xor => z ^ y,
+            Bin::Add => z.wrapping_add(y), Bin::Mul => z.wrapping_mul(y),
+            Bin::Shl | Bin::LShr | Bin::AShr if z < u64::from(bits) && y < u64::from(bits) => {
+                let sum = z + y;
+                if sum >= u64::from(bits) {
+                    count15(0);
+                    if op != Bin::AShr { return Some(self.k(ty, bits, 0)); }
+                    u64::from(bits - 1)
+                } else { sum }
+            }
+            _ => return None,
+        };
+        let k = self.k(ty, bits, folded);
+        self.insts[i as usize].op = Op::Bin(op, v, k);
+        *changed = true;
+        count15(0);
+        None
+    }
+
+    // Integer-only strength reduction and absorption. Reuse existing SSA
+    // values or replace the instruction in place, preserving dominance.
+    fn strength(&mut self, i:u32, changed:&mut bool) -> Option<V> {
+        let ty = self.insts[i as usize].ty;
+        let bits = self.int_bits(ty)?;
+        let Op::Bin(op,a,b) = self.insts[i as usize].op else { return None; };
+        let count = || { STAGE16.fetch_add(1,std::sync::atomic::Ordering::Relaxed); };
+        if let Some((_,k)) = self.int_k(b) {
+            if k.is_power_of_two() && k > 1 && matches!(op,Bin::UDiv|Bin::URem|Bin::Mul) {
+                let (new,imm) = match op {
+                    Bin::UDiv => (Bin::LShr,u64::from(k.trailing_zeros())),
+                    Bin::URem => (Bin::And,k-1),
+                    _ => (Bin::Shl,u64::from(k.trailing_zeros())),
+                };
+                let v = self.k(ty,bits,imm);
+                self.insts[i as usize].op = Op::Bin(new,a,v);
+                *changed = true; count(); return None;
+            }
+        }
+        let inner = |v:V| match v { V::Inst(j) => match self.insts[j as usize].op {
+            Op::Bin(op,x,y) => Some((op,x,y)), _=>None,
+        }, _=>None };
+        let absorb = |outer:V, expr:V| -> Option<V> {
+            let (prior,x,y) = inner(expr)?;
+            match (op,prior) {
+                (Bin::And,Bin::Or)|(Bin::Or,Bin::And) if outer==x || outer==y => Some(outer),
+                (Bin::Xor,Bin::Xor) if outer==x => Some(y),
+                (Bin::Xor,Bin::Xor) if outer==y => Some(x),
+                (Bin::Add,Bin::Sub) if outer==y => Some(x),
+                _=>None,
+            }
+        };
+        let result = absorb(a,b).or_else(||absorb(b,a)).or_else(|| {
+            let (prior,x,y)=inner(a)?;
+            if op==Bin::Sub && prior==Bin::Add {
+                if b==x { return Some(y); }
+                if b==y { return Some(x); }
+            }
+            None
+        });
+        if result.is_some() { count(); }
+        result
+    }
+
     /// What kind of instruction `i` is for merging.
     fn class(&self, effects: &[Effect], i: u32) -> Effect {
         match &self.insts[i as usize].op {
@@ -724,7 +820,7 @@ impl Module {
         }
     }
 
-    fn key(&self, i: u32) -> Option<Key> {
+    fn key(&self, i: u32, canonical: bool) -> Option<Key> {
         let inst = &self.insts[i as usize];
         Some(match &inst.op {
             Op::Bin(op, a, b) => {
@@ -741,7 +837,21 @@ impl Module {
                 Key::Bin(*op as u8, a, b)
             }
             Op::Cast(op, v) => Key::Cast(*op as u8, inst.ty, *v),
-            Op::Cmp(p, a, b) => Key::Cmp(*p, *a, *b),
+            Op::Cmp(p, a, b) => {
+                // Comparisons with swapped operands are the same comparison
+                // after exchanging less/greater (including unordered floats).
+                if canonical && b < a {
+                    let p = match *p {
+                        0..=15 => (*p & 9) | ((*p & 2) << 1) | ((*p & 4) >> 1),
+                        pred::IUGT => pred::IULT, pred::IULT => pred::IUGT,
+                        pred::IUGE => pred::IULE, pred::IULE => pred::IUGE,
+                        pred::SGT => pred::SLT, pred::SLT => pred::SGT,
+                        pred::SGE => pred::SLE, pred::SLE => pred::SGE,
+                        _ => *p,
+                    };
+                    Key::Cmp(p, *b, *a)
+                } else { Key::Cmp(*p, *a, *b) }
+            }
             Op::Select(c, t, f) => Key::Select(*c, *t, *f),
             Op::Extract(a, n) => Key::Extract(*a, *n),
             // A size query stays where the lowering put it on an AMD host: AMD's D3D12 compiler
@@ -809,6 +919,13 @@ impl Module {
         let mut known: HashMap<Key, V> = HashMap::new();
         // The reads of the block being walked since its last store.
         let mut read: HashMap<Key, V> = HashMap::new();
+        // Separate from the ordinary per-block cache: a read is carried
+        // only through a unique unconditional edge, never a divergent edge,
+        // join, loop backedge, or a store/barrier. Wave/quad calls stay local.
+        let mut linear: HashMap<Key, V> = HashMap::new();
+        let mut carry: Option<(usize,usize)> = None;
+        let linear_on = passes & LINEAR_LOADS != 0 && passes & LOADS != 0;
+        let canonical = passes & INTEGER_CHAINS != 0;
         let mut facts = Facts::default();
         let (yes, no) = (self.bool(true), self.bool(false));
         enum Step {
@@ -849,6 +966,10 @@ impl Module {
                 None => v,
             };
             read.clear();
+            if !linear_on || !carry.is_some_and(|(p,to)| to == b && tree.preds[b].as_slice() == [p]) {
+                linear.clear();
+            }
+            let mut inherited = !linear.is_empty();
             // Two joins of the same values from the same blocks are one.
             if passes & REUSE != 0 && self.blocks[b].phis.len() > 1 {
                 let mut joins: HashMap<Vec<(usize, V)>, V> = HashMap::new();
@@ -902,12 +1023,21 @@ impl Module {
                     changed = true;
                     continue;
                 }
+                if canonical && let Some(v) = self.integer_chain(i, &mut changed) {
+                    repl[i as usize] = Some(v);
+                    changed = true;
+                    continue;
+                }
+                if passes & STRENGTH != 0 && let Some(v) = self.strength(i,&mut changed) {
+                    repl[i as usize] = Some(v); changed = true; continue;
+                }
                 let class = self.class(&effects, i);
                 if passes & REUSE != 0
                     && class == Effect::Pure
-                    && let Some(key) = self.key(i)
+                    && let Some(key) = self.key(i, canonical)
                 {
                     if let Some(&first) = known.get(&key) {
+                        if canonical && matches!(key, Key::Cmp(..)) { count15(1); }
                         repl[i as usize] = Some(first);
                         changed = true;
                         continue;
@@ -919,8 +1049,19 @@ impl Module {
                 // the whole block): the block's own earlier one.
                 if passes & LOADS != 0
                     && matches!(class, Effect::Reads | Effect::Lanes)
-                    && let Some(key) = self.key(i)
+                    && let Some(key) = self.key(i, canonical)
                 {
+                    if linear_on && class == Effect::Reads {
+                        if let Some(&first) = linear.get(&key) {
+                            repl[i as usize] = Some(first);
+                            changed = true;
+                            if inherited && !read.contains_key(&key) { count15(2); }
+                            read.insert(key, first);
+                            continue;
+                        }
+                        // Bounded compile-time memory, not a runtime shader cache.
+                        if linear.len() < 512 { linear.insert(key.clone(), V::Inst(i)); }
+                    }
                     if let Some(&first) = read.get(&key) {
                         repl[i as usize] = Some(first);
                         changed = true;
@@ -930,6 +1071,8 @@ impl Module {
                 }
                 if class == Effect::Writes {
                     read.clear();
+                    linear.clear();
+                    inherited = false;
                 }
                 kept.push(i);
             }
@@ -938,6 +1081,10 @@ impl Module {
                 let c = known_bit(&facts, resolve(&repl, c));
                 self.blocks[b].term = Some(Term::CondBr(c, t, f));
             }
+            carry = match self.blocks[b].term {
+                Some(Term::Br(to)) if to != b => Some((b,to)),
+                _ => None,
+            };
             steps.push(Step::Leave(added, learned));
             for &c in tree.children[b].iter().rev() {
                 steps.push(Step::Enter(c));
@@ -1258,6 +1405,79 @@ mod tests {
 
     fn body(m: &Module, b: usize) -> usize {
         m.blocks[b].body.len()
+    }
+
+    #[test]
+    fn stage15_linear_reads_never_cross_a_store() {
+        let Kit { mut m,b,reads,writes,.. } = kit();
+        let next = m.new_block();
+        let one = m.i32(1);
+        let first = m.call(b,reads,vec![one,one]);
+        m.terminate(b,Term::Br(next));
+        let same = m.call(next,reads,vec![one,one]);
+        m.call(next,writes,vec![same,one]);
+        let after = m.call(next,reads,vec![one,one]);
+        m.call(next,writes,vec![after,one]);
+        m.terminate(next,Term::Ret);
+        m.optimise(DEAD | LOADS | LINEAR_LOADS);
+        assert_eq!(stores(&m,next), [vec![first,one],vec![after,one]]);
+        m.write();
+    }
+
+    #[test]
+    fn stage15_swapped_comparisons_share_the_same_value() {
+        let Kit { mut m,b,reads,writes,.. } = kit();
+        let (one,two) = (m.i32(1),m.i32(2));
+        let x = m.call(b,reads,vec![one,one]);
+        let y = m.call(b,reads,vec![two,two]);
+        let a = m.cmp(b,pred::IULT,x,y);
+        let c = m.cmp(b,pred::IUGT,y,x);
+        let t = m.int(32);
+        let a = m.cast(b,Cast::ZExt,a,t);
+        let c = m.cast(b,Cast::ZExt,c,t);
+        m.call(b,writes,vec![a,c]);
+        m.terminate(b,Term::Ret);
+        m.optimise(DEAD | REUSE | INTEGER_CHAINS);
+        let args = stores(&m,b);
+        assert_eq!(args[0][0],args[0][1]);
+        m.write();
+    }
+
+    #[test]
+    fn stage15_integer_mask_and_shift_chains() {
+        let Kit { mut m,b,reads,writes,.. } = kit();
+        let (one, a, z, eight, twentyfour) = (m.i32(1),m.i32(0xffff),m.i32(0x0f0f),m.i32(8),m.i32(24));
+        let x = m.call(b,reads,vec![one,one]);
+        let masked = m.bin(b,Bin::And,x,a);
+        let masked = m.bin(b,Bin::And,masked,z);
+        let shifted = m.bin(b,Bin::LShr,x,eight);
+        let shifted = m.bin(b,Bin::LShr,shifted,twentyfour);
+        m.call(b,writes,vec![masked,shifted]);
+        m.terminate(b,Term::Ret);
+        m.optimise(DEAD | FOLD | INTEGER_CHAINS);
+        let args = stores(&m,b);
+        let V::Inst(i) = args[0][0] else { panic!() };
+        assert!(matches!(m.insts[i as usize].op, Op::Bin(Bin::And,v,k) if v==x && m.int_k(k)==Some((32,0x0f0f))));
+        assert_eq!(m.int_k(args[0][1]),Some((32,0)));
+        m.write();
+    }
+
+    #[test]
+    fn stage16_strength_integer_division_and_absorption() {
+        let Kit {mut m,b,reads,writes,..}=kit();
+        let one=m.i32(1); let eight=m.i32(8);
+        let x=m.call(b,reads,vec![one,one]);
+        let y=m.call(b,reads,vec![eight,eight]);
+        let d=m.bin(b,Bin::UDiv,x,eight);
+        let inner=m.bin(b,Bin::Or,x,y);
+        let a=m.bin(b,Bin::And,x,inner);
+        m.call(b,writes,vec![d,a]); m.terminate(b,Term::Ret);
+        m.optimise(DEAD|FOLD|STRENGTH);
+        let args=stores(&m,b);
+        let V::Inst(i)=args[0][0] else {panic!()};
+        assert!(matches!(m.insts[i as usize].op,Op::Bin(Bin::LShr,v,k) if v==x && m.int_k(k)==Some((32,3))));
+        assert_eq!(args[0][1],x);
+        m.write();
     }
 
     #[test]

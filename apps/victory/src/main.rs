@@ -113,7 +113,7 @@ enum Command {
     /// of the translator or the driver. Goes on where it was stopped.
     #[cfg(windows)]
     Warm {
-        /// Processes at once (default: two thirds of the logical cores).
+        /// Parallel jobs (default: two thirds of the logical cores).
         #[arg(long)]
         jobs: Option<usize>,
         /// At most this many pipelines.
@@ -125,6 +125,9 @@ enum Command {
         /// Only the pipelines earlier runs drew with.
         #[arg(long)]
         used: bool,
+        /// Store known pipelines in the runtime's native library with one process.
+        #[arg(long, conflicts_with_all = ["again", "these"])]
+        store: bool,
         /// (What the processes it starts are given.)
         #[arg(long, hide = true)]
         these: Option<String>,
@@ -243,7 +246,7 @@ fn main() -> Result<()> {
         }
         Command::Shaders { paths, jobs } => translate::precompile(paths, jobs),
         #[cfg(windows)]
-        Command::Warm { jobs, limit, again, used, these } => warm::run(jobs, limit, again, used, these),
+        Command::Warm { jobs, limit, again, used, these, store } => warm::run(jobs, limit, again, used, these, store),
         Command::Run {
             exe,
             unimplemented,

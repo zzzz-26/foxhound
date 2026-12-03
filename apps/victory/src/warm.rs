@@ -26,13 +26,16 @@ fn folder() -> Result<PathBuf> {
     Ok(cfg.cache_subdir("shaders")?.with_file_name("pipelines"))
 }
 
-pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, these: Option<String>) -> Result<()> {
+pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, these: Option<String>, store: bool) -> Result<()> {
     let dir = folder()?;
     if let Some(these) = these {
         return make(&dir, &these);
     }
     let began = Instant::now();
     victory_hle::known_pipelines::use_translations(dir.with_file_name("shaders"));
+    if store {
+        return store_pipelines(&dir, jobs, limit, used, began);
+    }
     let fingerprint = known::fingerprint();
     let done_file = dir.join("warm-done.txt");
     let bad_file = dir.join("warm-bad.txt");
@@ -123,6 +126,34 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
         at(0.99),
         times.last().copied().unwrap_or(0.0),
         times.iter().sum::<f64>() / 1e3
+    );
+    Ok(())
+}
+
+fn store_pipelines(dir: &Path, jobs: Option<usize>, limit: Option<usize>, used: bool, began: Instant) -> Result<()> {
+    let keys = known::keys(dir);
+    let early = std::fs::read_to_string(dir.join("early-pipelines.txt")).unwrap_or_default();
+    let early: HashSet<&str> = early.lines().collect();
+    let bad = std::fs::read_to_string(dir.join("warm-bad.txt")).unwrap_or_default();
+    let bad: HashSet<&str> = bad.lines().filter_map(|line| line.split_whitespace().next()).collect();
+    // The driver-cache manifest does not prove the native library has an
+    // entry. Probe the actual library on every explicit store run.
+    let mut selected: Vec<_> = (0..keys.len())
+        .filter(|&n| !bad.contains(keys[n].as_str()) && (!used || early.contains(keys[n].as_str())))
+        .collect();
+    selected.sort_unstable_by_key(|&n| (!early.contains(keys[n].as_str()), &keys[n]));
+    selected.truncate(limit.unwrap_or(usize::MAX));
+    let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
+    let jobs = jobs.unwrap_or(cores * 2 / 3).max(1);
+    println!("{} pipelines known; {} to check in the host pipeline library, {jobs} workers", keys.len(), selected.len());
+    let stats = known::warm_library(dir, &selected, jobs, |done| {
+        if done.is_multiple_of(100) || done == selected.len() {
+            println!("{done} of {}, {:.0} s", selected.len(), began.elapsed().as_secs_f64());
+        }
+    })?;
+    println!(
+        "host library: {} loaded, {} native creates, {} refused loads, {} sampler bypasses, {} pipelines unavailable, {} bytes saved in {:.1} s",
+        stats.loaded, stats.created, stats.refused, stats.sampler_bypass, stats.failed, stats.bytes, began.elapsed().as_secs_f64()
     );
     Ok(())
 }

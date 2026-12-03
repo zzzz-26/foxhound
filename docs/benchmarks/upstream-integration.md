@@ -52,3 +52,91 @@ process-shutdown drain and Windows benchmarks are still pending.
 The single-probe and storage-reuse experiments (21B) are deferred until 21A
 has a meaningful Windows comparison. No sampler or GPU hazard changes are
 included in this pass.
+
+### Stage 21 Windows validation — December 3, 2026
+
+The local base is `20beea9` on `main`, after the full fork merge at
+`ae2b640`. The A0 log `foxhound-20261203-045801.log` has all six matrix
+switches at zero and records launcher 0.8.2.0. Its SHA-256 is
+`4785418782df7a7d63c21b1cb53cd2abcdc677a9f6e1b974e5bd01645ce298b2`.
+The `build unknown` line identifies the game executable. The A0 runtime
+hash is unavailable. The launcher now records the runtime executable's
+SHA-256 and path before starting it. A0 remains a historical reference.
+
+The A0 host meter has 44 windows with at least 4,000 draws/frame.
+The medians are 14.75 FPS, 67.65 ms/frame, and 8,708 draws/frame.
+These are reported windows and will be kept separate from the matched trials.
+
+Five runs of the paired CPU benchmarks on Windows x64 used a Ryzen 7
+7800X3D and Rust 1.98.1. Each case alternated the order within paired trials.
+Results are in `target/stage21-cpu/{raw.csv,summary.csv,run-01.log,...,run-05.log}`
+in the original validation checkout at `D:\Games\foxhound-fork\target\stage21`.
+The CSVs contain 2,100 paired samples, absolute times, and per-case results.
+
+| Candidate | Windows CPU result | Decision |
+| --- | --- | --- |
+| Flat table | 12 of 12 consistent wins, median 2.60× across cases. At 32 requests and four source patterns, 35.36 → 20.08 ns/request. | Keep opt-in for gameplay A/B. Defer single-probe and storage reuse until after that comparison. |
+| Stale page merge | 38 consistent wins, 16 mixed, zero consistent regressions across 54 cases. The median across cases is 1.96×. | Keep opt-in with the sparse cutoff. Leave the early-exit and `Memory::bring()` paths intact. |
+| Sharded diagnostics | Six of eight consistent wins, two mixed. At eight uniform writers, 7.79 → 0.34 wall ns/event. At one writer the results were near parity. | Compare with the original diagnostics enabled. Shutdown totals can omit the unreported tail. |
+
+Here a consistent win means a speedup above 1.05× in all five run medians.
+The CPU tests cover exact indirect bytes and error priority, clipped stale
+ranges against a reference, and concurrent drain conservation with 68
+writers and only 64 slots. Four dynamic slot tests passed. The 34 card-step
+tests passed after correcting stale merge-era test call sites and documenting
+the fork's conservative refusal of a CPU fill touching an in-flight copy
+destination. Default and diagnostics builds passed. The wave64 suite
+passed 19 reference tests, and the journal and write-range filters passed
+one and four tests, respectively. To repeat the Stage 21
+CPU runs use these commands from the checkout.
+
+```powershell
+cargo test --release --locked --offline -p victory-gpu --lib stage21_ -- --test-threads=1
+cargo test --release --locked --offline -p victory-gpu --lib stage21_ -- --ignored --test-threads=1 --nocapture
+cargo check --locked --offline -p victory
+cargo check --locked --offline -p victory --features diagnostics
+```
+
+The A0 descriptor request was 1,245,184 against the D3D12 cap of 1,000,000.
+Out-of-cap views use a null slot. The separate dynamic pool logged cumulative
+failures at 1, 2, 4, and 8 in a 393,216-slot pool. The new rate-limited failure
+line records occupancy, total free slots, fragmentation, and outstanding
+submissions. Keep the existing capacity and fence-based retirement for the
+matched runs. A0 also records two wave64 translation refusals on the 32-lane
+RTX 4070 for `6b82bc7d22016cb5` and `6871d6e4b3ac9a10`. Verify these in
+current logs before attempting a lowering change.
+
+The hash census counts logical jobs by shadow backing. The 174 MiB backing
+is the first workload to time in a separate profiling run. A0 counted
+348.82 logical MiB/frame for that backing and 425.50 across all backings.
+Collect compare/store GPU phase data against the verified baseline before
+changing coherence checks. The relay advances compare/store in flight order.
+Two ranges can share a 64 KiB piece and the first can set the only dirty
+flag, so any reuse must preserve the union of flags and each flight's hash
+state. The A0 pipeline counters recorded 1,900 sampler
+bypasses, 1,838 loads, and zero library refusals. The save path exits before
+touching the file when no entries were added. In a separate RTX 4070 LUT
+probe, the fresh and same-order pipeline reloads returned linear filtering.
+Loading the same library in a process that made ten other sampler roots
+first returned nearest filtering. The probe logs and isolated library are
+in the CPU results directory. Keep the sampler workaround.
+
+Use `scripts/bench/stage21-matrix.ps1` to generate full Further switches
+profiles, archive A0, and validate each new trial against the package and
+A-01. The runner accepted synthetic A/B header fixtures and rejected the
+historical runtime, a wrong variant, an extra switch, and a duplicate trial.
+The real session is `D:\Games\foxhound\target\stage21-matrix`. Its manifest
+records launcher 0.8.3.3, runtime SHA-256
+`5cb0ff6994a65fc61c6469953599def353d6b16bca0f418394098e6e8840bfb1`,
+and the local checkout and patch. The package built with
+`scripts/build-launcher.ps1 -Package` in the validation checkout. Its
+program files were verified against the copies at
+`D:\Games\foxhound\target\stage21-package`, and the edited program
+sources match the copies on local `main`.
+
+Keep the same save, route, cache state, warm-up, and observation time.
+Record at least three paired repeats for A/B, A/C, and E/F, alternating the
+order. G measures diagnostics collection cost. D follows the individual
+throughput and visual checks. Record dropped work and visual observations
+alongside the logs. A driver must complete the matched route and check the
+rendered output. Candidate adoption awaits those runs.

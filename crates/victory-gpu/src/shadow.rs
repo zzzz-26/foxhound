@@ -7610,7 +7610,7 @@ mod write_combined_tests {
 #[cfg(test)]
 mod window_tests {
     use super::{
-        WINDOW, cover, default_card_limits_mb, grid, holder, longest_tail, resolve_card_limits,
+        WINDOW, cover, default_card_limits_mb, demand_window, grid, holder, longest_tail, resolve_card_limits,
         tail_of, window_of,
     };
 

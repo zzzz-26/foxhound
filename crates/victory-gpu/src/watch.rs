@@ -7265,6 +7265,10 @@ mod ask_holds {
     fn journal_any_written_after_matches_written_in() {
         let _one = crate::watch::test_books::one_at_a_time();
         let mut j = super::Journal {
+            latest_write: 0,
+            version: 0,
+            versions: Default::default(),
+            epochs: Default::default(),
             written: Default::default(),
             written_fast: Default::default(),
             parts: Default::default(),

@@ -117,6 +117,10 @@ enum Command {
         /// Worker threads (default: every logical core).
         #[arg(long)]
         jobs: Option<usize>,
+        /// Skip a completed prepass when the translation key and input inventory match.
+        /// Without this switch, always check all the shader containers.
+        #[arg(long)]
+        if_needed: bool,
     },
     /// Make the host pipelines of every pipeline the title ever created
     /// (runs with `VICTORY_PIPELINE_BOOK=1` write them down), so that the
@@ -286,7 +290,7 @@ fn main() -> Result<()> {
             }
             translate::run(paths, validate, pipelines, list, jobs)
         }
-        Command::Shaders { paths, jobs } => translate::precompile(paths, jobs),
+        Command::Shaders { paths, jobs, if_needed } => translate::precompile(paths, jobs, if_needed),
         #[cfg(windows)]
         Command::Warm { jobs, limit, again, used, these, threads, store } => {
             warm::run(jobs, limit, again, used, these, threads, store)

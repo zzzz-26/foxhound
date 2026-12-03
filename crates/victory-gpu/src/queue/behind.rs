@@ -555,6 +555,7 @@ impl Work for Job {
     }
 
     fn take_along(&mut self, next: Job) -> Result<bool, Job> {
+        use crate::host::{HashJoinEvent as Event, note_hash_join};
         let (most, most_lists) = crate::host::joins();
         if most < 2 {
             return Err(next);
@@ -572,6 +573,7 @@ impl Work for Job {
                 let met = wait.met();
                 let ahead = !met && crate::host::late_met_known(wait) == Some(true);
                 if !met && !ahead && !hosts().any(|list| crate::host::will_meet(list, wait)) {
+                    note_hash_join(Event::ValueWait);
                     return Err(next);
                 }
                 // Met by a flight in the air: on a queue of its own the
@@ -582,24 +584,58 @@ impl Work for Job {
             }
             &Job::Wait(fence, value) => {
                 if crate::fence::completed(fence as This) < value && !signals.iter().any(|&(f, v)| f == fence && v >= value) {
+                    note_hash_join(Event::FenceWait);
                     return Err(next);
                 }
             }
             Job::Signal(..) => {}
             Job::Run(_, more, order) => {
                 let runs: Vec<&crate::host::HostList> = order.iter().map(|&i| more[i].host()).collect();
-                if count >= most || lists.1.len() + runs.len() > most_lists {return Err(next);}
+                let total_lists = lists.1.len() + runs.len();
+                let limit = if count >= most { Some(Event::PartLimit) }
+                    else if total_lists > most_lists { Some(Event::ListLimit) }
+                    else { None };
+                // Only the scheduling cap may be raised: all existing
+                // dependency, queue, value-wait and fence rules still apply.
+                // Never look ahead or wait for more jobs to arrive.
+                if let Some(reason) = limit {
+                    if !crate::host::hot_hash_join() || count >= 32 || total_lists > 128 {
+                        note_hash_join(reason);
+                        return Err(next);
+                    }
+                }
                 if crate::host::incremental_hash_join() {
-                    let mut ranges=if let Some(cached)=cached {
+                    // Borrow an existing union for the decision. Do not clone
+                    // it on a rejected candidate (especially a hazard).
+                    let mut fresh = None;
+                    let ranges: &Vec<(usize, usize)> = if let Some(cached) = cached {
                         crate::host::note_join_reused();
-                        cached.clone()
-                    } else {crate::host::join_write_ranges(hosts())};
-                    if !crate::host::joinable_ranges(&ranges,&runs) {return Err(next);}
-                    crate::host::extend_join_writes(&mut ranges,&runs);
-                    updated=Some(ranges);
-                } else if !crate::host::joinable(hosts(),&runs) {return Err(next);}
+                        cached
+                    } else {
+                        fresh.insert(crate::host::join_write_ranges(hosts()))
+                    };
+                    if let Some(reason) = limit {
+                        if !crate::host::hot_hash_join_overlap(ranges, &runs) {
+                            note_hash_join(reason);
+                            note_hash_join(Event::HotNoOverlap);
+                            return Err(next);
+                        }
+                    }
+                    if !crate::host::joinable_ranges(ranges, &runs) { return Err(next); }
+                    let mut ranges = match fresh {
+                        Some(ranges) => ranges,
+                        None => cached.expect("cached join union").clone(),
+                    };
+                    crate::host::extend_join_writes(&mut ranges, &runs);
+                    updated = Some(ranges);
+                } else if !crate::host::joinable(hosts(), &runs) { return Err(next); }
+                note_hash_join(Event::Accepted);
+                if limit.is_some() { note_hash_join(Event::HotAccepted); }
             }
-            Job::Joined(..) | Job::Present(..) | Job::Lists(..) => return Err(next),
+            Job::Joined(..) | Job::Present(..) | Job::Lists(..) => {
+                note_hash_join(Event::Boundary);
+                return Err(next);
+            }
         }
         let taken = std::mem::replace(self, Job::Wait(0, 0));
         let (queue, mut lists, mut order, mut parts, mut signals, cached) = match taken {

@@ -200,6 +200,16 @@ pub fn keys(dir: &Path) -> Vec<String> {
     all
 }
 
+/// The same translation key as the shader cache, after opening the host and
+/// probing its limits. This is a preparation hint, not a different cache key.
+pub fn shader_preparation_key() -> Option<[u8; 32]> {
+    crate::host::host()?;
+    if !crate::shader_cache::open() {
+        return None;
+    }
+    Some(crate::shader_cache::translation())
+}
+
 /// What a driver's cached pipelines depend on besides the title's: the
 /// translator with its settings, the driver, and the program that made them.
 /// The driver keeps its cache per program path, so pipelines `victory warm`
@@ -274,17 +284,26 @@ pub fn use_translations(dir: PathBuf) {
 /// lets each go again: the driver's cache on disk keeps them. `each` is told
 /// the number before, and what came of it after: milliseconds and whether
 /// there is one.
-pub fn make(dir: &Path, which: &[usize], mut each: impl FnMut(usize, Option<(f64, bool)>)) {
+pub fn make(dir: &Path, which: &[usize], threads: usize, each: impl Fn(usize, Option<(f64, bool)>) + Sync) {
+    // A warm child formerly read and indexed both complete books for every
+    // worker. Share the immutable index, as warm_library already does.
     let Ok(recipes) = Recipes::open(dir, which) else { return };
-    for n in which {
-        if !recipes.entries.contains_key(n) {
-            continue;
+    let threads = threads.clamp(1, which.len().max(1));
+    std::thread::scope(|scope| {
+        for t in 0..threads {
+            let recipes = &recipes;
+            let each = &each;
+            scope.spawn(move || {
+                for &n in which.iter().skip(t).step_by(threads) {
+                    if !recipes.entries.contains_key(&n) { continue; }
+                    each(n, None);
+                    let began = std::time::Instant::now();
+                    let made = recipes.make(n);
+                    each(n, Some((began.elapsed().as_secs_f64() * 1e3, made)));
+                }
+            });
         }
-        each(*n, None);
-        let began = std::time::Instant::now();
-        let made = recipes.make(*n);
-        each(*n, Some((began.elapsed().as_secs_f64() * 1e3, made)));
-    }
+    });
 }
 
 struct Recipes {

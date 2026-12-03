@@ -867,8 +867,14 @@ static const uint BUDGET = 1u << 27;
 static const uint GROUPS = 1u << 20;
 groupshared uint costs[64];
 groupshared uint fits[64];
+#ifdef BATCH_GPU_FAST
+// Each lane publishes its mesh diagnostic once. Lane zero folds these
+// into the existing budget-fit scan instead of contending on shared atomics.
+groupshared uint mesh_asked[64];
+#else
 groupshared uint largest_asked;
 groupshared uint all_asked;
+#endif
 uint load(uint source, uint at) {
     if (source == 0) return src0.Load(at);
     if (source == 1) return src1.Load(at);
@@ -877,8 +883,20 @@ uint load(uint source, uint at) {
 }
 [RootSignature(RS)]
 [numthreads(64, 1, 1)]
-void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
+void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex
+#ifdef BATCH_GPU_FAST
+    , uint3 group : SV_GroupID
+#endif
+) {
     uint count = jobs.Load(0);
+#ifdef BATCH_GPU_FAST
+    // The completed upload table is immutable for this execution. This
+    // predicate is uniform across the entire group, including the lanes
+    // that would otherwise participate in both group barriers.
+    if (group.x * 64u >= count) return;
+    uint largest_asked = 0;
+    uint all_asked = 0;
+#endif
     bool active = id.x < count;
     uint4 job = uint4(0, 0, 0, 0);
     uint record[5] = {0, 0, 0, 0, 0};
@@ -886,10 +904,12 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     uint asked = 0;
     uint kind = 0;
     uint words = 0;
+#ifndef BATCH_GPU_FAST
     if (gi == 0) {
         largest_asked = 0;
         all_asked = 0;
     }
+#endif
     // As the clamp of one execution (`super::SOURCE`) bounds them.
     if (active) {
         job = jobs.Load4(16 + id.x * 16);
@@ -944,12 +964,17 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         cost *= job.x >> 16;
     }
     costs[gi] = cost;
+#ifdef BATCH_GPU_FAST
+    mesh_asked[gi] = (active && kind > 2) ? asked : 0u;
+#endif
     GroupMemoryBarrierWithGroupSync();
+#ifndef BATCH_GPU_FAST
     if (active && kind > 2) {
         uint was;
         InterlockedMax(largest_asked, asked, was);
         InterlockedAdd(all_asked, min(asked, 1u << 24), was);
     }
+#endif
     uint first = id.x - gi;
     uint n = count > first ? min(64u, count - first) : 0u;
     if (gi == 0 && n > 0) {
@@ -974,6 +999,11 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         uint refused = 0;
         uint biggest = 0;
         for (uint k = 0; k < n; k++) {
+#ifdef BATCH_GPU_FAST
+            uint mesh = mesh_asked[k];
+            largest_asked = max(largest_asked, mesh);
+            all_asked += min(mesh, 1u << 24);
+#endif
             uint c = costs[k];
             uint fit = 1;
             if (c > 0) {
@@ -1085,6 +1115,12 @@ pub(crate) fn indirect_clamp_source(source: &str, widest: u32, rest: u32, one_di
     format!("#define WIDEST {widest}u\n#define REST {rest}\n#define ONE_DIM {one_dim}\n{source}")
 }
 
+/// The experimental batched clamp, with the same job layout and budget rules.
+#[allow(dead_code)]
+pub(crate) fn indirect_batch_fast_source() -> String {
+    format!("#define BATCH_GPU_FAST 1\n{INDIRECT_BATCH_CLAMP}")
+}
+
 /// The values [`indirect_clamp_source`] can be given: 65,535 groups, or 2^20 on AMD cards.
 #[allow(dead_code)]
 pub(crate) const INDIRECT_WIDEST: [u32; 2] = [65_535, 1 << 20];
@@ -1110,7 +1146,8 @@ pub(crate) fn forms() -> Vec<(String, &'static str, &'static str)> {
     for (part, entry) in AMBIENT_PASSES {
         out.push((ambient_source(part), entry, "cs_5_1"));
     }
-    for source in [INDIRECT_CLAMP, INDIRECT_BATCH_CLAMP] {
+    let fast_batch = indirect_batch_fast_source();
+    for source in [INDIRECT_CLAMP, INDIRECT_BATCH_CLAMP, fast_batch.as_str()] {
         for widest in INDIRECT_WIDEST {
             for rest in 0..2 {
                 for one_dim in 0..2 {

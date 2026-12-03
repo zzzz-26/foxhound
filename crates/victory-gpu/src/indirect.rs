@@ -362,7 +362,7 @@ fn batch_clamp() -> Option<&'static Clamp> {
     static CLAMP: std::sync::OnceLock<Option<Clamp>> = std::sync::OnceLock::new();
     CLAMP
         .get_or_init(|| {
-            let made = host().ok_or_else(windows::core::Error::empty).and_then(|h| make_from(&h.device, batch::SOURCE));
+            let made = host().ok_or_else(windows::core::Error::empty).and_then(|h| make_batch_for(&h.device));
             match made {
                 Ok(c) => Some(c),
                 Err(e) => {
@@ -372,6 +372,28 @@ fn batch_clamp() -> Option<&'static Clamp> {
             }
         })
         .as_ref()
+}
+
+/// Opt-in; leave the original shader available for matched A/B runs. A
+/// failed experimental PSO must not disable the existing batch mechanism.
+fn make_batch_for(device: &ID3D12Device) -> windows::core::Result<Clamp> {
+    if crate::switch::on("VICTORY_INDIRECT_BATCH_GPU_FAST") {
+        let source = crate::shader_sources::indirect_batch_fast_source();
+        match make_from(device, &source) {
+            Ok(clamp) => {
+                tracing::info!("stage22 indirect batch GPU fast shader active");
+                return Ok(clamp);
+            }
+            Err(e) => tracing::warn!(error = %e, "stage22 indirect batch GPU fast shader refused; using original"),
+        }
+    }
+    make_from(device, batch::SOURCE)
+}
+
+/// Profile compatibility clamp commands separately from title dispatches.
+fn clamp_timing() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_INDIRECT_CLAMP_TIMING"))
 }
 
 /// Opens a batch in `list` ([`batch`]): a pass that clamps the records of
@@ -408,7 +430,14 @@ pub(crate) fn open_batch(
     }
     #[cfg(feature = "diagnostics")]
     crate::copystat::add(crate::copystat::C::IndirectBounded, 1);
-    batch::record(c, &list.list, (&dst, before), budget, sources, jobs);
+    let record = || batch::record(c, &list.list, (&dst, before), budget, sources, jobs);
+    if clamp_timing() {
+        // Uses the existing fence-retired profiler. Includes the surrounding
+        // barriers, not just execution of the compatibility shader.
+        list.time_pipeline("clamp_batch", "compat_indirect_batch", record);
+    } else {
+        record();
+    }
     // SAFETY: the list's own upload memory of that many bytes, 256-byte
     // aligned, until it is reset.
     Some((unsafe { batch::Table::new(at, base, ids) }, dst))
@@ -418,7 +447,7 @@ pub(crate) fn open_batch(
 /// replayer.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn batch_for(device: &ID3D12Device) -> windows::core::Result<(ID3D12RootSignature, ID3D12PipelineState)> {
-    make_from(device, batch::SOURCE).map(|c| (c.root, c.pso))
+    make_batch_for(device).map(|c| (c.root, c.pso))
 }
 
 fn uav_barrier() -> D3D12_RESOURCE_BARRIER {
@@ -3264,6 +3293,77 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
             }
         }
         assert!(x_only_checked, "X-only mesh case must be exercised");
+    }
+
+    /// Compare the two real shaders at empty/partial/full group boundaries,
+    /// including all five budget words and each active record. Multi-group
+    /// cases fit in the budget, so group scheduling cannot change the result.
+    #[test]
+    fn warp_stage22_batch_gpu_fast_matches_original() {
+        let mut warp = WarpHarness::new().expect("WARP D3D12 harness required");
+        let fast = crate::shader_sources::indirect_batch_fast_source();
+        let passes = [
+            make_from(&warp.device, batch::SOURCE).expect("original batch shader"),
+            make_from(&warp.device, &fast).expect("fast batch shader"),
+        ];
+        let sources: Vec<_> = (0..4).map(|_| warp.shared_buffer(8192)).collect();
+        let source_gpu = std::array::from_fn(|i| sources[i].2);
+        let (_budget, budget_ptr, budget_gpu) = warp.shared_buffer(256);
+        let (_table, table_ptr, table_gpu) = warp.shared_buffer(batch::TABLE);
+        let (back, back_ptr, _) = warp.shared_buffer(8192);
+        let dst = warp.default_uav(8192);
+        // The source includes zero, valid, and oversized mesh dimensions,
+        // and distinct draw/indexed trailing words. All normal cases fit.
+        for (count, exhaust) in [(0, false), (1, false), (31, false), (32, false),
+            (63, false), (64, false), (65, false), (127, false), (128, false),
+            (129, false), (191, false), (192, false), (193, false), (255, false),
+            (256, false), (64, true)] {
+            let mut records = Vec::new();
+            for i in 0..count as u32 {
+                let kind = if exhaust { 0 } else { [0, 1, 2, 10][(i % 4) as usize] };
+                let source = ((i / 4) % 4) as usize;
+                let words = if exhaust {
+                    [1u32 << 22, 16, i, 0, 0]
+                } else if kind == 10 {
+                    [if i % 7 == 0 { 65536 } else { i % 31 }, i % 2, 1, i, 77]
+                } else {
+                    [i % 17, 2, 1, i, 77]
+                };
+                for (w, word) in words.into_iter().enumerate() {
+                    // SAFETY: each 32-byte slot is in a live, idle mapping.
+                    unsafe { sources[source].1.cast::<u32>().add(i as usize * 8 + w).write_volatile(word) };
+                }
+                records.push((kind, source, i));
+            }
+            let mut outputs = Vec::new();
+            for pass in &passes {
+                unsafe { std::ptr::write_bytes(budget_ptr, 0, 256) };
+                batch::record(pass, &warp.list, (&dst, D3D12_RESOURCE_STATE_COMMON), budget_gpu, source_gpu, table_gpu);
+                // Like production, fill jobs after recording and before execution.
+                let mut table = unsafe { batch::Table::new(table_ptr, 0, [1, 2, 3, 4]) };
+                for &(kind, source, i) in &records {
+                    for _ in 0..if exhaust { 1 } else { 1 + i % 3 } {
+                        assert_eq!(table.place(source as u64 + 1, u64::from(i) * 32, kind), Some(u64::from(i) * u64::from(batch::SLOT)));
+                    }
+                }
+                unsafe {
+                    warp.list.ResourceBarrier(&[transition(&dst, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                    if count != 0 {
+                        warp.list.CopyBufferRegion(&back, 0, &dst, 0, u64::from(count as u32) * u64::from(batch::SLOT));
+                    }
+                    warp.list.ResourceBarrier(&[transition(&dst, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON)]);
+                }
+                warp.submit_and_wait();
+                let budget: Vec<_> = (0..5).map(|i| unsafe { budget_ptr.cast::<u32>().add(i).read_volatile() }).collect();
+                let words: Vec<_> = records.iter().flat_map(|&(kind, _, i)| {
+                    (0..batch::words(kind).unwrap() as usize).map(move |w| unsafe {
+                        back_ptr.cast::<u32>().add(i as usize * 8 + w).read_volatile()
+                    })
+                }).collect();
+                outputs.push((budget, words));
+            }
+            assert_eq!(outputs[0], outputs[1], "count={count}, exhaust={exhaust}");
+        }
     }
 
     /// Records past the list's budget come out empty, and one read by many

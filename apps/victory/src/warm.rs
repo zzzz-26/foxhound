@@ -313,24 +313,15 @@ fn make(dir: &Path, these: &str, threads: usize) -> Result<()> {
     let cfg = victory_core::Config::load()?;
     victory_hle::known_pipelines::use_translations(cfg.cache_subdir("shaders")?);
     let out = Mutex::new(std::io::stdout());
-    let threads = threads.clamp(1, these.len().max(1));
-    std::thread::scope(|s| {
-        for t in 0..threads {
-            let mine: Vec<usize> = these.iter().skip(t).step_by(threads).copied().collect();
-            let out = &out;
-            s.spawn(move || {
-                known::make(dir, &mine, |n, came| {
-                    let mut out = lock(out);
-                    let told = match came {
-                        None => writeln!(out, "at {n}"),
-                        Some((ms, there)) => writeln!(out, "made {n} {ms:.2} {}", u8::from(there)),
-                    };
-                    if told.and_then(|()| out.flush()).is_err() {
-                        // Whoever asked is gone.
-                        std::process::exit(1);
-                    }
-                });
-            });
+    known::make(dir, &these, threads, |n, came| {
+        let mut out = lock(&out);
+        let told = match came {
+            None => writeln!(out, "at {n}"),
+            Some((ms, there)) => writeln!(out, "made {n} {ms:.2} {}", u8::from(there)),
+        };
+        if told.and_then(|()| out.flush()).is_err() {
+            // Whoever asked is gone.
+            std::process::exit(1);
         }
     });
     // Without what a run's end does (nothing to save, the host's threads).

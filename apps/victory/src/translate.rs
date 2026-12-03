@@ -416,29 +416,85 @@ fn may_hold_shaders(path: &std::path::Path) -> bool {
     }
 }
 
+/// A metadata inventory of the same files the prepass visits. It is a hint
+/// for avoiding repeated scans, not proof of file content or shader validity.
+/// Any failed traversal/metadata read prevents a preparation hit.
+#[cfg(any(windows, test))]
+fn preparation_inventory(paths: &[PathBuf], translation: &[u8; 32]) -> Option<String> {
+    let mut files = Vec::new();
+    for root in paths {
+        for entry in walkdir::WalkDir::new(root) {
+            let entry = entry.ok()?;
+            if !entry.file_type().is_file() || !may_hold_shaders(entry.path()) {
+                continue;
+            }
+            let meta = entry.metadata().ok()?;
+            if meta.len() > MAX_FILE {
+                continue;
+            }
+            let modified = meta.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?;
+            files.push((entry.into_path(), meta.len(), modified));
+        }
+    }
+    if files.is_empty() { return None; }
+    files.sort();
+    let mut hash = blake3::Hasher::new();
+    hash.update(b"shader-prepass-v1");
+    hash.update(translation);
+    for (path, len, modified) in files {
+        let name = path.as_os_str().as_encoded_bytes();
+        hash.update(&(name.len() as u64).to_le_bytes());
+        hash.update(name);
+        hash.update(&len.to_le_bytes());
+        hash.update(&modified.as_secs().to_le_bytes());
+        hash.update(&modified.subsec_nanos().to_le_bytes());
+    }
+    Some(hash.finalize().to_hex().to_string())
+}
+
 /// Every shader found into the cache runs translate from.
-pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
+pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>, if_needed: bool) -> Result<()> {
     let cfg = victory_core::Config::load()?;
-    victory_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
+    let cache = cfg.cache_subdir("shaders")?;
+    victory_hle::modules::d3d12x::use_shader_cache(cache.clone());
     let paths = crate::default_paths(paths)?;
     // The same title profile as the run: what it says of shaders decides
     // their translations, and so the shader cache's key.
     crate::title_profile::load_configured(&paths);
-    let threads =
-        jobs.unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()));
+    #[cfg(windows)]
+    let marker = (|| {
+        let translation = victory_hle::known_pipelines::shader_preparation_key()?;
+        let key = preparation_inventory(&paths, &translation)?;
+        let path = cache.join(victory_hle::modules::d3d12x::translator_stamp())
+            .join(format!("prepared-{key}.txt"));
+        Some((path, key, translation))
+    })();
+    #[cfg(not(windows))]
+    let _ = if_needed;
+    #[cfg(windows)]
+    if if_needed
+        && let Some((path, key, _)) = &marker
+        && std::fs::read_to_string(path).is_ok_and(|text| text == *key)
+    {
+        println!("shader prepass already completed ({key}); using cached translations");
+        return Ok(());
+    }
+    let threads = jobs.unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get())).max(1);
     let started = std::time::Instant::now();
     let seen = Mutex::new(HashSet::new());
     let done = AtomicUsize::new(0);
     let failed = Mutex::new(BTreeMap::<String, (usize, String)>::new());
+    let mut read_failed = false;
     for root in &paths {
-        for entry in walkdir::WalkDir::new(root).into_iter().filter_map(Result::ok) {
-            if !entry.file_type().is_file()
-                || !may_hold_shaders(entry.path())
-                || entry.metadata().map_or(0, |m| m.len()) > MAX_FILE
-            {
+        for entry in walkdir::WalkDir::new(root) {
+            let Ok(entry) = entry else { read_failed = true; continue };
+            if !entry.file_type().is_file() || !may_hold_shaders(entry.path()) {
                 continue;
             }
+            let Ok(meta) = entry.metadata() else { read_failed = true; continue };
+            if meta.len() > MAX_FILE { continue; }
             let Ok(data) = std::fs::read(entry.path()) else {
+                read_failed = true;
                 continue;
             };
             let jobs = sources(&data);
@@ -480,6 +536,20 @@ pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
     for (why, (n, hash)) in failed {
         println!("  {n:>5}  {why}  (e.g. {hash})");
     }
+    #[cfg(windows)]
+    if !read_failed && done.load(Ordering::Relaxed) > 0
+        && let Some((path, key, translation)) = marker
+        && preparation_inventory(&paths, &translation).as_deref() == Some(key.as_str())
+    {
+        // A partial write cannot match the key. Clearing the translator's
+        // folder removes the hint too; individual missing entries are still
+        // translated on demand by the unchanged shader cache.
+        if let Err(e) = std::fs::write(path, key) {
+            eprintln!("shader preparation marker not saved: {e}");
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = read_failed;
     Ok(())
 }
 
@@ -983,6 +1053,23 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn shader_preparation_tracks_translation_and_input_metadata() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = vec![dir.path().to_owned()];
+        let file = dir.path().join("shader.bin");
+        std::fs::write(&file, [1]).unwrap();
+        let first = super::preparation_inventory(&paths, &[1; 32]).unwrap();
+        assert_eq!(super::preparation_inventory(&paths, &[1; 32]).unwrap(), first);
+        assert_ne!(super::preparation_inventory(&paths, &[2; 32]).unwrap(), first);
+        std::fs::write(dir.path().join("ignored.png"), [3]).unwrap();
+        assert_eq!(super::preparation_inventory(&paths, &[1; 32]).unwrap(), first);
+        std::fs::write(&file, [1, 2]).unwrap();
+        assert_ne!(super::preparation_inventory(&paths, &[1; 32]).unwrap(), first);
+        std::fs::remove_file(file).unwrap();
+        assert!(super::preparation_inventory(&paths, &[1; 32]).is_none());
+    }
+
     /// Shader dumps are game-derived, so a dump directory in the repo is refused.
     #[test]
     fn emit_dump_inside_repo_is_refused() {

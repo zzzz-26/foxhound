@@ -5919,6 +5919,69 @@ fn hash_join_on() -> bool {
     *ON.get_or_init(|| crate::switch::on("VICTORY_HASH_JOIN"))
 }
 static HASH_JOIN_COUNTS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+// Separate from the historical counters, which omit early Copy/Run refusals.
+#[derive(Clone, Copy)]
+pub(crate) enum HashJoinEvent {
+    PartLimit, ListLimit, CopyOrRun, Dependency, ValueWait, FenceWait, Boundary,
+    Accepted, HotAccepted, HotNoOverlap,
+}
+static HASH_JOIN_EVENTS: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
+pub(crate) fn note_hash_join(event: HashJoinEvent) {
+    if hash_coverage::on() {
+        HASH_JOIN_EVENTS[event as usize].fetch_add(1, Ordering::Relaxed);
+    }
+}
+fn log_hash_join_events() {
+    if !hash_coverage::on() { return; }
+    let [part_limit, list_limit, copy_or_run, dependency, value_wait, fence_wait,
+        boundary, accepted, hot_accepted, hot_no_overlap] = HASH_JOIN_EVENTS.each_ref().map(|n| n.swap(0, Ordering::Relaxed));
+    tracing::info!(part_limit, list_limit, copy_or_run, dependency, value_wait, fence_wait,
+        boundary, accepted, hot_accepted, hot_no_overlap, "stage22b hash join outcomes");
+}
+
+pub(crate) fn hot_hash_join() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = crate::switch::on("VICTORY_HASH_JOIN_HOT") && incremental_hash_join();
+        if on {
+            tracing::info!(parts = 32, lists = 128, overlap_mib = 16, "stage22b hot hash join extension active");
+        }
+        on
+    })
+}
+
+// This is a profitability hint ONLY. It does not prove independence:
+// joinable_ranges must still accept every candidate. `written` is the
+// existing sorted union of title addresses, not an ownership proof.
+fn hot_overlap(written: &[(usize, usize)], from: usize, to: usize) -> bool {
+    const MIN_OVERLAP: usize = 16 << 20;
+    if to.saturating_sub(from) < MIN_OVERLAP { return false; }
+    let i = written.partition_point(|r| r.1 <= from);
+    written[i..].iter().take_while(|r| r.0 < to).any(|&(a, b)|
+        b.min(to).saturating_sub(a.max(from)) >= MIN_OVERLAP)
+}
+pub(crate) fn hot_hash_join_overlap(written: &[(usize, usize)], next: &[&HostList]) -> bool {
+    next.iter().any(|l| l.deferred().copies.iter().any(|s| {
+        if let Step::GpuWrite(shadow, at, len) = s {
+            shadow.carded() && shadow.span().1 >= 64 << 20 && hot_overlap(written, *at, at.saturating_add(*len))
+        } else { false }
+    }))
+}
+
+#[cfg(test)]
+#[test]
+fn stage22b_hot_overlap_is_half_open_and_bounded() {
+    let m = 1usize << 20;
+    let ranges = [(0, 32*m), (64*m, 96*m)];
+    assert!(!hot_overlap(&ranges, 32*m, 64*m));
+    assert!(!hot_overlap(&ranges, 16*m+1, 64*m));
+    assert!(hot_overlap(&ranges, 16*m, 32*m));
+    assert!(hot_overlap(&ranges, 80*m, 112*m));
+    assert!(!hot_overlap(&ranges, 80*m, 80*m));
+    assert!(!hot_overlap(&[], 0, usize::MAX));
+}
+
 static HASH_PRODUCER_COUNTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 fn hash_producers_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -5933,6 +5996,7 @@ pub(crate) fn hash_producer(len: u64, root: bool) {
     HASH_PRODUCER_COUNTS[i + 1].fetch_add(len, Ordering::Relaxed);
 }
 fn log_hash_join(frames: f64) {
+    log_hash_join_events();
     if hash_join_on() {
         let [checks, accepted] = HASH_JOIN_COUNTS
             .each_ref()
@@ -6032,12 +6096,15 @@ pub(crate) fn joinable_ranges(written: &[(usize, usize)], next: &[&HostList]) ->
             .iter()
             .any(|s| matches!(s, Step::Copy(..) | Step::Run(_)))
     }) {
+        note_hash_join(HashJoinEvent::CopyOrRun);
         return false;
     }
     let ok = blocked_by(written, next, false).is_none();
     HASH_JOIN_COUNTS[0].fetch_add(1, Ordering::Relaxed);
     if ok {
         HASH_JOIN_COUNTS[1].fetch_add(1, Ordering::Relaxed);
+    } else {
+        note_hash_join(HashJoinEvent::Dependency);
     }
     ok
 }
@@ -6728,6 +6795,7 @@ fn late_line(frames: f64) {
 pub(crate) mod aside;
 pub(crate) mod awake;
 mod card_steps;
+mod hash_coverage;
 #[cfg(feature = "diagnostics")]
 pub(crate) mod indirects;
 pub(crate) mod prof;
@@ -7958,6 +8026,7 @@ impl Host {
             CARD_SHARED_PIECES.fetch_add(saved, Ordering::Relaxed);
         }
         hash_census(&plan.ranges);
+        hash_coverage::planned(&plan.ranges, flown);
         if plan.ranges.iter().any(|r| r.job().is_some()) {
             if descriptor {
                 DESCRIPTOR_DIRTY_PLANS[0].fetch_add(1, Ordering::Relaxed);
@@ -8428,6 +8497,7 @@ impl Host {
             let suspects = fetch.as_ref().map(|f| &f.suspects);
             let mut seen = std::collections::HashSet::new();
             for &(plan, behind) in plans {
+                hash_coverage::landed(&plan.ranges, differs);
                 plan.picked_found(differs);
                 plan.gpu_readonly_found(differs);
                 let flags: Vec<(usize, u32, bool)> = plan
@@ -8897,6 +8967,7 @@ impl Host {
         // where the bytes come down.
         let mut pieces: Vec<(usize, usize, usize, u64)> = Vec::new();
         let mut total = 0u64;
+        hash_coverage::landed(&plan.ranges, differs);
         plan.picked_found(differs);
         plan.gpu_readonly_found(differs);
         for (i, r) in plan.ranges.iter().enumerate().filter(|(_, r)| !r.picked) {
@@ -14852,6 +14923,7 @@ impl Meter {
                 tracing::info!(avoided, added, "stage16 lazy baseline hash jobs");
             }
             log_hash_census(frames);
+            hash_coverage::line(frames);
             log_descriptor_dirty();
             phase_times::line();
             pipeline_times::line();

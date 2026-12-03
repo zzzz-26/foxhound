@@ -114,7 +114,10 @@ pub(super) fn line() {
     let mut ranked: Vec<_> = stats.into_iter().collect();
     ranked.sort_unstable_by_key(|(_, s)| std::cmp::Reverse(s.ns));
     tracing::info!(samples, kinds = ranked.len(), unavailable = LOST.swap(0, Ordering::Relaxed), "stage19 pipeline timestamp sample totals");
-    for ((kind, pipeline), s) in ranked.into_iter().take(12) {
+    for (rank, ((kind, pipeline), s)) in ranked.into_iter().enumerate() {
+        // Keep the explicit compatibility-clamp samples visible even when
+        // title pipelines dominate the interval's top twelve.
+        if rank >= 12 && kind != "clamp_batch" { continue; }
         tracing::info!(kind, pipeline, samples = s.count, total_ms = s.ns as f64 / 1e6,
             mean_ms = s.ns as f64 / s.count as f64 / 1e6, max_ms = s.max_ns as f64 / 1e6, "stage19 sampled pipeline GPU interval");
     }

@@ -649,31 +649,6 @@ namespace Foxhound
             "VICTORY_KEEP_SHOWN=2", "VICTORY_QUEUE_SNAPSHOT=1",
         };
 
-        // Switches that do not change a shader's translation: left out of the stamp that decides
-        // whether the shaders are gone through again. (VICTORY_BVH_BUILDER is not among them: the
-        // shadow rays are translated by it, and the shader cache keys on it. Nor is VICTORY_HW_RT: its ray
-        // queries are to be translated in. So a change of the "Ray tracing" row goes through the shaders again.)
-        public static readonly string[] NotOfShaders = {
-            "VICTORY_DLSS", "VICTORY_DLSS_MODE", "VICTORY_DLSS_PRESET", "VICTORY_FRAMEGEN", "VICTORY_STREAMLINE_DIR", "VICTORY_FIDELITYFX_DIR", "VICTORY_VRAM_BUDGET_MB",
-            "VICTORY_FRAME_INTERVAL_MS", "VICTORY_RECORD", "VICTORY_LOG", "VICTORY_GAME_DIR", "VICTORY_LEVELS_ON_DEMAND", "VICTORY_RIPE_BLOCKS",
-            "VICTORY_AMBIENT", "VICTORY_AMBIENT_AIR", "VICTORY_AMBIENT_SPECULAR", "VICTORY_AMBIENT_FLOOR", "VICTORY_AMBIENT_SPECULAR_LAYERS", "VICTORY_DISPLAY", "VICTORY_LAUNCHER_KEYS", "VICTORY_CONTROLS_FILE",
-            "VICTORY_PLACED_ORDER", "VICTORY_FRAMEGEN_FRAMES", "VICTORY_DATA_DIR", "VICTORY_GAMERTAG", "VICTORY_TEARING", "VICTORY_FSR_FRAMEGEN", "VICTORY_LEAVE_OUT", "VICTORY_LEAVE_OUT_PROFILE", "VICTORY_MAP_ONCE", "VICTORY_HELPER_PRIORITY", "VICTORY_FG_RECT", "VICTORY_FG_BARS_CLEAR", "VICTORY_BCPACK_SAMPLES", "VICTORY_WATER_LEAVE_OUT", "VICTORY_TITLE_EXE", "VICTORY_BCPACK_TABLES",
-            "VICTORY_COMMIT_GROWTH",
-            "VICTORY_MESH_ONE_DIM",
-            "VICTORY_HID_PADS", "VICTORY_FRAMEGEN_RESERVE_MB", "VICTORY_PANEL", "VICTORY_MEMORY_MAP", "VICTORY_DLSS_SHED",
-            "VICTORY_SPARE_WARM_MB", "VICTORY_LOW_SPARE_MB", "VICTORY_TITLE_SPARE_MB",
-            "VICTORY_NEUTRAL_PENDING",
-            "VICTORY_AMBIENT_FILTER",
-            "VICTORY_FSR_UPSCALE", "VICTORY_FSR_SHARPNESS", "VICTORY_FSR_VERSION", "VICTORY_FSR_FRAMEGEN_VERSION", "VICTORY_FRAMEGEN_MIN_FPS",
-            "VICTORY_DSTORAGE_LOG", "VICTORY_DSTORAGE_LOG_MEM_KB", "VICTORY_DSTORAGE_TRACE", "VICTORY_DSTORAGE_WORKERS", "VICTORY_DSTORAGE_PRIORITY",
-            "VICTORY_DSTORAGE_IO", "VICTORY_DSTORAGE_HALF", "VICTORY_DSTORAGE_RETRIES", "VICTORY_DSTORAGE_STAGING_MB", "VICTORY_CARD_ROOM_FOR_TARGETS_MADE_MB", "VICTORY_CARD_ROOM_FOR_TARGETS_AFTER_MB", "VICTORY_WINDOW_KB", "VICTORY_WINDOW_TAILS", "VICTORY_ASK_NEAR", "VICTORY_LIST_UPLOAD_FLOOR", "VICTORY_FILE_BUFFERED", "VICTORY_FIT_BARS", "VICTORY_FIT_AS", "VICTORY_QUERY_COUNT", "VICTORY_WARM_BAD_SKIP", "VICTORY_MARK_KEY",
-            "VICTORY_STALE_TEXTURES", "VICTORY_FLIP_REQUEUE", "VICTORY_TEXTURE_LOOK_MS", "VICTORY_NEUTRAL_ALPHA", "VICTORY_QUERIES",
-            "VICTORY_CARD_STEPS_ASIDE",
-            "VICTORY_THIN_BIND_BATCH", "VICTORY_INDIRECT_BATCH_STATS", "VICTORY_INDIRECT_BATCH_FLAT",
-            "VICTORY_INDIRECT_STATS_SHARDED", "VICTORY_STALE_PAGE_MERGE",
-            "VICTORY_KEEP_SHOWN", "VICTORY_PRESSURE_RELATIVE", "VICTORY_QUEUE_SNAPSHOT", "VICTORY_TEXTURE_STAGE_MS",
-        };
-
         public static bool SeriesS(Store s) { return s.Get("resolution", "1440") == "1080"; }
 
         public static readonly string CaptureDir = Path.Combine(Store.Dir, "captures");
@@ -2377,46 +2352,38 @@ namespace Foxhound
                 if (!card.Amd) toolEnv["VICTORY_HOST_WAVE"] = "32";
                 // The shader tools load the same title profile as the run, from this executable.
                 toolEnv["VICTORY_TITLE_EXE"] = exe;
-                FileInfo layer = new FileInfo(Victory);
-                List<string> parts = new List<string>();
-                foreach (KeyValuePair<string, string> p in toolEnv)
-                    if (Array.IndexOf(Settings.NotOfShaders, p.Key.ToUpperInvariant()) < 0) parts.Add(p.Key + "=" + p.Value);
-                parts.Sort(StringComparer.Ordinal);
-                // The title profile decides translations too (its key is in the shader cache's): loading one
-                // or another makes the shaders translate ahead again.
-                string profileFile = Settings.ProfileLoaded ? Path.Combine(Settings.ProfileState.Substring(7), "profile.toml") : "";
-                string profileStamp = profileFile.Length > 0 && File.Exists(profileFile) ? Settings.ProfileState + " " + File.GetLastWriteTimeUtc(profileFile).Ticks : "no-profile";
-                string stamp = layer.Length + " " + layer.LastWriteTimeUtc.Ticks + " " + Path.GetDirectoryName(exe) + " " + profileStamp + " " + string.Join(" ", parts.ToArray());
-                string stampFile = Path.Combine(Store.Dir, "prepared.txt");
-                string before = File.Exists(stampFile) ? File.ReadAllText(stampFile) : "";
                 string prepLog = Path.Combine(Store.LogDir, "prepare.log");
                 File.WriteAllText(prepLog, "");
                 DateTime began = DateTime.Now;
-                if (before != stamp)
+                // The tool owns this decision: it knows the actual translation key,
+                // title inputs and cache folder. A CPU-only victory.exe rebuild is not
+                // a reason to scan the whole title again. Explicit Prepare still checks.
                 {
                     int total = 0;
                     int.TryParse(store.Get("shader_total", "0"), out total);
-                    // The supported build has 25,758 (before a first pass has counted them here).
                     if (total == 0) total = 25758;
                     int last = 0;
-                    Stage("Translating the program's shaders", "Once per version of Foxhound and set of switches: a few minutes.", -1, 0);
-                    int code = RunTool("shaders \"" + Path.GetDirectoryName(exe) + "\"", toolEnv, prepLog, delegate(string line)
+                    Stage("Checking shader preparation", "Only changed translations or title inputs need a new scan.", -1, 0);
+                    int code = RunTool("shaders " + (prepareOnly ? "" : "--if-needed ") + "\"" + Path.GetDirectoryName(exe) + "\"", toolEnv, prepLog, delegate(string line)
                     {
                         Match m = Regex.Match(line, @"^(\d+) shaders in the cache");
                         if (!m.Success) return;
                         last = int.Parse(m.Groups[1].Value);
-                        Stage("Translating the program's shaders", string.Format("{0:N0} shaders done, {1:0} s. Once per version of Foxhound and set of switches.", last, (DateTime.Now - began).TotalSeconds), last, total);
+                        Stage("Translating the program's shaders", string.Format("{0:N0} shaders done, {1:0} s.", last, (DateTime.Now - began).TotalSeconds), last, total);
                     });
                     if (cancelled) { PrepareFailed("Cancelled.", 1); return; }
-                    if (code != 0) { PrepareFailed("The shaders could not be translated (see prepare.log under Logs). Is the game folder right?", code); return; }
-                    File.WriteAllText(stampFile, stamp);
+                    if (code != 0) { PrepareFailed("The shaders could not be prepared (see prepare.log under Logs).", code); return; }
                     if (last > 0) { int t = last; Ui(delegate { store.Set("shader_total", t.ToString()); store.Save(); }); }
                 }
                 began = DateTime.Now;
                 Stage("Compiling pipelines", "Those earlier runs asked for. Seconds; much longer after an update of Foxhound or of the graphics driver.", -1, 0);
                 int known = -1;
                 Ui(delegate { if (loading != null) loading.CanSkip(true); });
-                int warmCode = RunTool("warm", toolEnv, prepLog, delegate(string line)
+                // Optional development mode: warm the recently used recipes only;
+                // explicit Prepare still warms the full book.
+                string warmUsed;
+                bool usedOnly = !prepareOnly && toolEnv.TryGetValue("VICTORY_LAUNCHER_WARM_USED", out warmUsed) && warmUsed == "1";
+                int warmCode = RunTool(usedOnly ? "warm --used" : "warm", toolEnv, prepLog, delegate(string line)
                 {
                     Match k = Regex.Match(line, @"^(\d+) pipelines known");
                     if (k.Success) known = int.Parse(k.Groups[1].Value);

@@ -125,12 +125,14 @@ Use `scripts/bench/stage21-matrix.ps1` to generate full Further switches
 profiles, archive A0, and validate each new trial against the package and
 A-01. The runner accepted synthetic A/B header fixtures and rejected the
 historical runtime, a wrong variant, an extra switch, and a duplicate trial.
-The real session is `D:\Games\foxhound-fork\target\stage21-matrix`. Its manifest
+The session was originally at `D:\Games\foxhound\target\stage21-matrix`
+and the active fork records it at `D:\Games\foxhound-fork\target\stage21-matrix`. Its manifest
 records launcher 0.8.3.3, runtime SHA-256
 `5cb0ff6994a65fc61c6469953599def353d6b16bca0f418394098e6e8840bfb1`,
 and the local checkout and patch. The package built with
 `scripts/build-launcher.ps1 -Package` in the validation checkout. Its
-program files were verified against the package in
+program files were verified against the earlier copies at
+`D:\Games\foxhound\target\stage21-package` and the package in
 `D:\Games\foxhound-fork\target\foxhound-windows-x64`. The active local
 `main` checkout is `D:\Games\foxhound-fork`. Future package builds from
 that checkout use the same output folder.

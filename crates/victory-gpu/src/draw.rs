@@ -485,6 +485,48 @@ struct Batch {
     wrote: bool,
 }
 
+#[derive(Clone, Copy)]
+enum BatchEvent {
+    Reused,
+    Pass,
+    ShaderWrites,
+    SyncAfterDispatch,
+    Copy,
+    ListBoundary,
+    Source,
+    Record,
+    Capacity,
+    Fallback,
+}
+
+const BATCH_EVENTS: usize = BatchEvent::Fallback as usize + 1;
+static BATCH_STATS: [AtomicU64; BATCH_EVENTS] = [const { AtomicU64::new(0) }; BATCH_EVENTS];
+
+fn indirect_batch_stats() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_INDIRECT_BATCH_STATS"))
+}
+
+fn note_batch(event: BatchEvent) {
+    if indirect_batch_stats() {
+        BATCH_STATS[event as usize].fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+pub(crate) fn indirect_batch_line() {
+    if !indirect_batch_stats() {
+        return;
+    }
+    let [reused, passes, shader_writes, sync_after_dispatch, copies, list_boundaries, missing_source, invalid_record, capacity, fallback] =
+        BATCH_STATS.each_ref().map(|n| n.swap(0, Ordering::Relaxed));
+    if reused != 0 || passes != 0 || fallback != 0 {
+        tracing::info!(
+            reused, passes, shader_writes, sync_after_dispatch, copies, list_boundaries,
+            missing_source, invalid_record, capacity, fallback, "indirect clamp batch activity"
+        );
+    }
+}
+
 /// The host copies arguments were read from last: what a batch opens with,
 /// as the executions after the first may read theirs from another one.
 static ARGUMENT_COPIES: std::sync::Mutex<Vec<std::sync::Weak<crate::shadow::Shadow>>> = std::sync::Mutex::new(Vec::new());
@@ -1465,7 +1507,7 @@ impl State {
         self.stencil = None;
         self.depth_bounds = None;
         self.window = None;
-        self.batch = None;
+        self.close_indirect_batch(BatchEvent::ListBoundary);
         #[cfg(feature = "diagnostics")]
         self.user.clear();
         self.ambient_tables.clear();
@@ -5342,12 +5384,21 @@ impl State {
 }
 
 impl State {
+    fn close_indirect_batch(&mut self, reason: BatchEvent) {
+        if self.batch.take().is_some() {
+            note_batch(reason);
+        }
+    }
+
     /// Shaders that can write buffers were recorded: arguments may be others
     /// from here on.
     fn buffers_written(&mut self) {
-        match &mut self.batch {
-            Some(batch) if batches() == 2 => batch.wrote = true,
-            batch => *batch = None,
+        if let Some(batch) = &mut self.batch {
+            if batches() == 2 {
+                batch.wrote = true;
+            } else {
+                self.close_indirect_batch(BatchEvent::ShaderWrites);
+            }
         }
     }
 
@@ -5355,14 +5406,14 @@ impl State {
     /// if its shaders can store to buffers).
     fn drew(&mut self, p: Option<&HostPipeline>) {
         if p.is_none_or(|p| p.stages.iter().any(|stage| stage.translated().stores)) {
-            self.batch = None;
+            self.close_indirect_batch(BatchEvent::ShaderWrites);
         }
     }
 
     /// A buffer was copied to: what was clamped of it ahead is clamped anew.
     pub(crate) fn copied(&mut self) {
         self.window = None;
-        self.batch = None;
+        self.close_indirect_batch(BatchEvent::Copy);
     }
 
     /// The title waits for earlier work (a barrier or a pipeline sync).
@@ -5370,7 +5421,7 @@ impl State {
         self.targets_synced = false;
         self.last_depth_state = 0;
         if self.batch.as_ref().is_some_and(|b| b.wrote) {
-            self.batch = None;
+            self.close_indirect_batch(BatchEvent::SyncAfterDispatch);
         }
     }
 
@@ -5391,25 +5442,38 @@ impl State {
         const DISPATCH: u32 = 2;
         // Another host list, or this one after its reset ([`windows`]).
         if list.first_use(BATCH_USE) {
-            self.batch = None;
+            self.close_indirect_batch(BatchEvent::ListBoundary);
         }
         // A draw after dispatches waits for them.
         if kind != DISPATCH {
             self.synced();
         }
         let (id, offset) = (args.id(), args.offset(arguments));
-        if let Some(b) = &mut self.batch
-            && let Some(at) = b.table.place(id, offset, kind)
-        {
-            return Some((b.scratch.clone(), at, SLOT, false));
+        if let Some(b) = &mut self.batch {
+            use crate::indirect::batch::PlaceError;
+            match b.table.try_place(id, offset, kind) {
+                Ok(at) => {
+                    note_batch(BatchEvent::Reused);
+                    return Some((b.scratch.clone(), at, SLOT, false));
+                }
+                Err(PlaceError::Source) => self.close_indirect_batch(BatchEvent::Source),
+                Err(PlaceError::Record) => self.close_indirect_batch(BatchEvent::Record),
+                Err(PlaceError::Capacity) => self.close_indirect_batch(BatchEvent::Capacity),
+            }
         }
-        self.batch = None;
         // What is held back runs before the new batch's pass.
         unsettle_indirect(list);
-        let (mut table, scratch) = crate::indirect::open_batch(list, (id, &args.buffer), &argument_copies(args))?;
+        let Some((mut table, scratch)) = crate::indirect::open_batch(list, (id, &args.buffer), &argument_copies(args)) else {
+            note_batch(BatchEvent::Fallback);
+            return None;
+        };
+        note_batch(BatchEvent::Pass);
         self.host_pipeline = 0;
         self.host_roots[1] = 0;
-        let at = table.place(id, offset, kind)?;
+        let Ok(at) = table.try_place(id, offset, kind) else {
+            note_batch(BatchEvent::Fallback);
+            return None;
+        };
         self.batch = Some(Batch { table, scratch: scratch.clone(), wrote: false });
         Some((scratch, at, SLOT, true))
     }

@@ -13776,6 +13776,7 @@ impl Meter {
             log_descriptor_dirty();
             phase_times::line();
             pipeline_times::line();
+            crate::draw::indirect_batch_line();
             log_hash_join(frames);
             let wc_left = crate::shadow::WC_LEFT.swap(0, Ordering::Relaxed) as f64 / 1e6 / frames;
             let shared = CARD_SHARED_PIECES.swap(0, Ordering::Relaxed) as f64 / frames;

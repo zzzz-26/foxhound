@@ -206,6 +206,12 @@ pub(crate) struct Table {
     known: std::collections::HashMap<(u32, u32, u32), u32>,
 }
 
+pub(crate) enum PlaceError {
+    Source,
+    Record,
+    Capacity,
+}
+
 impl Table {
     /// A table at `at`, with no job yet.
     ///
@@ -221,12 +227,12 @@ impl Table {
 
     /// The place in the scratch buffer of the record of `kind` at `offset`
     /// of the host copy `id`, once the pass has run: a job of it is added if
-    /// there is none. `None` if the pass cannot read that copy or has no
-    /// room for another job.
-    pub(crate) fn place(&mut self, id: u64, offset: u64, kind: u32) -> Option<u64> {
-        let source = self.sources.iter().position(|&s| s == id)? as u32;
-        let offset = u32::try_from(offset).ok().filter(|o| o.is_multiple_of(4))?;
-        offset.checked_add(words(kind)? * 4)?;
+    /// there is none. Report why a record cannot share this pass.
+    pub(crate) fn try_place(&mut self, id: u64, offset: u64, kind: u32) -> Result<u64, PlaceError> {
+        let source = self.sources.iter().position(|&s| s == id).ok_or(PlaceError::Source)? as u32;
+        let offset = u32::try_from(offset).ok().filter(|o| o.is_multiple_of(4)).ok_or(PlaceError::Record)?;
+        let bytes = words(kind).ok_or(PlaceError::Record)? * 4;
+        offset.checked_add(bytes).ok_or(PlaceError::Record)?;
         let key = (source, offset, kind);
         let table = self.at as *mut u32;
         let place = |i: u32| u64::from(self.base + i * SLOT);
@@ -236,11 +242,11 @@ impl Table {
             self.times[i as usize] += 1;
             // SAFETY: the job's own word of the table ([`Table::new`]).
             unsafe { table.add(4 + 4 * i as usize).write_volatile(job(source, kind, self.times[i as usize])) };
-            return Some(place(i));
+            return Ok(place(i));
         }
         let i = self.times.len() as u32;
         if i == JOBS {
-            return None;
+            return Err(PlaceError::Capacity);
         }
         self.times.push(1);
         self.known.insert(key, i);
@@ -253,7 +259,12 @@ impl Table {
             to.add(3).write_volatile(0);
             table.write_volatile(i + 1);
         }
-        Some(place(i))
+        Ok(place(i))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn place(&mut self, id: u64, offset: u64, kind: u32) -> Option<u64> {
+        self.try_place(id, offset, kind).ok()
     }
 }
 

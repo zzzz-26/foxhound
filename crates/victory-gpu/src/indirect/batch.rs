@@ -218,6 +218,73 @@ impl Table {
 mod tests {
     use super::*;
 
+    fn table(words: &mut [u32], base: u32, flat: bool) -> Table {
+        words[0] = 0;
+        let jobs = if flat { Jobs::Flat(Box::new(FlatJobs::new())) } else { Jobs::default() };
+        Table { at: words.as_mut_ptr() as usize, base, sources: [7, 8, 7, 0], jobs }
+    }
+
+    #[test]
+    fn stage21_flat_matches_original_for_seeded_passes() {
+        let mut seed = 187u64;
+        for pass in 0..96 {
+            let mut original = [u32::MAX; TABLE as usize / 4];
+            let mut flat = original;
+            let base = pass * SLOT;
+            let mut a = table(&mut original, base, false);
+            let mut b = table(&mut flat, base, true);
+            for i in 0..1024 {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                let r = (seed >> 32) as usize;
+                let (id, offset, kind) = if i % 4 == 0 {
+                    (7, 16, 10)
+                } else {
+                    let id = [7, 8, 0, 4][r & 3];
+                    let offset = match r % 29 {
+                        0 => u64::MAX,
+                        1 => u64::from(u32::MAX - 3),
+                        2 => 17,
+                        _ => ((r >> 8) % 512 * 4) as u64,
+                    };
+                    (id, offset, [0, 1, 2, 10, 3][(r >> 4) % 5])
+                };
+                assert_eq!(a.try_place(id, offset, kind), b.try_place(id, offset, kind));
+                assert_eq!(original, flat, "pass {pass}, request {i}");
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "CPU comparison; run optimized with --ignored --nocapture"]
+    fn stage21_flat_cpu_bench() {
+        use std::{hint::black_box, time::Instant};
+        for requests in [8usize, 32, 128, 512] {
+            for distinct in [4, 64, 512] {
+                let trace: Vec<_> = (0..requests)
+                    .map(|i| (7 + (i % 2) as u64, ((i / 2) % distinct * 16) as u64, 2))
+                    .collect();
+                for pair in 0..7 {
+                    let mut elapsed = [0.0; 2];
+                    for flat in [pair % 2 == 1, pair % 2 == 0] {
+                        let mut words = [0; TABLE as usize / 4];
+                        let passes = 32768 / requests;
+                        let start = Instant::now();
+                        for _ in 0..passes {
+                            let mut current = table(black_box(&mut words), 0, flat);
+                            for &(id, offset, kind) in black_box(&trace) {
+                                let _ = black_box(current.try_place(id, offset, kind));
+                            }
+                            black_box(&words);
+                        }
+                        elapsed[usize::from(flat)] = start.elapsed().as_nanos() as f64 / (passes * requests) as f64;
+                    }
+                    println!("stage21_csv,flat,{requests},{distinct},{pair},{:.3},{:.3}", elapsed[0], elapsed[1]);
+                }
+            }
+        }
+        println!("stage21_sizes,table={},flat_payload={}", std::mem::size_of::<Table>(), std::mem::size_of::<FlatJobs>());
+    }
+
     #[test]
     fn flat_preserves_upload_words_and_capacity_errors() {
         let mut original = [u32::MAX; TABLE as usize / 4];

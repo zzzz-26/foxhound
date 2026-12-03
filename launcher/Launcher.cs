@@ -2526,8 +2526,18 @@ namespace Foxhound
                 foreach (KeyValuePair<string, string> p in env) if (p.Key != "VICTORY_GAME_DIR") parts.Add(p.Key + "=" + p.Value);
                 parts.Sort(StringComparer.Ordinal);
                 log.WriteLine("# launcher " + Application.ProductVersion + "; card: " + card.Name + string.Format(" {0:0.#} GB", card.Gb) + "; console=" + console + "; display=" + store.Get("display", "fullscreen") + "; switches: " + string.Join(" ", parts.ToArray()));
+                string runtime = Victory;
+                try
+                {
+                    using (FileStream image = File.OpenRead(runtime))
+                    using (var sha = System.Security.Cryptography.SHA256.Create())
+                        log.WriteLine("# runtime exe_sha256=" + BitConverter.ToString(sha.ComputeHash(image)).Replace("-", "").ToLowerInvariant()
+                            + " file=" + runtime);
+                }
+                catch (IOException e) { log.WriteLine("# runtime hash unavailable: " + e.Message); }
+                catch (UnauthorizedAccessException e) { log.WriteLine("# runtime hash unavailable: " + e.Message); }
                 Process p2 = new Process();
-                p2.StartInfo = Info(Victory, "run \"" + exe + "\" --console " + console + " --execute", here, env);
+                p2.StartInfo = Info(runtime, "run \"" + exe + "\" --console " + console + " --execute", here, env);
                 StreamWriter w = log;
                 DataReceivedEventHandler on = delegate(object sender, DataReceivedEventArgs e)
                 {

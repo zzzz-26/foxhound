@@ -2910,12 +2910,19 @@ mod tests {
         assert_eq!(plan(&does, 2, true, &mut None), Err(BEHIND_PLACED));
         does.pop();
         assert!(plan(&does, 2, true, &mut None).is_ok());
-        // A fill ahead of the copy reads what was there before it, not what it writes.
-        assert!(!placed_read_on_cpu(&does, &[(0x1000, 0x1200)]));
-        // A reader behind the copy that still reads its destination is refused.
-        let mut with_behind = does.clone();
-        with_behind.push(Does::Read { from: 0x1080, to: 0x1100, asked: false });
-        assert!(placed_read_on_cpu(&with_behind, &[(0x1000, 0x1200)]));
+        // Planning preserves the pre-copy read. The fork's CPU check also
+        // refuses it if the destination may still be written by a flight.
+        assert_eq!(
+            placed_read_on_cpu(&does, &[(0x1000, 0x1200)]),
+            Some("placed dependency: fill not redirected")
+        );
+        does.remove(0);
+        assert_eq!(placed_read_on_cpu(&does, &[(0x1000, 0x1200)]), None);
+        does.push(Does::Read { from: 0x1080, to: 0x1100, asked: false });
+        assert_eq!(
+            placed_read_on_cpu(&does, &[(0x1000, 0x1200)]),
+            Some("placed dependency: other CPU read (texture or expanded vertices)")
+        );
         // A buffer copy between them that writes what the fill reads: left alone.
         let mut does = vec![
             Does::Placed { dst: 0x1000, src: 0x9000, len: 0x200 },
@@ -3120,7 +3127,7 @@ mod tests {
             (*x, *y) = (i as u8 ^ (i >> 8) as u8, 0xee);
         }
         let was = a_bytes.to_vec();
-        let own = host.own_list().unwrap();
+        let own = host.own_list(2048 + 100).unwrap();
         // From `a` to `b`, and a level behind it of what it wrote.
         let levels = vec![
             (vec![(a.clone(), 33, 0, 100)], vec![(b.clone(), 77, 0, 100)]),

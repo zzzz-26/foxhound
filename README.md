@@ -1,15 +1,27 @@
-# foxhound
+# foxhound-fork
 
 A fork of an open-source compatibility layer (see *Credits*) that runs an Xbox Series title
-natively on Windows from files **you** supply. foxhound is tuned for **NVIDIA RTX** GPUs: DLSS Super Resolution and
+natively on Windows from files **you** supply. Foxhound is tuned for **NVIDIA RTX** GPUs: DLSS Super Resolution and
 DLSS Frame Generation in place of the title's own upscaling, the Series X profile at a native 2560x1440, and fewer
 stalls at scene cuts.
 
 > **This repository contains no game files, code or assets.** You need your own legally obtained copy of the
 > title. foxhound is not affiliated with or endorsed by the title's developer or publisher, Microsoft/Xbox,
-> NVIDIA or AMD. Official downloads come only from this repository's
+> NVIDIA or AMD. Upstream downloads come from the original project's
 > [Releases](https://github.com/readmet3xt-lab/foxhound/releases); bundles elsewhere that include game files are
 > not ours. See [What is and is not here](#what-is-and-is-not-here) and [docs/asset-policy.md](docs/asset-policy.md).
+
+## What this fork changes
+
+The fork batches CPU work for command submission, reduces redundant descriptor and memory
+refreshes, and groups GPU transfers. It also adds an optional precompile mode that populates
+the native pipeline cache used at runtime.
+
+The latest 1440p comparison on a **Ryzen 7 7800X3D and RTX 4070 12 GB** recorded **16.30 → 17.25 FPS**
+(+5.8%) and **61.4 → 58.0 ms** median frame time (−5.5%). These medians are from two gameplay sessions
+with similar median draw counts. Scene and workload varied, so the logs cannot isolate individual
+optimizations. The [optimization report](docs/benchmarks/foxhound-optimizations.md) includes the
+test setup, counters, and which experiments still need controlled comparisons.
 
 ## Quick start: the ready-made program
 
@@ -73,8 +85,8 @@ You need about 30 minutes and 10 GB of free disk space.
 2. **Get foxhound and build the release folder** (10-15 minutes the first time):
 
    ```powershell
-   git clone https://github.com/readmet3xt-lab/foxhound
-   cd foxhound
+   git clone https://github.com/zzzz-26/foxhound-fork
+   cd foxhound-fork
    .\scripts\build-launcher.ps1 -Package
    ```
 
@@ -85,7 +97,7 @@ You need about 30 minutes and 10 GB of free disk space.
 Without the launcher: `cargo build --release --locked -p victory`, then `scripts\play-foxhound.ps1 -Exe <your
 copy's folder or .exe>` (see *Run*).
 
-## Where it stands
+## Upstream performance reference
 
 Tested on one PC: Windows 11, Ryzen 7 7800X3D, 32 GB RAM, **RTX 4070 SUPER 12 GB**, NVMe SSD; the supported Xbox
 Series build of the title, Series X profile, 2560x1440 output, DLSS Quality, no Frame Generation. The

@@ -1,8 +1,8 @@
-# Stage 7: reduce physical memory pressure and GPU transfer commands
+# Benchmark texture drainage, upload storage, GPU gather and readback
 
-Incremental against the Stage 6 memory-traffic patch. All four experiments
-are disabled by default. Keep Stage 6 settings and the same save, camera,
-render resolution, target rate, warmup and duration for comparisons.
+Compare the four switches against the same memory traffic configuration
+with the switches off. Keep the save, camera, render resolution, target
+rate, warmup and duration fixed across runs.
 
 | Switch | Experiment | Evidence to collect |
 | --- | --- | --- |

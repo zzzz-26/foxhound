@@ -31,17 +31,45 @@ if ($Package) {
     if ($built -ne 0) { throw 'the layer did not build' }
     $victory = Join-Path $repo 'target\dist\dist\victory.exe'
     $dir = Join-Path $repo 'target\foxhound-windows-x64'
-    Remove-Item -Recurse -Force $dir -ErrorAction SilentlyContinue
-    New-Item -ItemType Directory -Force $dir | Out-Null
-    Copy-Item $exe, $victory $dir
-    Copy-Item (Join-Path $repo 'launcher\README.txt') $dir
-    Copy-Item (Join-Path $repo 'LICENSE') $dir
-    Copy-Item (Join-Path $repo 'THIRD_PARTY_NOTICES.md') $dir
+    $target = (Resolve-Path -LiteralPath (Join-Path $repo 'target')).Path
+    $work = Join-Path $target ('package-' + [guid]::NewGuid().ToString('N'))
+    $ready = Join-Path $work 'ready'
+    $previous = Join-Path $work 'previous'
+    $archive = Join-Path $work 'ready.zip'
+    New-Item -ItemType Directory -Path $ready -Force | Out-Null
+    Copy-Item $exe, $victory $ready
+    Copy-Item (Join-Path $repo 'launcher\README.txt') $ready
+    Copy-Item (Join-Path $repo 'LICENSE') $ready
+    Copy-Item (Join-Path $repo 'THIRD_PARTY_NOTICES.md') $ready
     # Windows-10-Patch: the Agility SDK runtime beside victory.exe (see apps\victory\src\agility.rs)
     $agility = Join-Path $repo 'agility\D3D12'
-    if (Test-Path $agility) { Copy-Item -Recurse $agility $dir }
+    if (Test-Path $agility) { Copy-Item -Recurse $agility $ready }
     $zip = "$dir.zip"
-    Remove-Item $zip -ErrorAction SilentlyContinue
-    Compress-Archive -Path (Join-Path $dir '*') -DestinationPath $zip
-    Get-ChildItem $dir, $zip | ForEach-Object { '{0,12:N0}  {1}  {2}' -f $_.Length, (Get-FileHash $_.FullName -Algorithm SHA256).Hash, $_.Name }
+    Compress-Archive -Path (Join-Path $ready '*') -DestinationPath $archive
+    # A running launcher can prevent a directory rename. Never tear out
+    # the other files in its package before discovering that.
+    $movedOld = $false
+    $installed = $false
+    try {
+        if ([IO.Directory]::Exists($dir)) {
+            [IO.Directory]::Move($dir, $previous)
+            $movedOld = $true
+        }
+        [IO.Directory]::Move($ready, $dir)
+        $installed = $true
+        if ([IO.File]::Exists($zip)) {
+            [IO.File]::Replace($archive, $zip, (Join-Path $work 'previous.zip'))
+        } else {
+            [IO.File]::Move($archive, $zip)
+        }
+    } catch {
+        if ($installed) { [IO.Directory]::Move($dir, $ready) }
+        if ($movedOld) { [IO.Directory]::Move($previous, $dir) }
+        throw "Could not publish the package. The prepared build is in $ready. $($_.Exception.Message)"
+    }
+    if ((Split-Path (Resolve-Path -LiteralPath $work).Path -Parent) -eq $target) {
+        try { Remove-Item -LiteralPath $work -Recurse -Force }
+        catch { Write-Warning "Package installed. Previous files still in use were retained in $work." }
+    }
+    Get-ChildItem $dir, $zip -File | ForEach-Object { '{0,12:N0}  {1}  {2}' -f $_.Length, (Get-FileHash $_.FullName -Algorithm SHA256).Hash, $_.Name }
 }

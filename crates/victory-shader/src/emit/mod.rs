@@ -550,6 +550,7 @@ pub struct Notes {
     pub shadow_rays_occluded: bool,
     /// Stage35: [guest wave, host wave hint, sync form, group size, group LDS meets, candidates, removed].
     pub stage35_lds: Option<[u32; 7]>,
+    pub stage36_exchange_batches: u32,
 }
 
 thread_local! {
@@ -561,6 +562,7 @@ thread_local! {
             typed_stores_at_base: 0,
             shadow_rays_occluded: false,
             stage35_lds: None,
+            stage36_exchange_batches: 0,
         })
     };
 }
@@ -1556,6 +1558,7 @@ fn emit_program_plain_pruned(
         EARLY_DEPTH_COUNTS[n].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
     let wave_size = l.wave_size;
+    note(|n| n.stage36_exchange_batches = l.stage36_exchange_batches);
     if lower::stage35_audit() && native.stage == HwStage::Cs {
         let [form, group, meets, candidates, removed] = l.stage35_lds;
         note(|n| n.stage35_lds = Some([if native.wave64 { 64 } else { 32 }, wave_size.unwrap_or(0), form, group, meets, candidates, removed]));

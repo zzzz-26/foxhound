@@ -210,3 +210,20 @@ mod tests {
         assert!(l.entries.is_empty());
     }
 }
+
+#[cfg(test)]
+#[test]
+fn stage36_gpu_snapshot_does_not_survive_an_alias_write() {
+    let mut ledger = Ledger::default();
+    let produced = Range::new(11, 22, 4096, 1024).unwrap();
+    ledger.remember(produced, Snapshot { place: 0, offset: 256, capacity: 1280 }, 0);
+    let sub = Range::new(11, 22, 4352, 256).unwrap();
+    assert_eq!(ledger.read(sub, 1, true).unwrap().offset, 512);
+    // An alternate identity on the same backing must invalidate even if
+    // its guest virtual range is disjoint.
+    ledger.invalidate(Range::new(99, 22, 8192, 256).unwrap());
+    assert!(ledger.read(sub, 1, true).is_none());
+    ledger.remember(produced, Snapshot { place: 0, offset: 256, capacity: 1280 }, 0);
+    ledger.clear(); // unknown GPU write
+    assert!(ledger.read(sub, 1, true).is_none());
+}

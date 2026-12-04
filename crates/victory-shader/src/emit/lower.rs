@@ -76,6 +76,7 @@ pub(crate) struct Lowered {
     pub wave_size: Option<u32>,
     /// Stage35: synchronization form, group size, emitted group LDS meets, eligible skips, removed meets.
     pub stage35_lds: [u32; 5],
+    pub stage36_exchange_batches: u32,
     /// Heap handles made with a non-uniform index.
     #[cfg(test)]
     pub nonuniform_handles: u32,
@@ -419,6 +420,8 @@ struct Lower<'a> {
     /// of two exchange dwords, whether the group has no upper half (32 threads or fewer), and per
     /// IR block whether every lane runs it (exchanges need both halves there).
     exchange: Option<(u32, bool, Vec<bool>)>,
+    stage36_pair_slot: Option<u32>,
+    stage36_exchange_batches: u32,
     /// With `exchange`: nothing is exchanged, each host wave acts as a wave
     /// of its own ([`with_local_waves`]).
     local: bool,
@@ -761,6 +764,11 @@ pub(super) fn loop_branches(p: &Program, st: &Structured) -> HashSet<usize> {
 }
 
 /// Opt-in, with the source and switch included in both translation fingerprints.
+fn stage36_exchange_batch() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_STAGE36_EXCHANGE_BATCH").is_some_and(|v| v == "1"))
+}
+
 fn stage35_coalesce() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_STAGE35_LDS_READ_COALESCE").is_some_and(|v| v == "1"))
@@ -2124,6 +2132,7 @@ impl<'a> Lower<'a> {
         let mut lds_meet: Option<(Vec<bool>, Vec<(bool, bool)>)> = None;
         // a console wave64 program in two host waves of 32 (`exchange`)
         let mut exchange: Option<(u32, bool, Vec<bool>)> = None;
+        let mut stage36_pair_slot = None;
         // a console wave64 program in host waves of 32: the LDS dword of `wave_base`'s counter
         let mut halves: Option<u32> = None;
         // its host waves meet per console wave (`with_pair_meetings`): the first counter's dword
@@ -2225,6 +2234,16 @@ impl<'a> Lower<'a> {
                                 // numbers go through two exchange dwords past the program's LDS
                                 exchange = Some((s.lds_dwords, group <= 32, all));
                                 s.lds_dwords += 2 * group.div_ceil(64);
+                                // Exactly two host waves, bounded guest LDS, ordinary
+                                // group barrier mode. Reserve a separate pair, never
+                                // alias the existing exchange or the wave-base counter.
+                                if stage36_exchange_batch() && host_is_nvidia() && group == 64
+                                    && !HALF_MEETS.get() && lds_bounds() && super::group_sync() != 0
+                                    && s.lds_dwords <= HOST_LDS_DWORDS - 3
+                                {
+                                    stage36_pair_slot = Some(s.lds_dwords);
+                                    s.lds_dwords += 2;
+                                }
                             }
                         }
                     }
@@ -2484,6 +2503,8 @@ impl<'a> Lower<'a> {
                 _ => Default::default(),
             },
             exchange,
+            stage36_pair_slot,
+            stage36_exchange_batches: 0,
             clane: None,
             pair: None,
             halves,
@@ -3013,8 +3034,7 @@ impl<'a> Lower<'a> {
                 need(self.cur_ir);
                 return Err("a wave reduction where not every lane runs");
             }
-            let (lo0, lo1) = self.exchange_halves(self.cur, r_lo)?;
-            let (hi0, hi1) = self.exchange_halves(self.cur, r_hi)?;
+            let ((lo0, lo1), (hi0, hi1)) = self.exchange_two(r_lo, r_hi)?;
             let c = self.cur;
             let d0 = self
                 .s
@@ -3305,6 +3325,7 @@ impl<'a> Lower<'a> {
         Ok(Lowered {
             wave_size,
             stage35_lds: [sync_form, group, self.stage35_meets, self.stage35_candidates, self.stage35_removed],
+            stage36_exchange_batches: self.stage36_exchange_batches,
             cmp_samplers,
             root_cbvs,
             root_srvs,
@@ -5824,6 +5845,47 @@ impl<'a> Lower<'a> {
         self.s.m.set_phi(i, vec![(start, entry), (next, head)]);
         self.group_sync(done);
         self.s.entry = done;
+    }
+
+    /// Exchange two already-ready, host-wave-uniform words. The closing
+    /// barrier remains mandatory: a later exchange can reuse either pair.
+    /// All other lowerings keep their original exchange implementation.
+    fn exchange_two(&mut self, a: V, b: V) -> Result<((V, V), (V, V)), Why> {
+        if stage36_exchange_batch() && host_is_nvidia() && !self.local && self.all_lanes(self.cur_ir) {
+            if self.pairs.is_some() && !self.half_meet {
+                let both = self.exchange_pairs(&[a, b]);
+                self.stage36_exchange_batches += 1;
+                return Ok((both[0], both[1]));
+            }
+            if let (Some(extra), Some((slot, false, _))) = (self.stage36_pair_slot, self.exchange.as_ref()) {
+                let slot = *slot;
+                let c = self.cur;
+                self.sync_block = c;
+                let pair = self.exchange_pair(slot);
+                let extra = self.s.m.i32(extra);
+                let cl = self.console_lane();
+                let five = self.s.m.i32(5);
+                let half = self.s.m.bin(c, Bin::LShr, cl, five);
+                let lds = self.s.lds();
+                let mut ptrs = Vec::with_capacity(2);
+                for (base, value) in [(pair, a), (extra, b)] {
+                    let index = self.s.m.bin(c, Bin::Add, base, half);
+                    let ptr = self.s.m.element(c, lds, index);
+                    self.s.m.store(c, ptr, value);
+                    let one = self.s.m.i32(1);
+                    let upper = self.s.m.bin(c, Bin::Add, base, one);
+                    ptrs.push((self.s.m.element(c, lds, base), self.s.m.element(c, lds, upper)));
+                }
+                self.group_sync(c);
+                let values: Vec<_> = ptrs.into_iter().map(|(lo, hi)| (self.s.m.load(c, lo), self.s.m.load(c, hi))).collect();
+                self.group_sync(c);
+                self.stage36_exchange_batches += 1;
+                return Ok((values[0], values[1]));
+            }
+        }
+        let first = self.exchange_halves(self.cur, a)?;
+        let second = self.exchange_halves(self.cur, b)?;
+        Ok((first, second))
     }
 
     /// `exchange`: each host wave gives `mine` (the same in all its lanes) for its half; both get
@@ -10888,9 +10950,7 @@ impl<'a> Lower<'a> {
                             let both = self.exchange_pairs(&[has, mine]);
                             (both[0], both[1])
                         } else {
-                            let has = self.exchange_halves(c, has)?;
-                            let c = self.cur;
-                            (has, self.exchange_halves(c, mine)?)
+                            self.exchange_two(has, mine)?
                         };
                         let c = self.cur;
                         let z = self.s.m.i32(0);

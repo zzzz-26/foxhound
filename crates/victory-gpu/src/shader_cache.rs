@@ -235,6 +235,11 @@ pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
             let program = format!("{:016x}", u64::from_be_bytes(hash.as_bytes()[..8].try_into().expect("eight bytes")));
             tracing::info!(program, guest_wave, wave, form, group, meets, candidates, removed, "stage35 compute LDS lowering");
         }
+        if shader.is_ok() && notes.stage36_exchange_batches != 0 {
+            let hash = blake3::hash(c);
+            let program = format!("{:016x}", u64::from_be_bytes(hash.as_bytes()[..8].try_into().expect("eight bytes")));
+            tracing::info!(program, batches = notes.stage36_exchange_batches, "stage36 batched wave exchange lowering");
+        }
         say_notes(c, notes, lds_unbounded && shader.is_ok(), started.elapsed());
         shader
     };

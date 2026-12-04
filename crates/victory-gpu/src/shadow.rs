@@ -5567,6 +5567,14 @@ impl Shadow {
         !self.in_place() && !self.mapped && !self.write_combined()
     }
 
+    /// A private, ordered GPU snapshot need not equal the CPU's title bytes.
+    /// Only detached, non-mapped, non-tiled two-sided local resources qualify for the new
+    /// domain. The list must independently prove the placed producer and
+    /// invalidate snapshots on every known or unknown write.
+    pub(crate) fn native_snapshot_source_ok(&self) -> bool {
+        !self.in_place() && !self.mapped && self.tiled.is_none() && self.card.is_some()
+    }
+
     /// Shaders of `list` may write `[address, address + len)` of the copy
     /// through an unordered-access view: [`Shadow::gpu_writes`] for the parts
     /// whose GPU protection lets shaders write, with [`gpu_ro_skip`]. Without

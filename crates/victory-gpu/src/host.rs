@@ -11502,7 +11502,7 @@ impl HostList {
 
     #[inline]
     pub(crate) fn time_pipeline(&self, kind: &'static str, pipeline: &str, run: impl FnOnce()) {
-        if pipeline_times::pick() {
+        if pipeline_times::pick(pipeline) {
             pipeline_times::record(self, kind, pipeline, run);
         } else {
             run();

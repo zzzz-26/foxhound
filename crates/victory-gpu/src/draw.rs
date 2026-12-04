@@ -270,6 +270,71 @@ fn bake_candidates_with(words: &[u32], seen: &mut std::collections::HashSet<u32>
         .collect()
 }
 
+// Source selection is still the existing heuristic, not a proof of every
+// dynamic shader index. Scope is opt-in and restricted to known pixel roles
+// with readable, untruncated inputs and a stable rescan after the flush.
+struct BakeSourceScan {
+    slots: Vec<u32>,
+    complete: bool,
+}
+impl BakeSourceScan {
+    fn usable(&self) -> bool {
+        self.complete && !self.slots.is_empty() && self.slots.len() < 1024
+    }
+}
+#[derive(PartialEq, Eq)]
+struct Stage30BakePlan {
+    slots: Vec<u32>,
+    keys: Vec<u64>,
+}
+fn stage30_bake_scope() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_STAGE30_BAKE_SCOPE"))
+}
+fn stage30_bake_exact_only() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_STAGE30_BAKE_EXACT_ONLY"))
+}
+fn bake_sources_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_BAKE_SOURCES").is_none_or(|v| v != "0"))
+}
+fn stage30_sources_ready(n: &[u64; BAKE_SOURCE_COUNTS], slots: usize) -> bool {
+    // Counts 2,3,4,5,7 classify current or prepared sources; 6 is unmapped,
+    // 8 is failed. A slot silently rejected by prepare_bake_slot or placed
+    // texture resolution also prevents skipping the broad pass.
+    let classified = n[2] + n[3] + n[4] + n[5] + n[7];
+    n[1] == slots as u64 && classified == slots as u64 && n[6] == 0 && n[8] == 0
+}
+fn stage30_bake_note(eligible: bool, scoped: bool, changed: bool, exact_only: bool, fallback: bool, slots: usize) {
+    static COUNTS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+    let values = [1, u64::from(eligible), u64::from(scoped), u64::from(changed), u64::from(exact_only), u64::from(fallback), slots as u64];
+    let totals: [u64; 7] = std::array::from_fn(|i| COUNTS[i].fetch_add(values[i], Ordering::Relaxed) + values[i]);
+    if totals[0].is_power_of_two() {
+        tracing::info!(bakes = totals[0], eligible = totals[1], scoped = totals[2], changed = totals[3], exact_only = totals[4], fallback = totals[5], candidates = totals[6], "stage30 bake dependency scope (cumulative)");
+    }
+}
+#[test]
+fn stage30_bake_scope_rejects_incomplete_or_changed_candidates() {
+    let scan = |slots, complete| BakeSourceScan { slots, complete };
+    assert!(scan(vec![7, 3], true).usable());
+    assert!(!scan(vec![7], false).usable());
+    assert!(!scan(vec![], true).usable());
+    let plan = |slots, keys| Stage30BakePlan { slots, keys };
+    assert!(plan(vec![7, 3], vec![11, 22]) == plan(vec![7, 3], vec![11, 22]));
+    assert!(plan(vec![7, 3], vec![11, 22]) != plan(vec![3, 7], vec![22, 11]));
+    assert!(plan(vec![7, 3], vec![11, 22]) != plan(vec![7, 3], vec![11, 23]));
+    assert!(!scan((0..1024).collect(), true).usable());
+    let mut n = [0; BAKE_SOURCE_COUNTS];
+    n[1] = 2; n[2] = 1; n[3] = 1;
+    assert!(stage30_sources_ready(&n, 2));
+    assert!(!stage30_sources_ready(&n, 3));
+    n[8] = 1;
+    assert!(!stage30_sources_ready(&n, 2));
+    n[8] = 0; n[3] = 0;
+    assert!(!stage30_sources_ready(&n, 2));
+}
+
 #[derive(Default)]
 struct BakeScratch {
     bytes: Vec<u8>,
@@ -372,6 +437,9 @@ static BAKE_UPLOAD: std::sync::Mutex<Option<BakeList>> = std::sync::Mutex::new(N
 struct BakeSync {
     publish: Vec<(u32, u64, u64)>,
     keep: Vec<std::sync::Arc<crate::resource::HostTexture>>,
+    // A list's first-use bit can mean "asked", not a successful upload.
+    // Never use that observation alone to skip the broad pass.
+    scope_uncertain: bool,
 }
 
 /// Whether `shader` is a program of a bake: a pixel shader of the title
@@ -3381,24 +3449,43 @@ impl State {
         list: &HostList,
         host: &crate::descriptor::host::HostHeap,
         mut sync: Option<&mut BakeSync>,
+        scope: Option<&[u32]>,
     ) {
         static RESCUED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+        let mut phase = crate::timeline::span("bake: drain background uploads");
         let drained = crate::texture::ahead::drain();
+        phase.next("bake: inspect pending dependencies");
         let mut settled = false;
         let mut flipped = 0usize;
         for _ in 0..4 {
-            let need_settle = host.needs_gpu_settle_for_bake();
+            let need_settle = host.needs_gpu_settle_for_bake(scope);
             if need_settle {
                 settled = true;
-                crate::host::settle_for_fence();
+                {
+                    let _settle = crate::timeline::span("bake: settle in-flight dependencies");
+                    crate::host::settle_for_fence();
+                }
             }
             flipped += host.texture_views_remade();
             flipped += host.texture_slots_flip();
-            if !need_settle || !host.needs_gpu_settle_for_bake() {
+            if !need_settle || !host.needs_gpu_settle_for_bake(scope) {
                 break;
             }
         }
-        let pending = host.take_pending_list_flips();
+        phase.next("bake: claim pending source slots");
+        let (pending, deferred) = host.take_pending_list_flips(scope);
+        if scope.is_some() {
+            static SELECTED: AtomicU64 = AtomicU64::new(0);
+            static DEFERRED: AtomicU64 = AtomicU64::new(0);
+            static SCOPES: AtomicU64 = AtomicU64::new(0);
+            let n = SCOPES.fetch_add(1, Ordering::Relaxed) + 1;
+            let selected = SELECTED.fetch_add(pending.len() as u64, Ordering::Relaxed) + pending.len() as u64;
+            let deferred = DEFERRED.fetch_add(deferred as u64, Ordering::Relaxed) + deferred as u64;
+            if n.is_power_of_two() {
+                tracing::info!(scopes = n, selected, deferred, "stage30 bake pending selection (cumulative observations)");
+            }
+        }
+        phase.next("bake: promote pending source slots");
         let mut promoted = 0usize;
         if !pending.is_empty() {
             let this_list = (std::ptr::from_ref(list) as usize, list.epoch());
@@ -3527,20 +3614,26 @@ impl State {
     /// first 64 KiB. A word that is a slot number by chance costs one look
     /// at that texture's memory (and its upload if the card's copy is not
     /// what that memory holds).
-    fn bake_sources(&self, p: &HostPipeline, heap: &crate::descriptor::Heap) -> Vec<u32> {
+    fn bake_sources(&self, p: &HostPipeline, heap: &crate::descriptor::Heap) -> BakeSourceScan {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         with_bake_scratch(*ON.get_or_init(|| crate::switch::on("VICTORY_STAGE28_BAKE_SCRATCH")), |scratch| {
             self.bake_sources_inner(p, heap, scratch)
         })
     }
-    fn bake_sources_inner(&self, p: &HostPipeline, heap: &crate::descriptor::Heap, scratch: &mut BakeScratch) -> Vec<u32> {
+    fn bake_sources_inner(&self, p: &HostPipeline, heap: &crate::descriptor::Heap, scratch: &mut BakeScratch) -> BakeSourceScan {
         const MOST_BYTES: u64 = 64 << 10;
+        let complete = std::cell::Cell::new(true);
         let bytes = &mut scratch.bytes;
         let mut read = |address: u64, len: u64, words: &mut Vec<u32>| {
+            if len > MOST_BYTES || len < 4 || len & 3 != 0 || address.checked_add(len).is_none() {
+                complete.set(false);
+            }
             bytes.clear();
             bytes.resize((len.min(MOST_BYTES) as usize) & !3, 0);
             if !bytes.is_empty() && crate::host::read_into(address as *const u8, bytes) {
                 words.extend(bytes.chunks_exact(4).map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]])));
+            } else {
+                complete.set(false);
             }
         };
         let roots = self.roots_ref(false);
@@ -3548,26 +3641,37 @@ impl State {
             let Some(Root::Table(table)) = roots.get(usize::from(slot)) else {
                 return None;
             };
-            crate::descriptor::view(table + u64::from(dwords) * 4)
+            crate::descriptor::view(table.checked_add(u64::from(dwords) * 4)?)
         };
         let words = &mut scratch.words;
         // (Vertex or mesh stage, then the pixel stage: the one that samples.)
         let last = p.stages.len().saturating_sub(1);
         for (i, stage) in p.stages.iter().enumerate() {
             let t = stage.translated();
+            // The previous heuristic does not read root-view addresses or
+            // unknown root types. Keep it for the fallback, not for scoping.
+            if !t.host.root_indexed_views.is_empty() || t.used.iter().any(|u| matches!(u.root, RootType::Other(_))
+                || (u.root == RootType::Descriptor && (u.kind == ResourceType::Cbv || (i == last && u.kind == ResourceType::Srv)))) {
+                complete.set(false);
+            }
             // Constants first: they say which records the buffers' are.
             let mut range = None;
             for u in t.used.iter().filter(|u| u.root == RootType::Table && u.kind == ResourceType::Cbv) {
                 let Some(View::Constant(address, size)) = entry(u.slot, u.table_offset_dwords) else {
+                    complete.set(false);
                     continue;
                 };
                 let from = words.len();
                 read(address, u64::from(size), words);
-                range = bake_record_range(&words[from..]).or(range);
+                let found = bake_record_range(&words[from..]);
+                if range.is_some() && found.is_some() && range != found { complete.set(false); }
+                range = found.or(range);
             }
             for u in t.used.iter().filter(|u| u.root == RootType::Constants) {
                 if let Some(Root::Constants(constants)) = roots.get(usize::from(u.slot)) {
                     words.extend_from_slice(constants);
+                } else {
+                    complete.set(false);
                 }
             }
             // The pixel stage's buffers alone: a mesh stage's are vertices and
@@ -3576,17 +3680,26 @@ impl State {
                 continue;
             }
             for u in t.used.iter().filter(|u| u.root == RootType::Table && u.kind == ResourceType::Srv) {
-                let Some((address, len)) = entry(u.slot, u.table_offset_dwords)
-                    .as_ref()
-                    .and_then(crate::descriptor::host::buffer_range)
-                else {
+                let Some(view) = entry(u.slot, u.table_offset_dwords) else {
+                    complete.set(false);
+                    continue;
+                };
+                let Some((address, len)) = crate::descriptor::host::buffer_range(&view) else {
+                    // A directly named texture or unknown buffer layout is
+                    // outside this bindless-index experiment. Keep the broad
+                    // pass even though the legacy scan ignores this input.
+                    complete.set(false);
                     continue;
                 };
                 let stride = u64::from(u.stride);
                 match range {
                     Some((first, end)) if stride > 0 && u64::from(end) * stride <= len => {
                         let at = u64::from(first) * stride;
-                        read(address + at, u64::from(end - first) * stride, words);
+                        if let Some(address) = address.checked_add(at) {
+                            read(address, u64::from(end - first) * stride, words);
+                        } else {
+                            complete.set(false);
+                        }
                     }
                     _ => read(address, len, words),
                 }
@@ -3595,11 +3708,25 @@ impl State {
         // (Not a null view: slot 1 and others hold views of no resource,
         // which small numbers among the words name all the time; they were
         // the "failed" sources of the first runs, 588 of 3,720.)
-        bake_candidates_with(words, &mut scratch.seen, |w| {
+        let slots = bake_candidates_with(words, &mut scratch.seen, |w| {
             heap.handle(w).and_then(crate::descriptor::view).as_ref().is_some_and(|view| {
                 crate::descriptor::host::is_texture_view(view) && !matches!(view, View::Shader(0, _))
             })
-        })
+        });
+        BakeSourceScan { slots, complete: complete.get() }
+    }
+
+    /// Take a fresh view of the slot IDs and descriptor record identities.
+    /// No deferred slot or missing record qualifies for the narrow path.
+    fn stage30_bake_plan(&self, p: &HostPipeline, heap: &crate::descriptor::Heap, host: &crate::descriptor::host::HostHeap) -> Option<Stage30BakePlan> {
+        let scan = self.bake_sources(p, heap);
+        if !scan.usable() { return None; }
+        let mut keys = Vec::with_capacity(scan.slots.len());
+        for &index in &scan.slots {
+            let (_, key) = host.prepare_bake_slot(index, heap.handle(index)?)?;
+            keys.push(key);
+        }
+        Some(Stage30BakePlan { slots: scan.slots, keys })
     }
 
     /// Before a draw of the title's bake: every slot it can pick a texture
@@ -3625,14 +3752,17 @@ impl State {
         heap: &crate::descriptor::Heap,
         host: &crate::descriptor::host::HostHeap,
         sync: &mut BakeSync,
+        planned: Option<&[u32]>,
     ) -> Option<[u64; BAKE_SOURCE_COUNTS]> {
-        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if !*ON.get_or_init(|| std::env::var_os("VICTORY_BAKE_SOURCES").is_none_or(|v| v != "0")) {
-            return None;
-        }
+        if !bake_sources_on() { return None; }
+        let discovered;
+        let slots = if let Some(slots) = planned { slots } else {
+            discovered = self.bake_sources(p, heap);
+            &discovered.slots
+        };
         let mut n = [0u64; BAKE_SOURCE_COUNTS];
         n[0] = 1;
-        for index in self.bake_sources(p, heap) {
+        for &index in slots {
             let Some(handle) = heap.handle(index) else { continue };
             let Some((view, key)) = host.prepare_bake_slot(index, handle) else { continue };
             n[1] += 1;
@@ -3696,6 +3826,7 @@ impl State {
             // The pass recorded its upload on this list already (with
             // `BAKING`: read exactly at submission): nothing more to do.
             if crate::texture::upload_listed(list, resource, first) {
+                sync.scope_uncertain = true;
                 sync.publish.push((index, handle, key));
                 continue;
             }
@@ -3803,14 +3934,67 @@ impl State {
             }
             let exact = bake_exact();
             if let (Some(gpu), Some(BakeList(bake_list))) = (gpu, bake_slot.as_ref()) {
-                let mut sync = BakeSync { publish: Vec::new(), keep: Vec::new() };
+                let mut sync = BakeSync { publish: Vec::new(), keep: Vec::new(), scope_uncertain: false };
                 crate::texture::BAKING.set(exact);
+                // The source plan is built before claiming pending flips, so
+                // unrelated descriptors can remain on their original lists.
+                // Use only profile-known pixel programs: structural bake
+                // detection alone cannot justify dropping the broad sweep.
+                let scope_on = stage30_bake_scope();
+                let eligible = scope_on && exact && bake_sources_on() && p.stages.last().is_some_and(|s| {
+                    s.shader.stage == "pixel" && crate::title::plays(&s.shader.hash, "bake")
+                });
+                bake_phase.next("bake: discover dependency slots");
+                let mut plan = if eligible { self.stage30_bake_plan(p, heap, host) } else { None };
+                let scoped = plan.is_some();
+                let scope = plan.as_ref().map(|p| {
+                    let mut slots = p.slots.clone();
+                    slots.sort_unstable();
+                    slots.dedup();
+                    slots
+                });
                 bake_phase.next("bake: flush pending sources");
-                self.flush_for_bake(bake_list, host, Some(&mut sync));
+                self.flush_for_bake(bake_list, host, Some(&mut sync), scope.as_deref());
+                let mut changed = false;
+                if let Some(before) = plan.as_ref() {
+                    bake_phase.next("bake: revalidate dependency slots");
+                    let after = self.stage30_bake_plan(p, heap, host);
+                    if after.as_ref() != Some(before) {
+                        changed = true;
+                        plan = None;
+                        bake_phase.next("bake: broad fallback flush");
+                        self.flush_for_bake(bake_list, host, Some(&mut sync), None);
+                    }
+                }
+                // Experimental demand-only path. Do not touch the heap-wide
+                // pass's budget/news bookkeeping if it did not run. Keep the
+                // final upload fence and the old path for uncertain inputs.
+                let mut exact_only = false;
+                let mut fallback = false;
+                if stage30_bake_exact_only() && let Some(plan) = &plan {
+                    bake_phase.next("bake: prepare demanded sources");
+                    if let Some(n) = self.bring_bake_sources(bake_list, p, heap, host, &mut sync, Some(&plan.slots)) {
+                        note_bake_sources(frame, n);
+                        exact_only = !sync.scope_uncertain && stage30_sources_ready(&n, plan.slots.len());
+                    }
+                    if exact_only {
+                        bake_phase.next("bake: revalidate prepared sources");
+                        let after = self.stage30_bake_plan(p, heap, host);
+                        if after.as_ref() != Some(plan) {
+                            exact_only = false;
+                            changed = true;
+                        }
+                    }
+                    if !exact_only {
+                        fallback = true;
+                        bake_phase.next("bake: broad fallback flush");
+                        self.flush_for_bake(bake_list, host, Some(&mut sync), None);
+                    }
+                }
                 bake_phase.next("bake: texture heap pass");
                 let left = bake_ms.saturating_sub(BAKED_MS.load(Ordering::Relaxed));
-                let run_pass = left > 0
-                    && (first
+                let run_pass = !exact_only && left > 0
+                    && (fallback || changed || first
                         || !exact
                         || {
                             let (writes, noted) = host.texture_news();
@@ -3839,8 +4023,23 @@ impl State {
                 // from are what title memory holds (still uploading with
                 // `BAKING`, on the bake's own list).
                 bake_phase.next("bake: exact source preparation");
-                if let Some(n) = self.bring_bake_sources(bake_list, p, heap, host, &mut sync) {
-                    note_bake_sources(frame, n);
+                if !exact_only {
+                    // The broad pass may have changed descriptor availability.
+                    // If it introduced a new candidate, restore the original
+                    // heap-wide flush before resolving the final source set.
+                    if !fallback && let Some(before) = &plan {
+                        let after = self.stage30_bake_plan(p, heap, host);
+                        if after.as_ref() != Some(before) {
+                            changed = true;
+                            self.flush_for_bake(bake_list, host, Some(&mut sync), None);
+                        }
+                    }
+                    if let Some(n) = self.bring_bake_sources(bake_list, p, heap, host, &mut sync, None) {
+                        note_bake_sources(frame, n);
+                    }
+                }
+                if scope_on {
+                    stage30_bake_note(eligible, scoped, changed, exact_only, fallback || changed || (eligible && !scoped), plan.as_ref().map_or(0, |p| p.slots.len()));
                 }
                 crate::texture::BAKING.set(false);
                 bake_phase.next("bake: synchronous GPU completion");
@@ -3866,7 +4065,7 @@ impl State {
             }
             // Fallback when no host GPU list can be created (e.g. headless tests).
             crate::texture::BAKING.set(exact);
-            self.flush_for_bake(list, host, None);
+            self.flush_for_bake(list, host, None, None);
             crate::texture::BAKING.set(false);
             let left = bake_ms.saturating_sub(BAKED_MS.load(Ordering::Relaxed));
             if left == 0 {

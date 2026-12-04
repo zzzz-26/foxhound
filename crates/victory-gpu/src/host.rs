@@ -9076,8 +9076,14 @@ impl Host {
                     {
                         let _part = crate::timeline::span("landing: read-backs into title memory");
                         for &i in &flight.order {
-                            retirement::timed(retirement::READBACK, || read_backs(flight.lists[i].host()));
-                            retirement::timed(retirement::TIMESTAMPS, || flight.lists[i].host().pipeline_time_completed());
+                            {
+                                let _phase = crate::timeline::span("landing: publish readback bytes");
+                                retirement::timed(retirement::READBACK, || read_backs(flight.lists[i].host()));
+                            }
+                            {
+                                let _phase = crate::timeline::span("landing: retire pipeline timestamps");
+                                retirement::timed(retirement::TIMESTAMPS, || flight.lists[i].host().pipeline_time_completed());
+                            }
                         }
                     }
                     if let Some(card) = flight.card {

@@ -841,6 +841,32 @@ impl PendingListFlip {
     }
 }
 
+/// A scope is sorted and deduplicated by the caller. None is the original
+/// heap-wide path; Some never claims a different slot's pending callback.
+fn bake_scope_contains(scope: Option<&[u32]>, index: u32) -> bool {
+    scope.is_none_or(|slots| slots.binary_search(&index).is_ok())
+}
+
+/// Leave unrelated callbacks in the original queue, including their ids and
+/// recording epochs. The caller holds the pending-list mutex across selection.
+fn take_bake_pending(pending: &mut Vec<PendingListFlip>, heap: usize, scope: Option<&[u32]>) -> (Vec<PendingListFlip>, usize) {
+    if scope.is_none() {
+        let (selected, rest): (Vec<_>, Vec<_>) = pending.drain(..).partition(|entry| entry.flip.heap == heap);
+        *pending = rest;
+        return (selected, 0);
+    }
+    let mut deferred = 0;
+    // Compact in place; in the scoped case only the selected callbacks
+    // require a new allocation. Other heaps and slots retain their order.
+    let selected = pending.extract_if(.., |entry| {
+        if entry.flip.heap != heap { return false; }
+        let selected = bake_scope_contains(scope, entry.flip.index);
+        deferred += usize::from(!selected);
+        selected
+    }).collect();
+    (selected, deferred)
+}
+
 static NEXT_PENDING_FLIP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 static PENDING_LIST_FLIPS: Mutex<Vec<PendingListFlip>> = Mutex::new(Vec::new());
 static PENDING_LIST_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -4481,17 +4507,19 @@ impl HostHeap {
     /// Whether any deferred slot flip or view remake for this heap requires
     /// settling in-flight GPU submissions before exposing real textures to a
     /// one-shot decoration bake draw.
-    pub(crate) fn needs_gpu_settle_for_bake(&self) -> bool {
+    pub(crate) fn needs_gpu_settle_for_bake(&self, scope: Option<&[u32]>) -> bool {
         let own = std::ptr::from_ref(self) as usize;
         let finished = crate::host::submissions().1;
         if PENDING_LIST_COUNT.load(std::sync::atomic::Ordering::Acquire) > 0 {
             let pending = PENDING_LIST_FLIPS.lock().unwrap_or_else(|e| e.into_inner());
-            if pending.iter().any(|p| p.flip.heap == own) {
+            if pending.iter().any(|p| p.flip.heap == own && bake_scope_contains(scope, p.flip.index)) {
                 return true;
             }
         }
         {
             let flips = FLIPS.lock().unwrap_or_else(|e| e.into_inner());
+            // Already submitted uploads can share a resource with a different
+            // descriptor index. Keep their original heap-wide completion rule.
             if flips.iter().any(|f| f.heap == own && f.after > finished) {
                 return true;
             }
@@ -4504,17 +4532,15 @@ impl HostHeap {
     /// this heap so a decoration bake can mirror them out of `neutral()`.
     /// Entries that cannot be promoted yet (unmapped memory or deferred
     /// staging) must be returned via [`HostHeap::restore_pending_list_flip`].
-    pub(crate) fn take_pending_list_flips(&self) -> Vec<PendingListFlip> {
+    pub(crate) fn take_pending_list_flips(&self, scope: Option<&[u32]>) -> (Vec<PendingListFlip>, usize) {
         if PENDING_LIST_COUNT.load(std::sync::atomic::Ordering::Acquire) == 0 {
-            return Vec::new();
+            return (Vec::new(), 0);
         }
         let own = std::ptr::from_ref(self) as usize;
         let mut pending = PENDING_LIST_FLIPS.lock().unwrap_or_else(|e| e.into_inner());
-        let (mine, rest): (Vec<PendingListFlip>, Vec<PendingListFlip>) =
-            pending.drain(..).partition(|p| p.flip.heap == own);
-        *pending = rest;
+        let (mine, deferred) = take_bake_pending(&mut pending, own, scope);
         PENDING_LIST_COUNT.store(pending.len(), std::sync::atomic::Ordering::Release);
-        mine
+        (mine, deferred)
     }
 
     /// Re-queues an unpromoted deferred flip drained by
@@ -10270,6 +10296,27 @@ mod zero_alloc_tests {
 #[cfg(test)]
 mod bake_flip_tests {
     use super::*;
+
+    #[test]
+    fn stage30_pending_scope_preserves_other_slots_heaps_and_order() {
+        let make = |id, heap, index| PendingListFlip {
+            id, origin: (id as usize, 7),
+            flip: Flip { after: 0, heap, index, handle: 0, key: id, late: Some(1) },
+        };
+        let mut queue = vec![make(1, 10, 3), make(2, 10, 4), make(3, 11, 3), make(4, 10, 3), make(5, 10, 8)];
+        let (selected, deferred) = take_bake_pending(&mut queue, 10, Some(&[3, 8]));
+        assert_eq!(selected.iter().map(|p| p.id).collect::<Vec<_>>(), vec![1, 4, 5]);
+        assert_eq!(selected[1].origin, (4, 7));
+        assert_eq!(deferred, 1);
+        assert_eq!(queue.iter().map(|p| p.id).collect::<Vec<_>>(), vec![2, 3]);
+        let (none, deferred) = take_bake_pending(&mut queue, 10, Some(&[]));
+        assert!(none.is_empty());
+        assert_eq!(deferred, 1);
+        let (all, deferred) = take_bake_pending(&mut queue, 10, None);
+        assert_eq!(all[0].id, 2);
+        assert_eq!(deferred, 0);
+        assert_eq!(queue[0].id, 3);
+    }
 
     #[test]
     fn pending_list_flips_promote_once_and_clean_up() {

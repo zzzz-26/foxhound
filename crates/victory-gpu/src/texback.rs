@@ -365,7 +365,9 @@ pub(crate) fn land(back: &Back) {
 fn land_with(back: &Back, tiled: &mut Vec<u8>) {
     static COPIED: AtomicU64 = AtomicU64::new(0);
     static STALE: AtomicU64 = AtomicU64::new(0);
+    let mut phase = crate::timeline::span("readback: acquire mapping gate");
     let _mapping = crate::watch::title_memory_reading();
+    phase.next("readback: acquire allocation ticket");
     // This texture's lock alone (`latest_only`), or the lock of all, as before.
     let (_one, _all) = if latest_only() {
         (Some(back.ticket.busy.lock().unwrap_or_else(|e| e.into_inner())), None)
@@ -379,6 +381,7 @@ fn land_with(back: &Back, tiled: &mut Vec<u8>) {
         }
         return;
     }
+    phase.next("readback: prepare preserved bytes");
     let (at, end) = back.range();
     let size = end - at;
     tiled.resize(size, 0);
@@ -388,6 +391,7 @@ fn land_with(back: &Back, tiled: &mut Vec<u8>) {
     if !crate::host::time_readback(0, || crate::host::read_into(at as *const u8, tiled)) {
         return;
     }
+    phase.next("readback: map completed GPU buffer");
     let mut data = std::ptr::null_mut();
     // SAFETY: our read-back buffer, written by the list that has run.
     unsafe {
@@ -395,6 +399,7 @@ fn land_with(back: &Back, tiled: &mut Vec<u8>) {
             return;
         }
     }
+    phase.next("readback: tile subresources");
     for (i, (footprint, &rows)) in back.footprints.iter().zip(&back.rows).enumerate() {
         let (mip, slice) = (i as u32 % back.mips, i as u32 / back.mips);
         let f = footprint.Footprint;
@@ -426,9 +431,12 @@ fn land_with(back: &Back, tiled: &mut Vec<u8>) {
             return;
         }
     }
+    phase.next("readback: unmap completed GPU buffer");
     // SAFETY: mapped above.
     unsafe { back.buffer.Unmap(0, written) };
+    phase.next("readback: write guest bytes");
     crate::host::time_readback(2, || crate::host::copy_mapped(at as *mut u8, tiled.as_ptr(), size, true));
+    phase.end();
     let copied = COPIED.fetch_add(1, Ordering::Relaxed) + 1;
     if copied == 1 || copied.is_multiple_of(128) {
         tracing::info!(copied, bytes = size, "texture readback landed");

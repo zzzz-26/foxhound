@@ -4019,9 +4019,32 @@ pub fn title_memory_splitting(at: usize, len: usize) {
 /// does.
 static MAPPING: std::sync::RwLock<()> = std::sync::RwLock::new(());
 
+mod mapping_gate;
+static FAIR_MAPPING: mapping_gate::Gate = mapping_gate::Gate::new();
+
+// Choose one gate for the entire process. Never change this with VICTORY_AB:
+// a reader and a mapper using different gates would not exclude each other.
+fn stage31_fair_mapping() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_STAGE31_FAIR_MAPPING").is_some_and(|v| v == "1"))
+}
+
+#[allow(dead_code)] // the variants hold the exclusion until their RAII drop
+// Keep the native path exactly as before when the experiment is off.
+enum MappingWrite {
+    Native(std::sync::RwLockWriteGuard<'static, ()>),
+    Fair(mapping_gate::Guard<'static>),
+}
+
+#[allow(dead_code)]
+enum MappingRead {
+    Native(std::sync::RwLockReadGuard<'static, ()>),
+    Fair(mapping_gate::Guard<'static>),
+}
+
 /// What the runtime holds while it changes what title memory shows
 /// ([`title_memory_remapping`]).
-pub struct Remapping(#[allow(dead_code)] std::sync::RwLockWriteGuard<'static, ()>);
+pub struct Remapping(#[allow(dead_code)] MappingWrite);
 
 impl Drop for Remapping {
     fn drop(&mut self) {
@@ -4178,30 +4201,41 @@ pub fn title_memory_remapping() -> Remapping {
             tracing::info!(met, "accesses of title threads that waited for a change of mapping");
         }
     }
-    let changing = MAPPING.write().unwrap_or_else(|e| e.into_inner());
+    let changing = if stage31_fair_mapping() {
+        MappingWrite::Fair(FAIR_MAPPING.write())
+    } else {
+        MappingWrite::Native(MAPPING.write().unwrap_or_else(|e| e.into_inner()))
+    };
     CHANGES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     CHANGING.set((true, false));
     Remapping(changing)
 }
 
 /// What a read of title memory in place holds ([`title_memory_reading`]).
-pub struct Reading(#[allow(dead_code)] std::sync::RwLockReadGuard<'static, ()>);
+pub struct Reading(#[allow(dead_code)] MappingRead);
 
 /// For reading title memory in place: until what it returns is dropped,
 /// the runtime changes no mapping, so memory found mapped stays mapped.
 /// Not to be taken twice by one thread, nor held across anything that
 /// maps title memory.
 pub fn title_memory_reading() -> Reading {
-    Reading(MAPPING.read().unwrap_or_else(|e| e.into_inner()))
+    if stage31_fair_mapping() {
+        Reading(MappingRead::Fair(FAIR_MAPPING.read()))
+    } else {
+        Reading(MappingRead::Native(MAPPING.read().unwrap_or_else(|e| e.into_inner())))
+    }
 }
 
 /// [`title_memory_reading`] if it can be had at once: `None` while the
 /// runtime changes a mapping (or waits to), for a caller that has another
 /// way to read and would rather not wait.
 pub fn title_memory_reading_now() -> Option<Reading> {
+    if stage31_fair_mapping() {
+        return FAIR_MAPPING.try_read().map(|guard| Reading(MappingRead::Fair(guard)));
+    }
     match MAPPING.try_read() {
-        Ok(guard) => Some(Reading(guard)),
-        Err(std::sync::TryLockError::Poisoned(e)) => Some(Reading(e.into_inner())),
+        Ok(guard) => Some(Reading(MappingRead::Native(guard))),
+        Err(std::sync::TryLockError::Poisoned(e)) => Some(Reading(MappingRead::Native(e.into_inner()))),
         Err(std::sync::TryLockError::WouldBlock) => None,
     }
 }

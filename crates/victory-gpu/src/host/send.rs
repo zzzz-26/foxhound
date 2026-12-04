@@ -166,6 +166,7 @@ fn take_spare(size: u64, max: u64) -> Option<Memory> {
 }
 
 fn memory(host: &Host, needed: u64) -> Option<Memory> {
+    let mut phase = crate::timeline::span("send: capacity and pressure");
     let on = sized();
     let capacity = send_capacity(needed, on)?;
     // Under pressure, prefer an already-committed large buffer to a new
@@ -179,7 +180,9 @@ fn memory(host: &Host, needed: u64) -> Option<Memory> {
         }
         m
     };
+    phase.next("send: spare upload lookup");
     if let Some(m) = take_spare(needed, max) { return Some(note(m, true)); }
+    phase.next("send: allocate upload resource");
     let mapped = if on_card() { host.mapped_card_buffer(capacity, false) } else { None };
     let allocation = match mapped {
         Some(made) => Some(made),
@@ -187,6 +190,7 @@ fn memory(host: &Host, needed: u64) -> Option<Memory> {
         None => host.upload_buffer(capacity),
     };
     let Some((buffer, data)) = allocation else {
+        phase.next("send: fallback spare lookup");
         return take_spare(needed, u64::MAX).map(|m| note(m, true));
     };
     name(&buffer, || "bytes a submission sends up".into());
@@ -437,7 +441,9 @@ fn pack_copy_tasks(moves: &[(usize, usize, usize)]) -> (Vec<(usize, usize, usize
 /// Takes what `dirty` sends up out of the CPU sides.
 pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, usize)>)]) -> Option<Own> {
     let began = std::time::Instant::now();
+    let mut phase = crate::timeline::span("send: prepare scatter pipeline");
     pass(host)?;
+    phase.next("send: plan immutable upload");
     // Runs of whole words of the copy: only those are pairs. (A byte beside
     // them in a word may be the card's.)
     let short = |&(a, b): &(usize, usize)| short(a, b - a);
@@ -465,7 +471,9 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
     if at == 0 {
         return None;
     }
+    phase.next("send: acquire immutable upload");
     let memory = memory(host, at)?;
+    phase.next("send: prepare upload jobs");
     let total_runs: usize = copies.iter().map(|c| c.runs.len()).sum();
     let mut moves: Vec<(usize, usize, usize)> = Vec::with_capacity(total_runs);
     let mut work: Vec<(usize, &[(usize, usize)], usize)> = Vec::new();
@@ -502,6 +510,7 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
             }
         }
     };
+    phase.next("send: fill immutable upload");
     let stream = writeback() && !on_card();
     let parallelize_copies = !moves.is_empty() && (!work.is_empty() || total_run_bytes >= PARALLEL_COPY_MIN_BYTES);
     if parallelize_copies {

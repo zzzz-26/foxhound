@@ -33,6 +33,8 @@ use windows_sys::core::BOOL;
 
 use crate::{HleModule, hle_export};
 
+mod adaptive_soft;
+
 const MIB: usize = 1 << 20;
 
 /// Whether we run under Wine (its ntdll exports `wine_get_version`).
@@ -840,6 +842,8 @@ struct Physical {
     /// Placeholders that are some view's own, left by its unmapping: address
     /// and length. The title may have joined one with others since.
     holes: HashMap<usize, usize>,
+    // Optional Stage 32 policy, serialized with the view book.
+    adaptive_soft: Option<adaptive_soft::Policy>,
 }
 
 impl Physical {
@@ -2626,6 +2630,9 @@ fn change(physical: &mut Physical, mut ops: Vec<Op>) -> bool {
                 victory_gpu::title_memory_unmapping(op.at, PAGE);
                 physical.holes.remove(&op.at);
                 if unlazy(op.at) {
+                    if let Some(policy) = &mut physical.adaptive_soft {
+                        policy.finish(op.at, adaptive_soft::Outcome::Gone);
+                    }
                     // Only in our books: its own placeholder is there.
                     count(Soft::Gone, 1);
                     if op.slice.is_none() {
@@ -2972,6 +2979,9 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
         }
         victory_gpu::title_memory_unmapping(at, size);
         if unlazy(at) {
+            if let Some(policy) = &mut physical.adaptive_soft {
+                policy.finish(at, adaptive_soft::Outcome::Gone);
+            }
             // A view only in our books ([`map_lazy`]): no host view to
             // unmap; its own placeholder is there, and what stays of it
             // stays lazy.
@@ -3338,14 +3348,45 @@ fn map_lazy(physical: &mut Physical, base: usize, len: usize, slice: Slice, who:
     if let Some(who) = who {
         count(Soft::Noted, 1);
         count(who, 1);
+        if let Some(origin) = stage32_origin(base, len, who)
+            && let Some(policy) = &mut physical.adaptive_soft
+        {
+            policy.noted(base, origin);
+        }
     }
     true
+}
+
+// No new mapping semantics: choose between the two existing placement
+// paths for aligned single-page soft views only. Multi-page runs and split
+// fragments keep the original behavior.
+fn stage32_origin(base: usize, len: usize, who: Soft) -> Option<adaptive_soft::Origin> {
+    if len != PAGE || !base.is_multiple_of(PAGE) { return None; }
+    match who {
+        Soft::NotedPool => Some(adaptive_soft::Origin::Pool),
+        Soft::NotedCopies => Some(adaptive_soft::Origin::Copies),
+        _ => None,
+    }
 }
 
 /// [`map`], or [`map_lazy`] for `lazy`.
 fn place(physical: &mut Physical, base: usize, len: usize, slice: Slice, lazy: Option<Soft>) -> bool {
     match lazy {
-        Some(who) => map_lazy(physical, base, len, slice, Some(who)),
+        Some(who) => {
+            if adaptive_soft::enabled() && let Some(origin) = stage32_origin(base, len, who) {
+                // Only reuse our exact-size hole bookkeeping. The native
+                // placement path still verifies/splits the host placeholder.
+                let exact_hole = physical.holes.get(&base) == Some(&len);
+                let eager = physical.adaptive_soft.get_or_insert_with(adaptive_soft::Policy::new)
+                    .select(base, origin, exact_hole);
+                let ok = if eager { map(physical, base, len, slice) }
+                    else { map_lazy(physical, base, len, slice, Some(who)) };
+                if let Some(policy) = &mut physical.adaptive_soft { policy.placed(base, origin, eager, ok); }
+                ok
+            } else {
+                map_lazy(physical, base, len, slice, Some(who))
+            }
+        }
         None => map(physical, base, len, slice),
     }
 }
@@ -3469,31 +3510,47 @@ fn materialize_for(at: usize, len: usize, touch: Touch) -> bool {
     if !maybe_lazy(at, len.max(1)) {
         return false;
     }
+    // Only explicit requests get the extra spans. Do not introduce trace
+    // calls into the exception handler's materialization path.
+    let mut phase = matches!(touch, Touch::Asked)
+        .then(|| victory_gpu::timeline::span("soft: requested view lookup"));
     let end = at.saturating_add(len.max(1));
     let overlapping = |lazy: &BTreeMap<usize, (usize, Slice)>| -> Vec<usize> {
         lazy.range(..end).rev().take_while(|&(&base, view)| base + view.0 > at).map(|(&base, _)| base).collect()
     };
     {
         let lazy = LAZY.read().unwrap_or_else(|e| e.into_inner());
-        if lazy.is_empty() || overlapping(&lazy).is_empty() {
+        // The initial probe needs only the last view starting before end:
+        // views do not overlap. Avoid constructing/discarding a Vec here.
+        if !lazy.range(..end).next_back().is_some_and(|(&base, view)| base + view.0 > at) {
             return false;
         }
     }
     if HOLDING.get() {
         return false;
     }
-    let physical = physical();
+    if let Some(phase) = &mut phase { phase.next("soft: wait physical book"); }
+    let mut physical = physical();
+    if let Some(phase) = &mut phase { phase.next("soft: materialize requested views"); }
     let bases = overlapping(&LAZY.read().unwrap_or_else(|e| e.into_inner()));
     let mut all = !bases.is_empty();
     for base in bases {
         let Some((size, slice)) = physical.views.get(&base).cloned() else {
             unlazy(base);
+            if let Some(policy) = &mut physical.adaptive_soft {
+                policy.finish(base, adaptive_soft::Outcome::Failed);
+            }
             all = false;
             continue;
         };
         // Its own placeholder is there ([`map_lazy`]).
         let made = show(base, size, &slice, true);
         unlazy(base);
+        if let Some(policy) = &mut physical.adaptive_soft {
+            policy.finish(base, if !made { adaptive_soft::Outcome::Failed }
+                else if matches!(touch, Touch::Asked) { adaptive_soft::Outcome::Asked }
+                else { adaptive_soft::Outcome::Other });
+        }
         // Read-write, and there: the title writes through it from now on
         // with no fault. What the GPU side guarded of it in its books, and
         // the other views of its pages with it, counts as written.

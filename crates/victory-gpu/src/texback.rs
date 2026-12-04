@@ -348,8 +348,28 @@ thread_local! {
     static TILE_SCRATCH: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
+// An invalid ticket is never made valid again. This can reject an already
+// invalid readback before it enters the shared mapping queue. A positive
+// check cannot authorize a write; land_with still checks under both locks.
+fn stage31_stale_fast() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_STAGE31_READBACK_STALE_FAST").is_some_and(|v| v == "1"))
+}
+
+fn stage31_already_invalid(ticket: &Ticket) -> bool {
+    !ticket.valid.load(Ordering::Acquire)
+}
+
 /// Once the list has run, tile its texels back into the same title allocation.
 pub(crate) fn land(back: &Back) {
+    if stage31_stale_fast() && stage31_already_invalid(&back.ticket) {
+        static SKIPPED: AtomicU64 = AtomicU64::new(0);
+        let skipped = SKIPPED.fetch_add(1, Ordering::Relaxed) + 1;
+        if skipped.is_power_of_two() {
+            tracing::info!(skipped, "stage31 stale readbacks rejected before mapping gate (cumulative)");
+        }
+        return;
+    }
     if crate::host::stage24b_readback() && back.range().1.saturating_sub(back.range().0) <= 2 << 20 {
         let used = TILE_SCRATCH.with(|scratch| {
             let Ok(mut scratch) = scratch.try_borrow_mut() else { return false };
@@ -447,6 +467,15 @@ fn land_with(back: &Back, tiled: &mut Vec<u8>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stage31_early_stale_rejection_does_not_revalidate_a_ticket() {
+        let ticket = Ticket { owner: 1, at: 64, end: 128, valid: AtomicBool::new(true), busy: Mutex::new(()) };
+        assert!(!stage31_already_invalid(&ticket));
+        ticket.valid.store(false, Ordering::Release);
+        assert!(stage31_already_invalid(&ticket));
+        assert!(stage31_already_invalid(&ticket));
+    }
 
     #[test]
     fn stage24b_latest_indices_match_ordered_suffix_search() {

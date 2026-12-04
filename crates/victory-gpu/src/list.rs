@@ -238,7 +238,7 @@ pub(crate) fn tables_done(lists: &[This]) {
         // SAFETY: the title passes our lists.
         let list = unsafe { &*this.cast::<List>() };
         if list.earlier.is_empty() {
-            list.state.lock().unwrap_or_else(|e| e.into_inner()).tables_done();
+            list.state.lock().unwrap_or_else(|e| e.into_inner()).live_tables_done();
         }
     }
 }

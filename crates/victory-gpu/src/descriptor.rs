@@ -1152,23 +1152,43 @@ pub(crate) fn with_view_heap<T>(f: impl FnOnce(&host::HostHeap) -> T) -> Option<
     Some(f(host))
 }
 
-/// A constant-buffer view in slot `index` of the shader heap `heap`, if it
-/// is still registered (a heap that is gone: nothing can read the slot).
+/// A recording-owned dynamic table entry. A heap address may be recycled
+/// after destruction; its host ID never transfers to the next heap.
+#[cfg(windows)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct PrivateConstant {
+    pub(crate) heap: usize,
+    pub(crate) generation: u64,
+    pub(crate) index: u32,
+}
+
+#[cfg(windows)]
+fn private_heap<'a>(registered: &'a std::sync::RwLockReadGuard<'_, Vec<(u64, u64, usize)>>, slot: PrivateConstant) -> Option<&'a host::HostHeap> {
+    if !registered.iter().any(|&(_, _, h)| h == slot.heap) { return None; }
+    // SAFETY: the caller holds SHADER_HEAPS for reading; registered heaps
+    // cannot finish destruction until the guard is released.
+    let host = unsafe { &*(slot.heap as *const Heap) }.host.get()?.as_ref()?;
+    (host.id() == slot.generation).then_some(host)
+}
+
+/// Write the descriptor for the version selected by this submission.
 #[cfg(windows)]
 pub(crate) fn constant_slot(
-    heap: usize,
-    index: u32,
+    slot: PrivateConstant,
     buffer: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
     gpu: u64,
     size: u32,
 ) {
     let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
-    if heaps.iter().any(|&(_, _, h)| h == heap)
-        // SAFETY: registered heaps are live (removed when dropped).
-        && let Some(Some(host)) = unsafe { &*(heap as *const Heap) }.host.get()
-    {
-        host.constant_at(index, buffer, gpu, size);
+    if let Some(host) = private_heap(&heaps, slot) {
+        host.constant_at(slot.index, buffer, gpu, size);
     }
+}
+
+#[cfg(windows)]
+pub(crate) fn clear_constant_slot(slot: PrivateConstant) {
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    if let Some(host) = private_heap(&heaps, slot) { host.make_null(slot.index); }
 }
 
 /// Batched [`constant_slot`] for many dynamic slots pointing into the same
@@ -1177,25 +1197,19 @@ pub(crate) fn constant_slot(
 #[cfg(windows)]
 pub(crate) fn constant_slots(
     buffer: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
-    slots: &[(usize, u32, u64, u32)],
+    slots: &[(PrivateConstant, u64, u32)],
 ) {
     if slots.is_empty() {
         return;
     }
     let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
-    let resolve = |heap: usize| -> Option<&host::HostHeap> {
-        if heaps.iter().any(|&(_, _, id)| id == heap) {
-            // SAFETY: registered heaps are live (removed when dropped).
-            unsafe { &*(heap as *const Heap) }.host.get().and_then(|o| o.as_ref())
-        } else {
-            None
-        }
-    };
-    let mut cached: Option<(usize, Option<&host::HostHeap>)> = None;
+    let mut cached: Option<((usize, u64), Option<&host::HostHeap>)> = None;
     let mut batch: Vec<(u32, u64, u32)> = Vec::with_capacity(slots.len());
-    for &(heap, index, gpu, size) in slots {
+    for &(slot, gpu, size) in slots {
+        let identity = (slot.heap, slot.generation);
+        let index = slot.index;
         match cached {
-            Some((id, host)) if id == heap => {
+            Some((id, host)) if id == identity => {
                 if host.is_some() {
                     batch.push((index, gpu, size));
                 }
@@ -1207,8 +1221,8 @@ pub(crate) fn constant_slots(
                     prev_host.constant_at_batch(buffer, &batch);
                     batch.clear();
                 }
-                let host = resolve(heap);
-                cached = Some((heap, host));
+                let host = private_heap(&heaps, slot);
+                cached = Some((identity, host));
                 if host.is_some() {
                     batch.push((index, gpu, size));
                 }
@@ -2732,6 +2746,9 @@ static FUNCTIONS: Table<24> = {
     Table(f)
 };
 
+#[cfg(all(test, windows))]
+pub(crate) use tests::with_test_private_constant;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2774,6 +2791,24 @@ mod tests {
     fn create(desc: HeapDesc, placement: Placement, out: &mut This) -> HRESULT {
         let extended = Extended(desc, placement);
         create_heap(std::ptr::null(), &extended.0, &HEAP_IIDS[0], out)
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn with_test_private_constant(f: impl FnOnce(PrivateConstant)) {
+        let mut handle = std::ptr::null();
+        let desc = HeapDesc { kind: VIEWS_KIND, flags: SHADER_VISIBLE, count: 8, nodes: 0 };
+        assert_eq!(create(desc, Placement { address: 0, size: 0 }, &mut handle), S_OK);
+        let host = heap(handle).host().expect("a real shader-visible D3D12 heap");
+        let index = host.dynamic(1).expect("a private slot");
+        let slot = PrivateConstant { heap: handle as usize, generation: host.id(), index };
+        {
+            let registered = SHADER_HEAPS.read().unwrap();
+            assert!(private_heap(&registered, slot).is_some());
+            assert!(private_heap(&registered, PrivateConstant { generation: slot.generation.wrapping_add(1), ..slot }).is_none());
+        }
+        f(slot);
+        release_dynamic_batch([(slot.heap, slot.generation, index, 1)]);
+        release(handle);
     }
 
     #[cfg(windows)]

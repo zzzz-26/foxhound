@@ -900,6 +900,9 @@ pub(crate) struct State {
     >,
     /// The list ran and its dynamic slots were given back.
     tables_gone: bool,
+    /// A live recording may be submitted again and publish another backing
+    /// to these same slots. Detached flights cannot replay after retirement.
+    has_private_fills: bool,
     /// This recording, for [`crate::descriptor::host::HostHeap::make_listed`]
     /// (0: it has none yet).
     recording: u64,
@@ -916,6 +919,10 @@ impl Drop for State {
 }
 
 impl State {
+    pub(crate) fn live_tables_done(&mut self) {
+        if !self.has_private_fills { self.tables_done(); }
+    }
+
     /// Extract ranges for a completed flight's shared release batch.
     pub(crate) fn take_dynamic_tables(&mut self, out: &mut Vec<(usize, u64, u32, u32)>) {
         // Preserve the existing repeated-recording warning and cleanup.
@@ -2207,6 +2214,7 @@ impl State {
         self.root_srv_slots.clear();
         self.root_uav_slots.clear();
         self.tables_gone = false;
+        self.has_private_fills = false;
         self.recording = 0;
         self.rebinds = [0; 2];
     }
@@ -6379,12 +6387,19 @@ impl State {
                             host.constant_at_into(index, &buffer, gpu, size, &mut batch);
                             continue;
                         }
+                        let slot = crate::descriptor::PrivateConstant {
+                            heap: std::ptr::from_ref(heap) as usize, generation: host.id(), index,
+                        };
+                        if crate::host::constant_fill::eligible(size) {
+                            self.has_private_fills = true;
+                            list.defer_constants(None, address as *const u8, size as usize, slot);
+                            continue;
+                        }
                         let Some((buffer, gpu, to)) = list.scratch_held(u64::from(size)) else {
                             host.make_null_into(index, &mut batch);
                             continue;
                         };
-                        let slot = (std::ptr::from_ref(heap) as usize, index);
-                        list.defer_constants(to, address as *const u8, size as usize, slot);
+                        list.defer_constants(Some(to), address as *const u8, size as usize, slot);
                         host.constant_at_into(index, &buffer, gpu, size, &mut batch);
                     }
                     Some(view) => {

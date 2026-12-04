@@ -9,6 +9,7 @@ use super::*;
 use crate::shadow::Shadow;
 
 use super::buffer_versions as version;
+use crate::descriptor::PrivateConstant;
 
 /// The stage (`VICTORY_CARD_STEPS`; off by default): `1` constant buffers
 /// of descriptor tables (`Step::Fill` with a slot of its own), `2` the
@@ -693,7 +694,7 @@ fn choose_layout(places: &mut [Place], gap: usize, compact: bool) -> (Vec<Span>,
 pub(super) enum FillTo {
     /// A descriptor slot that shows the fill's memory, and nothing else does
     /// (title heap, slot): it is made to show our buffer instead.
-    Slot(usize, u32),
+    Slot(PrivateConstant),
     /// A buffer the card can write, filled from its beginning.
     Buffer(ID3D12Resource),
 }
@@ -1170,11 +1171,11 @@ fn does_and_fills(
                     len,
                     asked: copy_blocked(written, dst, src, len).is_some(),
                 },
-                Step::Fill(_, src, len, to) => Does::Fill {
+                Step::Fill(to, src, len) => Does::Fill {
                     src: *src,
                     len: *len,
                     asked: read_blocked(written, *src, *len),
-                    to: to.is_some(),
+                    to: to.can_run_on_card(),
                 },
                 Step::Texture(staging) => {
                     let (at, len) = staging.memory();
@@ -1202,7 +1203,7 @@ fn does_and_fills(
             steps.push((std::ptr::from_ref::<HostList>(list) as usize, i));
             if fills {
                 dests.push(match step {
-                    Step::Fill(_, _, _, to) => to.clone(),
+                    Step::Fill(to, _, _) => to.card_target(),
                     _ => None,
                 });
             }
@@ -1355,7 +1356,7 @@ enum To {
     /// A host copy, and the title address.
     Copy(Arc<Shadow>, usize),
     /// A descriptor slot (title heap, slot).
-    Slot(usize, u32),
+    Slot(PrivateConstant),
     /// A buffer's beginning.
     Buffer(ID3D12Resource),
 }
@@ -2069,7 +2070,7 @@ impl Taken {
 /// made a view of the bytes the list copies into the buffer between
 /// ([`Own`]) for them (heap, index, address, bytes).
 pub(super) struct Slots {
-    ops: Vec<(usize, u32, u64, u32)>,
+    ops: Vec<(PrivateConstant, u64, u32)>,
     between: ID3D12Resource,
     parts: usize,
 }
@@ -2091,14 +2092,14 @@ impl Slots {
         crate::land::each_view(true, parts, &|part| {
             if batch_slots() {
                 let batch: Vec<_> = ops.iter().copied()
-                    .filter(|&(_, index, _, _)| index as usize / 4 % parts == part).collect();
+                    .filter(|(slot, _, _)| slot.index as usize / 4 % parts == part).collect();
                 // Same order for every slot; reuse the existing batched
                 // descriptor path, including its resource retirement.
                 crate::descriptor::constant_slots(&between, &batch);
             } else {
-                for &(heap, index, gpu, len) in &ops {
-                    if index as usize / 4 % parts == part {
-                        crate::descriptor::constant_slot(heap, index, &between, gpu, len);
+                for &(slot, gpu, len) in &ops {
+                    if slot.index as usize / 4 % parts == part {
+                        crate::descriptor::constant_slot(slot, &between, gpu, len);
                     }
                 }
             }
@@ -2381,7 +2382,7 @@ impl Host {
                     To::Copy(to, dst)
                 }
                 _ => match dests[i].take() {
-                    Some(FillTo::Slot(heap, index)) => To::Slot(heap, index),
+                    Some(FillTo::Slot(slot)) => To::Slot(slot),
                     Some(FillTo::Buffer(buffer)) => To::Buffer(buffer),
                     None => continue,
                 },
@@ -2501,7 +2502,7 @@ impl Host {
                 ops: ops
                     .iter()
                     .filter_map(|op| match op.to {
-                        To::Slot(heap, index) => Some((heap, index, gpu + op.at, op.len as u32)),
+                        To::Slot(slot) => Some((slot, gpu + op.at, op.len as u32)),
                         _ => None,
                     })
                     .collect(),
@@ -2515,17 +2516,17 @@ impl Host {
             if parts == 1 {
                 let mut batch = Vec::with_capacity(ops.len());
                 for op in &ops {
-                    if let To::Slot(heap, index) = &op.to {
-                        batch.push((*heap, *index, gpu + op.at, op.len as u32));
+                    if let To::Slot(slot) = &op.to {
+                        batch.push((*slot, gpu + op.at, op.len as u32));
                     }
                 }
                 crate::descriptor::constant_slots(&own.between, &batch);
             } else {
-                let mut buckets: Vec<Vec<(usize, u32, u64, u32)>> =
+                let mut buckets: Vec<Vec<(PrivateConstant, u64, u32)>> =
                     (0..parts).map(|_| Vec::with_capacity(ops.len() / parts + 16)).collect();
                 for op in &ops {
-                    if let To::Slot(heap, index) = &op.to {
-                        buckets[*index as usize / 4 % parts].push((*heap, *index, gpu + op.at, op.len as u32));
+                    if let To::Slot(slot) = &op.to {
+                        buckets[slot.index as usize / 4 % parts].push((*slot, gpu + op.at, op.len as u32));
                     }
                 }
                 let jobs: Vec<Box<dyn FnOnce() + Send>> = buckets

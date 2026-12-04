@@ -994,7 +994,7 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
                 more += 1;
             }
             if more != 0 {
-                super::with_binding(list, |s| {
+                super::with_binding("list call: batched root bindings", list, |s| {
                     bind_root(s, op, w);
                     let mut at = i;
                     while at < end {

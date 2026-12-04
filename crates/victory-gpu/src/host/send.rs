@@ -525,6 +525,7 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
             }
         };
         if total_tasks > 1 {
+            let _stage = crate::timeline::span("under: packing upload copies and scatter words");
             crate::land::each_under(total_tasks, &one);
         } else if total_tasks == 1 {
             one(0);
@@ -532,6 +533,7 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
     } else {
         if !work.is_empty() {
             if work.len() > 1 {
+                let _stage = crate::timeline::span("under: packing scatter words");
                 crate::land::each_under(work.len(), &run_scatter);
             } else {
                 run_scatter(0);

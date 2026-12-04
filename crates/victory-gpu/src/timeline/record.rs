@@ -23,8 +23,13 @@ pub(super) enum Kind {
     /// Lists went to the card: `a` the value signalled behind them, `b` the
     /// place of their timestamps plus one.
     Sent,
-    /// A present came back: a frame ends.
+    /// A relay batch from landing entry until waiter notification. `a` is
+    /// the host fence of the last included flight, `b` the flight count.
+    RelayPublished,
+    /// Successful host Present completion: a measured boundary.
     Frame,
+    /// Title-side Present returned (may precede actual display).
+    TitlePresent,
     /// The title is told something: `b` is stored at `a` (a fence, or what
     /// a list writes when it has run).
     Told,
@@ -58,20 +63,28 @@ struct Slot {
     written: AtomicBool,
 }
 
-/// Events kept, and stacks.
+/// Events kept, and stacks, over the process lifetime. Use one capture per run
+/// for full capacity; later captures may exhaust the remaining slots.
 const EVENTS: usize = 1 << 20;
 const STACKS: usize = 1 << 16;
 /// Return addresses of a stack.
 pub(super) const DEPTH: usize = 14;
 
 static ON: AtomicBool = AtomicBool::new(false);
+static STAMPING: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn stamping() -> bool { STAMPING.load(Ordering::Relaxed) }
 static SLOTS: AtomicPtr<Slot> = AtomicPtr::new(std::ptr::null_mut());
+// Monotonic slots for the process: a delayed producer cannot race a later
+// capture by overwriting an earlier slot. Bounds select one capture's events.
 static NEXT: AtomicUsize = AtomicUsize::new(0);
+static FIRST: AtomicUsize = AtomicUsize::new(0);
+static FIRST_TICK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static STACK: AtomicPtr<[usize; DEPTH]> = AtomicPtr::new(std::ptr::null_mut());
 static NEXT_STACK: AtomicUsize = AtomicUsize::new(0);
 
 /// [`ticks`] per second.
-pub(super) fn frequency() -> u64 {
+pub(crate) fn frequency() -> u64 {
     static TICKS: OnceLock<u64> = OnceLock::new();
     *TICKS.get_or_init(|| {
         let mut ticks = 0;
@@ -117,6 +130,7 @@ pub(super) fn put(kind: Kind, name: &'static str, t: (u64, u64), a: u64, b: u64,
 
 /// Records an event of `thread`.
 fn put_of(thread: u32, kind: Kind, name: &'static str, (t0, t1): (u64, u64), a: u64, b: u64, stack: u32) {
+    if !on() || t0 < FIRST_TICK.load(Ordering::Acquire) { return; }
     let slots = SLOTS.load(Ordering::Acquire);
     if slots.is_null() {
         return;
@@ -163,6 +177,11 @@ fn stack() -> u32 {
 
 /// Shorter spans of ours are not kept (microseconds).
 const SHORTEST: u64 = 5;
+pub(super) fn bind_trace_us() -> u64 {
+    static LIMIT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *LIMIT.get_or_init(|| std::env::var("VICTORY_STAGE28_BIND_TRACE_US").ok()
+        .and_then(|s| s.parse::<u64>().ok()).unwrap_or(SHORTEST).clamp(SHORTEST, 1000))
+}
 /// The stack of a wait or a list call this long is kept (microseconds).
 const DEEP: u64 = 50;
 
@@ -171,15 +190,25 @@ pub struct Span {
     name: &'static str,
     /// When it began (0: nothing is recorded).
     began: u64,
+    a: u64,
+    b: u64,
 }
 
 /// A span named `name`.
 #[inline(always)]
 pub fn span(name: &'static str) -> Span {
-    Span {
-        name,
-        began: if on() { ticks() } else { 0 },
-    }
+    tagged_span(name, 0, 0)
+}
+
+/// A span with a pool batch identifier and task count, or zero if untagged.
+#[inline(always)]
+pub(crate) fn tagged_span(name: &'static str, a: u64, b: u64) -> Span {
+    Span { name, began: if on() { ticks() } else { 0 }, a, b }
+}
+
+pub(crate) fn batch_id() -> u64 {
+    static NEXT_BATCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    if on() { NEXT_BATCH.fetch_add(1, Ordering::Relaxed) } else { 0 }
 }
 
 impl Span {
@@ -187,7 +216,7 @@ impl Span {
     #[inline(always)]
     pub fn next(&mut self, name: &'static str) {
         self.close();
-        (self.name, self.began) = (name, if on() { ticks() } else { 0 });
+        (self.name, self.began, self.a, self.b) = (name, if on() { ticks() } else { 0 }, 0, 0);
     }
 
     /// The span ends here.
@@ -198,8 +227,9 @@ impl Span {
         let began = std::mem::take(&mut self.began);
         if began != 0 {
             let now = ticks();
-            if micros(now - began) >= SHORTEST {
-                put(Kind::Span, self.name, (began, now), 0, 0, 0);
+            let shortest = if self.name.starts_with("bind: ") || self.name.starts_with("root: ") { bind_trace_us() } else { SHORTEST };
+            if self.a != 0 || micros(now - began) >= shortest {
+                put(Kind::Span, self.name, (began, now), self.a, self.b, 0);
             }
         }
     }
@@ -218,13 +248,13 @@ impl Drop for Span {
 const RUN_GAP: u64 = 10;
 
 /// A list call of the title's that took `took` has returned.
-pub(crate) fn called(took: std::time::Duration) {
+pub(crate) fn called(took: std::time::Duration, name: &'static str) {
     if !on() {
         return;
     }
     let inside = (took.as_nanos() as u64).saturating_mul(frequency()) / 1_000_000_000;
     let t1 = ticks();
-    let t0 = t1 - inside;
+    let t0 = t1.saturating_sub(inside);
     thread_local! {
         /// The run under way: from, to, calls, ticks inside them.
         static RUN: Cell<(u64, u64, u64, u64)> = const { Cell::new((0, 0, 0, 0)) };
@@ -241,7 +271,7 @@ pub(crate) fn called(took: std::time::Duration) {
         run.set((t0, t1, 1, inside));
     });
     if micros(inside) >= DEEP {
-        put(Kind::Span, "a long list call", (t0, t1), 0, 0, stack());
+        put(Kind::Span, name, (t0, t1), 0, 0, stack());
     }
 }
 
@@ -294,6 +324,7 @@ pub(super) fn kernel(name: &'static str, bytes: u64, t0: u64) {
 /// `fence` signalled behind them, with the timestamps at `stamp`;
 /// `compute`: a submission of a compute queue of the title's ([`COMPUTE`]).
 pub(crate) fn sent(t0: u64, fence: u64, stamp: Option<usize>, compute: bool) {
+    if let Some(at) = stamp { crate::host::stamp_sent(at, fence); }
     if on() {
         let b = stamp.map_or(0, |s| s as u64 + 1) | if compute { COMPUTE } else { 0 };
         put(Kind::Sent, "ExecuteCommandLists", (t0, ticks()), fence, b, 0);
@@ -303,6 +334,12 @@ pub(crate) fn sent(t0: u64, fence: u64, stamp: Option<usize>, compute: bool) {
 /// The bit of a sent event's second word (the timestamps' place plus one)
 /// that says it was a submission of a compute queue of the title's.
 pub(super) const COMPUTE: u64 = 1 << 63;
+
+pub(crate) fn relay_published(start: u64, fence: u64, flights: usize) {
+    if on() {
+        put(Kind::RelayPublished, "relay lands and publishes", (start, ticks()), fence, flights as u64, 0);
+    }
+}
 
 /// `value` is being stored at `at`, where the title looks for it.
 #[inline(always)]
@@ -356,7 +393,7 @@ pub(crate) fn title_thread() {
     }
 }
 
-/// Looks every quarter of a millisecond where the title's submitting threads
+/// Optionally samples where the title's submitting threads
 /// are, while the recording goes on: what they do outside our calls (a loop
 /// on a value in memory has no event of its own).
 fn sample() {
@@ -369,7 +406,7 @@ fn sample() {
     #[repr(C, align(16))]
     struct Aligned(CONTEXT);
     let mut open: Vec<(u32, *mut std::ffi::c_void)> = Vec::new();
-    while on() {
+    while stamping() {
         for place in &TITLES {
             let id = place.load(Ordering::Relaxed);
             if id == 0 {
@@ -419,10 +456,8 @@ fn sample() {
             }
             put_of(id, Kind::Sample, "a sample", (t, t), at as u64, 0, keep(frames));
         }
-        let until = ticks() + frequency() / 4000;
-        while ticks() < until {
-            std::hint::spin_loop();
-        }
+        // Sampling suspends title threads; avoid a dedicated busy spin.
+        std::thread::sleep(std::time::Duration::from_millis(1));
     }
     for (_, handle) in open {
         // SAFETY: opened above.
@@ -497,6 +532,7 @@ pub(super) fn wanted() -> bool {
 
 /// Where the recording is.
 struct Stage {
+    preparing: bool,
     ready: bool,
     began: bool,
     frames: u64,
@@ -506,53 +542,57 @@ struct Stage {
     before: Option<super::report::Threads>,
 }
 
-/// The title's present came back.
+static STAGE: Mutex<Stage> = Mutex::new(Stage {
+    preparing: false, ready: false, began: false, frames: 0, made: 0, writing: false, before: None,
+});
+
+/// Title returns are useful annotations, but not display boundaries.
 pub(crate) fn presented() {
-    let Some(asked) = asked() else {
-        return;
-    };
-    static STAGE: Mutex<Stage> = Mutex::new(Stage {
-        ready: false,
-        began: false,
-        frames: 0,
-        made: 0,
-        writing: false,
-        before: None,
-    });
+    let Some(asked) = asked() else { return; };
+    if on() {
+        let t = ticks();
+        put(Kind::TitlePresent, "title Present returned", (t, t), 0, 0, 0);
+    }
     let mut stage = STAGE.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(&after) = asked.after.get(stage.made) else {
-        return;
-    };
-    if stage.writing || asked.started.elapsed().as_secs_f64() < after {
-        return;
-    }
-    if !stage.ready {
-        // The buffers, the card's lists and the threads' clocks take a
-        // while: the recording begins two frames later.
-        stage.ready = true;
-        make_room();
-        crate::host::timeline_ready();
-        return;
-    }
+    let Some(&after) = asked.after.get(stage.made) else { return; };
+    if stage.preparing || stage.ready || stage.writing || asked.started.elapsed().as_secs_f64() < after { return; }
+    stage.preparing = true;
+    // Do not hold the stage lock across driver allocations: a host Present
+    // can finish while the title thread is preparing the capture.
+    drop(stage);
+    make_room();
+    crate::host::timeline_ready();
+    let mut stage = STAGE.lock().unwrap_or_else(|e| e.into_inner());
+    stage.preparing = false;
+    stage.ready = true;
+}
+
+/// Called once after a successful logical host Present, including an aside
+/// present. Start measuring only after a warm-up host interval; title-side
+/// queue returns cannot close the window. Keep a short tail for GPU stamps.
+pub(crate) fn host_presented(at: u64) {
+    let Some(asked) = asked() else { return; };
+    let mut stage = STAGE.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(&after) = asked.after.get(stage.made) else { return; };
+    if !stage.ready || stage.writing || asked.started.elapsed().as_secs_f64() < after { return; }
     if !stage.began {
         stage.began = true;
         stage.before = Some(super::report::Threads::now());
-        tracing::info!(file = %asked.file.display(), frames = asked.frames, "the timeline begins (VICTORY_TIMELINE)");
+        tracing::info!(file = %asked.file.display(), frames = asked.frames, "the timeline begins (host Present boundaries; one warm-up interval)");
         begin();
-        if std::thread::Builder::new().name("victory-sample".into()).spawn(sample).is_err() {
+        if crate::switch::on("VICTORY_TIMELINE_SAMPLE")
+            && std::thread::Builder::new().name("victory-sample".into()).spawn(sample).is_err() {
             tracing::warn!("the timeline is without samples of the title's threads");
         }
-        frame();
         return;
     }
-    frame();
+    put(Kind::Frame, "host Present completed", (at, at), 0, 0, 0);
+    // First marker is the start, subsequent markers finish intervals.
     stage.frames += 1;
-    if stage.frames < asked.frames {
-        return;
-    }
+    if stage.frames <= asked.frames { return; }
     stage.writing = true;
+    STAMPING.store(false, Ordering::SeqCst);
     let before = stage.before.take().unwrap_or_default();
-    // Several recordings: a file each.
     let file = match asked.after.len() {
         1 => asked.file.clone(),
         _ => {
@@ -563,24 +603,23 @@ pub(crate) fn presented() {
     drop(stage);
     let write = move || {
         let after = super::report::Threads::now();
-        // The spans under way at the last present end first.
         std::thread::sleep(std::time::Duration::from_millis(250));
         let data = end();
         super::report::write(&file, data, &before, &after, crate::host::timeline_stamps());
-        crate::host::timeline_restart();
         let mut stage = STAGE.lock().unwrap_or_else(|e| e.into_inner());
         (stage.began, stage.frames, stage.writing) = (false, 0, false);
         stage.made += 1;
     };
     if std::thread::Builder::new().name("victory-timeline".into()).spawn(write).is_err() {
+        ON.store(false, Ordering::SeqCst);
         tracing::warn!("no thread to write the timeline");
     }
 }
 
-/// A frame ends now.
+#[cfg(test)]
 pub(super) fn frame() {
     let t = ticks();
-    put(Kind::Frame, "present", (t, t), 0, 0, 0);
+    put(Kind::Frame, "host Present completed", (t,t), 0,0,0);
 }
 
 /// Makes the buffers (kept for good: a thread may be about to write).
@@ -599,7 +638,10 @@ pub(super) fn make_room() {
 
 /// Recording starts.
 pub(super) fn begin() {
+    FIRST.store(NEXT.load(Ordering::Acquire), Ordering::Release);
+    FIRST_TICK.store(ticks(), Ordering::Release);
     ON.store(true, Ordering::SeqCst);
+    STAMPING.store(true, Ordering::SeqCst);
 }
 
 /// What was recorded, in no order.
@@ -612,32 +654,42 @@ pub(super) struct Data {
 
 /// Recording ends.
 pub(super) fn end() -> Data {
+    STAMPING.store(false, Ordering::SeqCst);
     ON.store(false, Ordering::SeqCst);
     // Those about to write do.
     std::thread::sleep(std::time::Duration::from_millis(20));
     let taken = NEXT.load(Ordering::SeqCst);
+    let first = FIRST.load(Ordering::Acquire);
+    let from_tick = FIRST_TICK.load(Ordering::Acquire);
     TITLES.iter().for_each(|t| t.store(0, Ordering::SeqCst));
     let slots = SLOTS.load(Ordering::Acquire);
-    let mut events = Vec::with_capacity(taken.min(EVENTS));
-    for at in 0..taken.min(EVENTS) {
+    let mut events = Vec::with_capacity(taken.min(EVENTS).saturating_sub(first.min(EVENTS)));
+    for at in first.min(EVENTS)..taken.min(EVENTS) {
         // SAFETY: within the buffer; a written place is never written again.
         unsafe {
             let slot = &*slots.add(at);
             if slot.written.load(Ordering::Acquire) {
-                events.push((*slot.event.get()).assume_init());
-                slot.written.store(false, Ordering::Release);
+                let event = (*slot.event.get()).assume_init();
+                if event.t0 >= from_tick { events.push(event); }
             }
         }
     }
-    NEXT.store(0, Ordering::SeqCst);
-    let count = NEXT_STACK.swap(0, Ordering::SeqCst).min(STACKS);
-    // SAFETY: that many were given out; each was written before the event
-    // that names it.
-    let stacks = unsafe { std::slice::from_raw_parts(STACK.load(Ordering::Acquire), count) }.to_vec();
+    let count = NEXT_STACK.load(Ordering::Acquire).min(STACKS);
+    let mut stacks = vec![[0; DEPTH]; count];
+    let from = STACK.load(Ordering::Acquire);
+    // An event is released only after its stack has been written. Do not
+    // read slots merely reserved by threads delayed at the capture edge.
+    for e in &events {
+        if let Some(i) = (e.stack as usize).checked_sub(1).filter(|&i| i < count) {
+            // SAFETY: the collected event's release published this stack.
+            stacks[i] = unsafe { from.add(i).read() };
+        }
+    }
+    let lost = taken.saturating_sub(first).saturating_sub(events.len());
     Data {
         events,
         stacks,
-        lost: taken.saturating_sub(EVENTS),
+        lost,
     }
 }
 

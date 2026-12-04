@@ -150,8 +150,8 @@ const _: () = assert!(offset_of!(List, pipeline_shadow) + 32 == 0x560);
 /// Runs `f` with the host list and draw state of a title list, if there
 /// is a host GPU.
 #[cfg(windows)]
-fn with_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State)) {
-    with_state_on(host_list(this), this, f);
+fn with_state(name: &'static str, this: This, f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State)) {
+    with_state_on(name, host_list(this), this, f);
 }
 
 /// As [`with_state`], for a call that only changes what the next draw or
@@ -160,13 +160,14 @@ fn with_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut crate::dra
 /// back may still be joined if the binding stays as it was
 /// ([`crate::indirect::merge`]).
 #[cfg(windows)]
-fn with_binding(this: This, f: impl FnOnce(&mut crate::draw::State)) {
-    with_state_on(host_list_held(this), this, |_, s| f(s));
+fn with_binding(name: &'static str, this: This, f: impl FnOnce(&mut crate::draw::State)) {
+    with_state_on(name, host_list_held(this), this, |_, s| f(s));
 }
 
 /// As [`with_state`], with `list`, the host list of `this` as it was taken.
 #[cfg(windows)]
 fn with_state_on(
+    name: &'static str,
     list: Option<&crate::host::HostList>,
     this: This,
     f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State),
@@ -176,9 +177,17 @@ fn with_state_on(
     let started = std::time::Instant::now();
     // SAFETY: the title passes one of our lists.
     let state = unsafe { &(*this.cast::<List>()).state };
-    f(list, &mut state.lock().unwrap_or_else(|e| e.into_inner()));
     #[cfg(feature = "diagnostics")]
-    crate::copystat::recorded(started);
+    let waiting = crate::timeline::span("list state lock");
+    let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
+    #[cfg(feature = "diagnostics")]
+    waiting.end();
+    f(list, &mut state);
+    drop(state);
+    #[cfg(feature = "diagnostics")]
+    crate::copystat::recorded(started, name);
+    #[cfg(not(feature = "diagnostics"))]
+    let _ = name;
 }
 
 /// Work of ours at a place in a title list (DLSS in place of the title's
@@ -210,7 +219,7 @@ pub(crate) fn external(this: This, work: External) -> bool {
 /// [`external`]'s work on the list that records `this`'s calls.
 #[cfg(windows)]
 fn run_external(this: This, work: External) {
-    with_state(this, |host, state| {
+    with_state("list call: run_external", this, |host, state| {
         if work(host) {
             state.replay(host);
         }
@@ -239,7 +248,7 @@ pub(crate) fn tables_done(lists: &[This]) {
 /// indirect execution held back first ([`crate::host::HostList::title_call`]).
 #[cfg(windows)]
 pub(crate) fn host_list<'a>(this: This) -> Option<&'a crate::host::HostList> {
-    let list = host_list_held(this)?;
+    let list = host_list_raw(this)?;
     list.title_call();
     Some(list)
 }
@@ -250,6 +259,13 @@ pub(crate) fn host_list<'a>(this: This) -> Option<&'a crate::host::HostList> {
 /// ([`with_binding`]).
 #[cfg(windows)]
 fn host_list_held<'a>(this: This) -> Option<&'a crate::host::HostList> {
+    let list = host_list_raw(this)?;
+    list.touch_open_recording();
+    Some(list)
+}
+
+#[cfg(windows)]
+fn host_list_raw<'a>(this: This) -> Option<&'a crate::host::HostList> {
     if this.is_null() {
         return None;
     }
@@ -279,12 +295,19 @@ impl Detached {
     pub(crate) fn release_tables(&mut self) {
         self._state.tables_done();
     }
+
+    pub(crate) fn take_dynamic_tables(&mut self, out: &mut Vec<(usize, u64, u32, u32)>) {
+        self._state.take_dynamic_tables(out);
+    }
 }
 
 /// A host list that has run and waits to be used again, and the bytes of
 /// upload memory it keeps.
 #[cfg(windows)]
-struct Idle(crate::host::HostList, u64);
+struct Idle(crate::host::HostList, u64, u64);
+
+#[cfg(windows)]
+static LAST_POOL_MISS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 // SAFETY: D3D12 objects are free-threaded, and an idle list is touched by
 // nobody until it is taken out again.
@@ -310,6 +333,87 @@ static IDLE: std::sync::Mutex<(Vec<Idle>, u64)> = std::sync::Mutex::new((Vec::ne
 #[cfg(windows)]
 const IDLE_MOST: (usize, u64) = (512, 256 << 20);
 
+#[cfg(windows)]
+fn stage24_recycle_batch() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_STAGE24_RECYCLE_BATCH"))
+}
+
+#[cfg(windows)]
+pub(crate) fn stage24_idle_pressure() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_STAGE24_IDLE_PRESSURE"))
+}
+
+#[cfg(windows)]
+fn stage24_pool_stats() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_STAGE24_RELAY_STATS"))
+        || stage24_idle_pressure() || stage24_recycle_batch()
+}
+
+#[cfg(windows)]
+static STAGE24_POOL: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+
+#[cfg(windows)]
+fn pool_count(which: usize, n: u64) {
+    if stage24_pool_stats() {
+        STAGE24_POOL[which].fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+// Admit hot objects at the original cap even when commit is tight. The
+// earlier 64/128-list admission cap caused hundreds of creations/second.
+#[cfg(windows)]
+pub(crate) fn stage24_idle_caps() -> (usize, u64) { IDLE_MOST }
+
+// At most four genuinely cold objects in a pass, with a full warm floor
+// and a five-second cooldown after a pool miss. No change to fence/lag.
+#[cfg(windows)]
+fn cold_trim_count(now: u64, last_miss: u64, real: u64, ages: impl Iterator<Item = u64>, len: usize) -> usize {
+    if real > (1536u64 << 20) || now.saturating_sub(last_miss) < 5000 {
+        return 0;
+    }
+    ages.take(len.saturating_sub(256).min(4))
+        .take_while(|&at| now.saturating_sub(at) >= 30_000).count()
+}
+
+#[cfg(windows)]
+pub(crate) fn stage24_trim_idle() {
+    if !stage24_idle_pressure() { return; }
+    use std::sync::atomic::Ordering::Relaxed;
+    let now = crate::host::coarse_ms();
+    let real = crate::residency::commit_headroom();
+    // Zero is also the conservative unknown-headroom answer; no speculative
+    // object destruction on a failed memory-status query.
+    if real == 0 { return; }
+    let removed = {
+        let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+        let n = cold_trim_count(now, LAST_POOL_MISS.load(Relaxed), real,
+            idle.0.iter().map(|i| i.2), idle.0.len());
+        let removed: Vec<_> = idle.0.drain(..n).collect();
+        idle.1 -= removed.iter().map(|i| i.1).sum::<u64>();
+        removed
+    };
+    pool_count(4, removed.len() as u64);
+    pool_count(5, removed.iter().map(|i| i.1).sum());
+    drop(removed);
+}
+
+#[cfg(windows)]
+pub(crate) fn stage24_pool_line() {
+    if !stage24_pool_stats() { return; }
+    use std::sync::atomic::Ordering::Relaxed;
+    let [reused, created_or_attempted, returned, refused, trimmed, trimmed_scratch_bytes] = STAGE24_POOL.each_ref().map(|n| n.swap(0, Relaxed));
+    let (count, scratch_bytes) = {
+        let idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+        (idle.0.len(), idle.1)
+    };
+    let (count_cap, scratch_cap_bytes) = stage24_idle_caps();
+    tracing::info!(reused, created_or_attempted, returned, refused, trimmed, trimmed_scratch_bytes,
+        count, scratch_bytes, count_cap, scratch_cap_bytes, "stage24 idle list pool");
+}
+
 /// Whether host lists that have run are used again (on by default;
 /// `VICTORY_LIST_POOL=0`: each is made new and thrown away, as before).
 #[cfg(windows)]
@@ -325,14 +429,18 @@ fn fresh_list() -> Option<crate::host::HostList> {
     let idle = {
         let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
         let taken = idle.0.pop();
-        if let Some(Idle(_, bytes)) = &taken {
+        if let Some(Idle(_, bytes, _)) = &taken {
             idle.1 -= bytes;
         }
         taken
     };
     match idle {
-        Some(Idle(list, _)) => Some(list),
-        None => crate::host::host().and_then(|h| h.new_list().ok()),
+        Some(Idle(list, _, _)) => { pool_count(0, 1); Some(list) }
+        None => {
+            LAST_POOL_MISS.store(crate::host::coarse_ms(), std::sync::atomic::Ordering::Relaxed);
+            pool_count(1, 1);
+            crate::host::host().and_then(|h| h.new_list().ok())
+        }
     }
 }
 
@@ -345,6 +453,11 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
     if !pools() {
         return;
     }
+    let caps = stage24_idle_caps();
+    if stage24_recycle_batch() {
+        recycle_batched(lists, ran, caps);
+        return;
+    }
     for (i, Detached { host, _uploads, _state }) in lists.into_iter().enumerate() {
         // The descriptor slots and the upload memory its commands named.
         drop(_state);
@@ -352,9 +465,10 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         if !ran.contains(&i) {
             continue;
         }
-        if IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len() >= IDLE_MOST.0 {
+        if IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len() >= caps.0 {
             // Its submission has run: its prelude serves another list.
             host.give_prelude();
+            pool_count(3, 1);
             continue;
         }
         // As the title's reset does: what the list kept for its commands
@@ -362,11 +476,95 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         host.reset();
         let bytes = host.scratch_kept();
         let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
-        if idle.0.len() < IDLE_MOST.0 && idle.1 + bytes <= IDLE_MOST.1 {
-            idle.0.push(Idle(host, bytes));
+        if idle.0.len() < caps.0 && idle.1.saturating_add(bytes) <= caps.1 {
+            idle.0.push(Idle(host, bytes, crate::host::coarse_ms()));
             idle.1 += bytes;
+            pool_count(2, 1);
+        } else {
+            pool_count(3, 1);
         }
     }
+}
+
+// Mark membership once instead of scanning the complete submission order
+// per list. Reset outside the pool lock, publish in small batches so the
+// recording threads can start using them before an entire flight is reset.
+#[cfg(windows)]
+fn recycle_selection(len: usize, ran: &[usize]) -> Vec<bool> {
+    let mut selected = vec![false; len];
+    for &i in ran {
+        if let Some(mark) = selected.get_mut(i) { *mark = true; }
+    }
+    selected
+}
+
+#[cfg(windows)]
+fn recycle_batched(lists: Vec<Detached>, ran: &[usize], caps: (usize, u64)) {
+    let selected = recycle_selection(lists.len(), ran);
+    const CHUNK: usize = 8;
+    let mut iter = lists.into_iter().zip(selected);
+    let mut batch = Vec::with_capacity(CHUNK);
+    loop {
+        let room = {
+            let idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+            caps.0.saturating_sub(idle.0.len())
+        };
+        let mut consumed = 0;
+        for (Detached { host, _uploads, _state }, selected) in iter.by_ref().take(CHUNK) {
+            consumed += 1;
+            drop(_state);
+            drop(_uploads);
+            if !selected { continue; }
+            if batch.len() >= room {
+                host.give_prelude();
+                pool_count(3, 1);
+                continue;
+            }
+            host.reset();
+            let bytes = host.scratch_kept();
+            batch.push(Idle(host, bytes, crate::host::coarse_ms()));
+        }
+        if consumed == 0 { break; }
+        let mut rejected = Vec::new();
+        let mut accepted = 0;
+        {
+            let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+            for item in batch.drain(..) {
+                if idle.0.len() < caps.0 && idle.1.saturating_add(item.1) <= caps.1 {
+                    idle.1 += item.1;
+                    idle.0.push(item);
+                    accepted += 1;
+                } else {
+                    rejected.push(item);
+                }
+            }
+        }
+        pool_count(2, accepted);
+        pool_count(3, rejected.len() as u64);
+        drop(rejected); // Never run a driver destructor while IDLE is locked.
+    }
+}
+
+#[cfg(all(windows, test))]
+#[test]
+fn stage24_recycle_selection_matches_membership() {
+    for len in 0..65 {
+        let ran: Vec<_> = (0..128).map(|i| (i * 19) % 83).collect();
+        assert_eq!(recycle_selection(len, &ran), (0..len).map(|i| ran.contains(&i)).collect::<Vec<_>>());
+    }
+    assert_eq!(recycle_selection(4, &[3, 3, 0, 7]), [true, false, false, true]);
+}
+
+#[cfg(all(windows, test))]
+#[test]
+fn stage24b_cold_trim_preserves_warm_demand() {
+    let n = |now, miss, real, at, len| cold_trim_count(now, miss, real, std::iter::repeat(at), len);
+    assert_eq!(n(60_000, 59_000, 1 << 30, 0, 512), 0);
+    assert_eq!(n(60_000, 0, 5 << 30, 0, 512), 0);
+    assert_eq!(n(60_000, 0, 1 << 30, 31_000, 512), 0);
+    assert_eq!(n(60_000, 0, 1 << 30, 0, 256), 0);
+    assert_eq!(n(60_000, 0, 1 << 30, 0, 258), 2);
+    assert_eq!(n(60_000, 0, 1 << 30, 0, 512), 4);
 }
 
 /// A wait for a memory value recorded into list `this`, with waits cut
@@ -765,8 +963,8 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
         list.gate.clear();
     }
     #[cfg(windows)]
-    with_state(this, |host, state| {
-        host.reset();
+    with_state_on("list call: reset", host_list_raw(this), this, |host, state| {
+        host.reset_title();
         state.reset(pipeline);
     });
     crate::pipeline::bound(pipeline);
@@ -861,7 +1059,7 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
         && !barriers.is_null()
     {
         if count > 0 {
-            with_state(this, |_, state| state.synced());
+            with_state("list call: barrier", this, |_, state| state.synced());
         }
         // SAFETY: the title passes `count` barriers.
         let barriers = unsafe { std::slice::from_raw_parts(barriers, count as usize) };
@@ -953,7 +1151,7 @@ fn buffer_copy(this: This, list: &crate::host::HostList, to: *mut u8, from: *con
         return;
     }
     if list.place_copy(to as usize, from as usize, len) {
-        with_state(this, |_, state| state.copied());
+        with_state("list call: buffer_copy", this, |_, state| state.copied());
     } else {
         list.defer_copy(to, from, len);
     }
@@ -1594,7 +1792,7 @@ extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags:
     {
         let len = len as usize;
         if list.place_copy(dst as usize, src as usize, len) {
-            with_state(this, |_, state| state.copied());
+            with_state("list call: copy_memory", this, |_, state| state.copied());
             return;
         }
         list.defer(move || {
@@ -1621,7 +1819,7 @@ extern "system" fn driver_hint(_: This, _feature: u64, _value: u64) -> u64 {
 extern "system" fn dispatch_x(this: This, x: u32, y: u32, z: u32, flags: u32) {
     count_dispatch();
     #[cfg(windows)]
-    with_state(this, |list, s| s.dispatch(list, x, y, z, flags));
+    with_state("list call: dispatch_x", this, |list, s| s.dispatch(list, x, y, z, flags));
     #[cfg(not(windows))]
     let _ = (this, x, y, z, flags);
 }
@@ -1765,7 +1963,7 @@ static ALLOCATOR_FUNCTIONS: Table<24> = {
 extern "system" fn set_pipeline(this: This, pipeline: This) {
     crate::pipeline::bound(pipeline);
     #[cfg(windows)]
-    with_binding(this, |state| state.set_pipeline(pipeline));
+    with_binding("list call: set_pipeline", this, |state| state.set_pipeline(pipeline));
     #[cfg(not(windows))]
     let _ = this;
 }
@@ -1780,7 +1978,7 @@ extern "system" fn set_pipeline(this: This, pipeline: This) {
 extern "system" fn sync(this: This, flags: u32, control: u32, address: u64, size: u64) {
     #[cfg(windows)]
     {
-        with_state(this, |_, state| state.synced());
+        with_state("list call: sync", this, |_, state| state.synced());
         if let Some(list) = host_list(this) {
             crate::host::prof::mark(list, crate::host::prof::WAIT, 0, String::new);
             use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
@@ -1883,7 +2081,7 @@ mod state {
     }
 
     pub(super) extern "system" fn topology(this: This, topology: u32) {
-        with_state(this, |list, s| s.set_topology(list, topology));
+        with_state("list call: topology", this, |list, s| s.set_topology(list, topology));
     }
     pub(super) extern "system" fn viewports(
         this: This,
@@ -1892,34 +2090,34 @@ mod state {
     ) {
         // (Through the draw state, which keeps them for the host list
         // that continues this one after a cut: `State::replay`.)
-        with_state(this, |list, s| s.set_viewports(list, items(viewports, count)));
+        with_state("list call: viewports", this, |list, s| s.set_viewports(list, items(viewports, count)));
     }
     pub(super) extern "system" fn scissors(this: This, count: u32, rects: *const RECT) {
-        with_state(this, |list, s| s.set_scissors(list, items(rects, count)));
+        with_state("list call: scissors", this, |list, s| s.set_scissors(list, items(rects, count)));
     }
     pub(super) extern "system" fn blend_factor(this: This, factor: *const [f32; 4]) {
-        with_state(this, |list, s| {
+        with_state("list call: blend_factor", this, |list, s| {
             // SAFETY: the title passes four floats or null.
             s.set_blend_factor(list, unsafe { factor.as_ref() })
         });
     }
     pub(super) extern "system" fn stencil_ref(this: This, reference: u32) {
-        with_state(this, |list, s| s.set_stencil_ref(list, reference));
+        with_state("list call: stencil_ref", this, |list, s| s.set_stencil_ref(list, reference));
     }
     pub(super) extern "system" fn depth_bounds(this: This, min: f32, max: f32) {
-        with_state(this, |list, s| s.set_depth_bounds(list, min, max));
+        with_state("list call: depth_bounds", this, |list, s| s.set_depth_bounds(list, min, max));
     }
     pub(super) extern "system" fn heaps(this: This, count: u32, heaps: *const This) {
-        with_binding(this, |s| s.set_heaps(items(heaps, count)));
+        with_binding("list call: heaps", this, |s| s.set_heaps(items(heaps, count)));
     }
     pub(super) extern "system" fn compute_table(this: This, slot: u32, handle: u64) {
-        with_binding(this, |s| s.set_table(true, slot, handle));
+        with_binding("list call: compute_table", this, |s| s.set_table(true, slot, handle));
     }
     pub(super) extern "system" fn graphics_table(this: This, slot: u32, handle: u64) {
-        with_binding(this, |s| s.set_table(false, slot, handle));
+        with_binding("list call: graphics_table", this, |s| s.set_table(false, slot, handle));
     }
     pub(super) extern "system" fn compute_constant(this: This, slot: u32, value: u32, offset: u32) {
-        with_binding(this, |s| s.set_constants(true, slot, &[value], offset));
+        with_binding("list call: compute_constant", this, |s| s.set_constants(true, slot, &[value], offset));
     }
     pub(super) extern "system" fn graphics_constant(
         this: This,
@@ -1927,7 +2125,7 @@ mod state {
         value: u32,
         offset: u32,
     ) {
-        with_binding(this, |s| s.set_constants(false, slot, &[value], offset));
+        with_binding("list call: graphics_constant", this, |s| s.set_constants(false, slot, &[value], offset));
     }
     pub(super) extern "system" fn compute_constants(
         this: This,
@@ -1936,7 +2134,7 @@ mod state {
         values: *const u32,
         offset: u32,
     ) {
-        with_binding(this, |s| s.set_constants(true, slot, items(values, count), offset));
+        with_binding("list call: compute_constants", this, |s| s.set_constants(true, slot, items(values, count), offset));
     }
     pub(super) extern "system" fn graphics_constants(
         this: This,
@@ -1945,18 +2143,18 @@ mod state {
         values: *const u32,
         offset: u32,
     ) {
-        with_binding(this, |s| s.set_constants(false, slot, items(values, count), offset));
+        with_binding("list call: graphics_constants", this, |s| s.set_constants(false, slot, items(values, count), offset));
     }
     /// Root constant buffer, shader resource and unordered access views.
     pub(super) extern "system" fn compute_view(this: This, slot: u32, address: u64) {
-        with_binding(this, |s| s.set_view(true, slot, address));
+        with_binding("list call: compute_view", this, |s| s.set_view(true, slot, address));
     }
     pub(super) extern "system" fn graphics_view(this: This, slot: u32, address: u64) {
-        with_binding(this, |s| s.set_view(false, slot, address));
+        with_binding("list call: graphics_view", this, |s| s.set_view(false, slot, address));
     }
     pub(super) extern "system" fn index_buffer(this: This, view: *const IndexView) {
         // SAFETY: the title passes a view or null.
-        with_binding(this, |s| s.set_index_buffer(unsafe { view.as_ref() }));
+        with_binding("list call: index_buffer", this, |s| s.set_index_buffer(unsafe { view.as_ref() }));
     }
     pub(super) extern "system" fn vertex_buffers(
         this: This,
@@ -1964,7 +2162,7 @@ mod state {
         count: u32,
         views: *const VertexView,
     ) {
-        with_binding(this, |s| {
+        with_binding("list call: vertex_buffers", this, |s| {
             if views.is_null() {
                 s.clear_vertex_buffers(start, count);
             } else {
@@ -1990,7 +2188,7 @@ mod state {
         };
         // SAFETY: the title passes a handle or null.
         let depth = unsafe { depth.as_ref() }.copied().unwrap_or(0);
-        with_state(this, |list, s| s.set_targets(list, &handles, depth));
+        with_state("list call: targets", this, |list, s| s.set_targets(list, &handles, depth));
     }
     pub(super) extern "system" fn draw(
         this: This,
@@ -2000,13 +2198,13 @@ mod state {
         first_instance: u32,
     ) {
         super::count_draw();
-        with_state(this, |list, s| {
+        with_state("list call: draw", this, |list, s| {
             s.draw(list, vertices, instances, first, first_instance)
         });
     }
     pub(super) extern "system" fn dispatch(this: This, x: u32, y: u32, z: u32) {
         super::count_dispatch();
-        with_state(this, |list, s| s.dispatch(list, x, y, z, 0));
+        with_state("list call: dispatch", this, |list, s| s.dispatch(list, x, y, z, 0));
     }
     /// `DispatchMesh(x, y, z)` (the PC method of List6); the title's mesh
     /// programs take `x` groups only.
@@ -2016,7 +2214,7 @@ mod state {
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| tracing::warn!(x, y, z, "a mesh dispatch with y or z groups"));
         }
-        with_state(this, |list, s| s.dispatch_mesh(list, x));
+        with_state("list call: dispatch_mesh", this, |list, s| s.dispatch_mesh(list, x));
     }
     /// `DispatchMeshX(x, flags, indirect arguments, payload)`.
     /// shortcut: dispatches whose group count is in GPU memory (indirect)
@@ -2038,7 +2236,7 @@ mod state {
             }
             return;
         }
-        with_state(this, |list, s| s.dispatch_mesh(list, x));
+        with_state("list call: dispatch_mesh_x", this, |list, s| s.dispatch_mesh(list, x));
     }
     pub(super) extern "system" fn draw_indexed(
         this: This,
@@ -2049,7 +2247,7 @@ mod state {
         first_instance: u32,
     ) {
         super::count_draw();
-        with_state(this, |list, s| {
+        with_state("list call: draw_indexed", this, |list, s| {
             s.draw_indexed(list, indices, instances, first, base, first_instance)
         });
     }
@@ -2134,7 +2332,7 @@ extern "system" fn execute_indirect(
         const DISPATCH: u32 = 2;
         const DISPATCH_SINGLE: u32 = 105;
         let kind = if *kind == DISPATCH_SINGLE { DISPATCH } else { *kind };
-        with_state_on(host_list_held(this), this, |list, s| {
+        with_state_on("list call: execute_indirect", host_list_held(this), this, |list, s| {
             ran = s.execute_indirect(list, (kind, stride, max), address, counter);
         });
     } else {
@@ -2385,7 +2583,7 @@ extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
         && let Some(list) = host_list(this)
     {
         use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
-        with_state(this, |_, state| state.synced());
+        with_state("list call: barrier_groups", this, |_, state| state.synced());
         // SAFETY: the same layout; no resource named.
         let barrier = unsafe { std::mem::transmute::<Barrier, D3D12_RESOURCE_BARRIER>(UAV_BARRIER) };
         // SAFETY: an open list.

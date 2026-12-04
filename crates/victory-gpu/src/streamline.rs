@@ -73,7 +73,7 @@ pub struct Asked {
     /// without the interface is copied or tagged where the title draws its
     /// interface into the frame (Series X).
     pub hudless: bool,
-    /// `VICTORY_STREAMLINE_PRESENT=1`: with DLSS and no frame generation,
+    /// `VICTORY_STREAMLINE_PRESENT=0` opts out: with DLSS and no frame generation,
     /// our swap chain is Streamline's proxy of it, so that Streamline sees
     /// the presents (its bookkeeping per frame).
     pub present_hook: bool,
@@ -118,7 +118,7 @@ impl Asked {
             reactive: var("VICTORY_DLSS_REACTIVE").is_none_or(|v| v.trim() != "0"),
             log_dir: var("VICTORY_STREAMLINE_LOG").filter(|v| !v.trim().is_empty() && v.trim() != "0").map(PathBuf::from),
             hudless: var("VICTORY_FRAMEGEN_HUDLESS").is_none_or(|v| v.trim() != "0"),
-            present_hook: on("VICTORY_STREAMLINE_PRESENT"),
+            present_hook: var("VICTORY_STREAMLINE_PRESENT").is_none_or(|v| v.trim() != "0"),
             fsr_framegen,
             fsr_upscale,
             fidelityfx_dir: fsr::dir_from_env(),
@@ -326,6 +326,40 @@ static PROXIES: OnceLock<Proxies> = OnceLock::new();
 static SWAP_CHAIN_PROXIED: AtomicBool = AtomicBool::new(false);
 /// Our swap chain is Streamline's proxy of it ([`present_hooked`]).
 static PRESENT_HOOKED: AtomicBool = AtomicBool::new(false);
+static PRESENT_CALLS: AtomicU64 = AtomicU64::new(0);
+static PRESENT_CALLS_ALL: AtomicU64 = AtomicU64::new(0);
+static PRESENT_ERRORS_ALL: AtomicU64 = AtomicU64::new(0);
+static PRESENT_ERRORS: AtomicU64 = AtomicU64::new(0);
+static PRESENT_COMMON_MISSING: AtomicU64 = AtomicU64::new(0);
+
+/// Count the actual Present calls (not title presents or DLSS evaluations).
+/// A proxy call is evidence of routing, not proof that the SDK ran its hook.
+pub(crate) fn present_answered(ok: bool) {
+    if DLSS_READY.load(Relaxed) || FG_READY.load(Relaxed) {
+        PRESENT_CALLS.fetch_add(1, Relaxed);
+        PRESENT_CALLS_ALL.fetch_add(1, Relaxed);
+        if !ok {
+            PRESENT_ERRORS.fetch_add(1, Relaxed);
+            PRESENT_ERRORS_ALL.fetch_add(1, Relaxed);
+        }
+    }
+}
+
+pub(crate) fn present_proxy_active() -> bool {
+    SWAP_CHAIN_PROXIED.load(Acquire) || PRESENT_HOOKED.load(Acquire)
+}
+
+/// The previous chain (if any) no longer participates in presentation.
+/// Do not stack independent vendors' frame-generation proxies.
+pub(crate) fn new_present_chain(fsr: bool) {
+    SWAP_CHAIN_PROXIED.store(false, Release);
+    PRESENT_HOOKED.store(false, Release);
+    HUDLESS_WANTED.store(false, Release);
+    if fsr && DLSS_READY.load(Acquire) {
+        tracing::warn!("Streamline: FSR frame generation owns the swap chain; DLSS presentation bookkeeping is not verified on this path");
+    }
+}
+
 
 /// Library calls that are not thread safe, and what the upscaling keeps
 /// between frames, one caller at a time.
@@ -755,6 +789,9 @@ unsafe extern "C" fn log_message(kind: u32, message: *const c_char) {
     let text = text.trim_end();
     // (Every plugin in the folder that was not asked for says so.)
     let noise = text.contains("since it is was not requested by the host");
+    if text.contains("presentCommon() was not observed") {
+        PRESENT_COMMON_MISSING.fetch_add(1, Relaxed);
+    }
     match kind {
         abi::LOG_ERROR => tracing::error!(target: "streamline", "{text}"),
         abi::LOG_WARN if !noise => tracing::warn!(target: "streamline", "{text}"),
@@ -1075,7 +1112,7 @@ pub(crate) fn swap_chain_made(proxied: bool, error: Option<&windows::core::Error
     }
 }
 
-/// `VICTORY_STREAMLINE_PRESENT=1`, DLSS without frame generation: Streamline's
+/// DLSS without frame generation (unless `VICTORY_STREAMLINE_PRESENT=0`): Streamline's
 /// proxy of `swap_chain`, whose Present, ResizeBuffers and GetBuffer run
 /// Streamline's hooks first (its common plugin frees what it retired and
 /// keeps its video memory budget at each present; without it, it logs
@@ -1084,7 +1121,13 @@ pub(crate) fn swap_chain_made(proxied: bool, error: Option<&windows::core::Error
 /// owns the swap chain, or the upgrade fails.
 pub(crate) fn present_hooked(swap_chain: IDXGISwapChain3) -> IDXGISwapChain3 {
     let (Some(plan), Some(sl)) = (PLAN.get(), SL.get()) else { return swap_chain };
-    if !plan.asked.present_hook || !plan.dlss || !DLSS_READY.load(Acquire) || SWAP_CHAIN_PROXIED.load(Acquire) {
+    // Called only for a newly created native chain, never for the FG or FSR proxy.
+    PRESENT_HOOKED.store(false, Release);
+    if !plan.dlss || !DLSS_READY.load(Acquire) || SWAP_CHAIN_PROXIED.load(Acquire) {
+        return swap_chain;
+    }
+    if !plan.asked.present_hook {
+        tracing::warn!("Streamline: present bookkeeping explicitly bypassed (VICTORY_STREAMLINE_PRESENT=0)");
         return swap_chain;
     }
     let mut raw = swap_chain.as_raw();
@@ -2212,7 +2255,7 @@ fn shut_down() -> Option<String> {
     let (sl, host) = (SL.get()?, crate::host::host()?);
     resizing();
     host.drop_presenter();
-    for ready in [&FG_READY, &DLSS_READY, &SWAP_CHAIN_PROXIED, &HUDLESS_WANTED] {
+    for ready in [&FG_READY, &DLSS_READY, &SWAP_CHAIN_PROXIED, &PRESENT_HOOKED, &HUDLESS_WANTED] {
         ready.store(false, Release);
     }
     *lock(&SUBMITTED) = None;
@@ -2230,6 +2273,9 @@ fn check_run(output: [u32; 2], device: bool, present: bool) -> Vec<String> {
     };
     asked.dlss = true;
     // (`VICTORY_STREAMLINE_PRESENT=1` is for DLSS without frame generation.)
+    // Preserve the CLI's historical default: test FG unless the DLSS-only
+    // presentation check was explicitly requested. Gameplay defaults differ.
+    asked.present_hook = std::env::var("VICTORY_STREAMLINE_PRESENT").is_ok_and(|v| v.trim() == "1");
     asked.framegen = !asked.present_hook;
     let available = match load_and_init(&asked, false) {
         Ok(available) => available,
@@ -2309,9 +2355,6 @@ fn check_run(output: [u32; 2], device: bool, present: bool) -> Vec<String> {
         // them than Streamline waits for a present.)
         let hooked = present && asked.present_hook && !framegen;
         for round in 0..if hooked { 120 } else { 3 } {
-            if hooked && round > 0 {
-                host.present_planes(&base, 0, None, round);
-            }
             let id = NEXT_ID.fetch_add(1, Relaxed) + 1;
             let list = match host.new_list() {
                 Ok(list) => list,
@@ -2342,10 +2385,19 @@ fn check_run(output: [u32; 2], device: bool, present: bool) -> Vec<String> {
                     return lines;
                 }
             }
+            if hooked {
+                host.present_planes(&base, 0, None, round + 1);
+            }
+        }
+        if hooked {
+            host.wait_present_calls();
+            lines.push(format!("DLSS presentation check: actual Present calls {}, HRESULT failures {}, missing-common diagnostics {}, proxy active {}",
+                PRESENT_CALLS_ALL.load(Relaxed), PRESENT_ERRORS_ALL.load(Relaxed),
+                PRESENT_COMMON_MISSING.load(Relaxed), present_proxy_active()));
         }
         lines.push(if hooked {
             format!(
-                "DLSS ran 120 times on stand-in textures with a present after each; our swap chain is {}Streamline's proxy of it (VICTORY_STREAMLINE_PRESENT=1); the device is fine",
+                "DLSS ran 120 times on stand-in textures; requested a present after each; our swap chain is {}Streamline's proxy of it (VICTORY_STREAMLINE_PRESENT=1); see actual present counts above",
                 if PRESENT_HOOKED.load(Relaxed) { "" } else { "NOT " }
             )
         } else {
@@ -2443,6 +2495,13 @@ pub(crate) fn line(frames: f64) {
     let Some(plan) = PLAN.get() else { return };
     let [done, failed, forwarded, on, off, shown] =
         [&EVALUATED, &FAILED, &FORWARDED, &FG_ON, &FG_OFF, &FG_SHOWN].map(|c| c.swap(0, Relaxed));
+    if plan.dlss || plan.framegen {
+        let presents = PRESENT_CALLS.swap(0, Relaxed);
+        let errors = PRESENT_ERRORS.swap(0, Relaxed);
+        tracing::info!(presents, errors, proxy_active = present_proxy_active(),
+            missing_common_total = PRESENT_COMMON_MISSING.load(Relaxed),
+            "stage24b Streamline presentation routing");
+    }
     if plan.dlss || forwarded > 0 {
         tracing::info!(
             "DLSS per frame: {:.2} upscalings by DLSS ({:.2} of them with the scene jittered), {:.2} failed, {:.2} left to the \

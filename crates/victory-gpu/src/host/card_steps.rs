@@ -1358,6 +1358,73 @@ enum To {
     Buffer(ID3D12Resource),
 }
 
+/// Adjacent copies can be fused only within one dependency level and one
+/// direction. Exact contiguity on both sides is required; never bridge gaps.
+fn stage27_join_offsets(a: (u64,u64,u64), b: (u64,u64,u64)) -> Option<u64> {
+    let (src, dst, len) = a;
+    let (next_src, next_dst, next_len) = b;
+    if len == 0 || next_len == 0 || src.checked_add(len)? != next_src || dst.checked_add(len)? != next_dst {
+        return None;
+    }
+    let merged = len.checked_add(next_len)?;
+    src.checked_add(merged)?;
+    dst.checked_add(merged)?;
+    Some(merged)
+}
+
+static STAGE27_NATIVE_COPIES: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+fn stage27_copy_coalesce() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_STAGE27_COPY_COALESCE"))
+}
+
+/// Retains order, resource identities, offsets, and the original barriers.
+/// The fixed scratch buffer is distinct from the per-range resource as in
+/// the original recorder. Neither copies across levels nor gather dispatches
+/// are combined. `record` still owns all resource-state transitions.
+fn stage27_native_ranges<'a>(
+    ranges: &[(&'a ID3D12Resource, u64, u64, u64)],
+    scratch: &ID3D12Resource,
+    mut emit: impl FnMut(&'a ID3D12Resource, u64, u64, u64),
+) {
+    if !stage27_copy_coalesce() {
+        for &(buffer, offset, at, len) in ranges { emit(buffer, offset, at, len); }
+        return;
+    }
+    let mut pending: Option<(&'a ID3D12Resource,u64,u64,u64)> = None;
+    let mut emitted = 0u64;
+    let mut joined_bytes = 0u64;
+    for &(buffer, offset, at, len) in ranges {
+        if let Some((prev, src, dst, size)) = pending {
+            if prev.as_raw() == buffer.as_raw() && buffer.as_raw() != scratch.as_raw() {
+                if let Some(merged) = stage27_join_offsets((src,dst,size),(offset,at,len)) {
+                    pending = Some((prev,src,dst,merged));
+                    joined_bytes += len;
+                    continue;
+                }
+            }
+            emit(prev,src,dst,size);
+            emitted += 1;
+        }
+        pending = Some((buffer,offset,at,len));
+    }
+    if let Some((buffer,offset,at,len)) = pending { emit(buffer,offset,at,len); emitted += 1; }
+    STAGE27_NATIVE_COPIES[0].fetch_add(ranges.len() as u64, Ordering::Relaxed);
+    STAGE27_NATIVE_COPIES[1].fetch_add(emitted, Ordering::Relaxed);
+    STAGE27_NATIVE_COPIES[2].fetch_add(joined_bytes, Ordering::Relaxed);
+}
+
+#[cfg(test)]
+#[test]
+fn stage27_join_requires_exact_contiguity_and_checked_bounds() {
+    assert_eq!(stage27_join_offsets((10,20,4),(14,24,8)), Some(12));
+    assert_eq!(stage27_join_offsets((10,20,4),(14,25,8)), None);
+    assert_eq!(stage27_join_offsets((10,20,4),(13,24,8)), None);
+    assert_eq!(stage27_join_offsets((10,20,0),(10,20,8)), None);
+    assert_eq!(stage27_join_offsets((10,20,4),(14,24,0)), None);
+    assert_eq!(stage27_join_offsets((u64::MAX-4,20,4),(u64::MAX,24,1)), None);
+}
+
 /// Records a level of what [`stage`] describes into `list` (open): `reads`
 /// are copied into `between` (source, offset in it, offset in `between`,
 /// bytes), then `writes` out of it (destination, offset in it, offset in
@@ -1405,13 +1472,13 @@ fn record(
         } else {
             list.ResourceBarrier(&[transition(between, constants, dest)]);
         }
-        for &(buffer, offset, at, len) in reads {
+        stage27_native_ranges(reads, between, |buffer, offset, at, len| {
             list.CopyBufferRegion(between, at, buffer, offset, len);
-        }
+        });
         list.ResourceBarrier(&barriers);
-        for &(buffer, offset, at, len) in writes {
+        stage27_native_ranges(writes, between, |buffer, offset, at, len| {
             list.CopyBufferRegion(buffer, offset, between, at, len);
-        }
+        });
         if !done.is_empty() {
             list.ResourceBarrier(&done);
         }
@@ -2474,6 +2541,10 @@ fn count_refusal(why: &'static str) {
 
 /// For the frame-rate line.
 pub(super) fn log(frames: f64) {
+    if stage27_copy_coalesce() {
+        let [original, emitted, joined_bytes] = STAGE27_NATIVE_COPIES.each_ref().map(|n| n.swap(0, Ordering::Relaxed));
+        tracing::info!(original, emitted, joined_bytes, "stage27 native step copy coalescing (interval counts)");
+    }
     if graph_on() {
         let [plans, steps, levels] = GRAPH.each_ref().map(|n| n.swap(0, Ordering::Relaxed));
         tracing::info!(plans,steps,levels,"stage14 interval dependency graph");

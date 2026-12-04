@@ -61,6 +61,7 @@ pub(crate) struct Shadow {
     landing: std::sync::atomic::AtomicBool,
     /// The bytes of `buffer`, once asked.
     width: std::sync::OnceLock<u64>,
+    root_flags: std::sync::OnceLock<i32>,
     pub(crate) buffer: ID3D12Resource,
     data: *mut u8,
     gpu: u64,
@@ -5237,15 +5238,22 @@ pub(crate) fn let_go_idle() {
         }
         let idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
         let idle_ms = card_window_idle_ms().map_or(idle_ms, |ms| idle_ms.min(ms));
-        let idle: Vec<(u64, u64)> = map
+        let is_idle = |s: &Arc<Shadow>| {
+            Arc::strong_count(s) == 1
+                && crate::host::long_ago(s.used.load(Ordering::Relaxed), idle_ms, IDLE_FRAMES)
+                && crate::host::references(&s.buffer) == 1
+        };
+        let mut idle: Vec<(u64, u64)> = map
             .iter()
-            .filter(|(_, s)| {
-                Arc::strong_count(s) == 1
-                    && crate::host::long_ago(s.used.load(Ordering::Relaxed), idle_ms, IDLE_FRAMES)
-                    && crate::host::references(&s.buffer) == 1
-            })
+            .filter(|(_, s)| is_idle(s))
             .map(|(key, _)| *key)
             .collect();
+        if root_owner_on() && !idle.is_empty() {
+            // No invalidation on an empty sweep. Before any removal, stop
+            // old weak-cache answers and repeat the reference/age proof.
+            LOOSE_CHANGED.fetch_add(1, Ordering::SeqCst);
+            idle.retain(|key| map.get(key).is_some_and(is_idle));
+        }
         let gone = idle.into_iter().filter_map(|key| map.remove(&key)).collect();
         map.prune_aliases();
         gone
@@ -5323,6 +5331,25 @@ impl Shadow {
     #[inline]
     pub(crate) fn buffer_gpu(&self) -> u64 {
         self.gpu
+    }
+
+    /// Native buffer base, not the biased start of title bytes in a placed
+    /// buffer. All Shadow constructors retain the immutable GPU address.
+    pub(crate) fn root_resource_gpu(&self) -> u64 {
+        if root_owner_on() {
+            self.gpu - self.place.as_ref().map_or(0, |(_, bias)| *bias)
+        } else {
+            // SAFETY: the resource is alive with this shadow.
+            unsafe { self.buffer.GetGPUVirtualAddress() }
+        }
+    }
+
+    pub(crate) fn root_resource_flags(&self) -> i32 {
+        let ask = || {
+            // SAFETY: live immutable resource description.
+            unsafe { self.buffer.GetDesc() }.Flags.0
+        };
+        if root_owner_on() { *self.root_flags.get_or_init(ask) } else { ask() }
     }
 
     /// The title memory the copy is of: its start and length.
@@ -5426,6 +5453,7 @@ impl Shadow {
             landings: Mutex::default(),
             landing: Default::default(),
             width: Default::default(),
+            root_flags: Default::default(),
             buffer,
             data,
             gpu,
@@ -6216,6 +6244,7 @@ impl Shadow {
             // (Not on the threads of `wide`: the thread that waits there
             // takes whatever work comes, and a landing's takes the lock.)
             if stale.len() > 2 && under_wide() {
+                let _stage = crate::timeline::span("under: merging stale pages");
                 crate::land::each_under(stale.len(), &one);
             } else {
                 (0..stale.len()).for_each(one);
@@ -8048,7 +8077,7 @@ pub(crate) fn unregister(resource: usize, start: u64) {
 /// its copy (diagnostics: which buffer a dropped program's root view names).
 #[cfg(feature = "diagnostics")]
 pub(crate) fn extent(address: u64) -> Option<(u64, u64)> {
-    buffers()
+    buffers_read()
         .range(..=(address, usize::MAX))
         .rev()
         .take(64)
@@ -8065,6 +8094,7 @@ pub(crate) fn in_place_let_go(at: u64, len: u64) -> u64 {
     let mut gone: Vec<Arc<Shadow>> = Vec::new();
     {
         let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
+        if root_owner_on() { LOOSE_CHANGED.fetch_add(1, Ordering::SeqCst); }
         let keys: Vec<(u64, u64)> = map
             .range((at.saturating_sub(WINDOW), 0)..(end, 0))
             .filter(|(key, shadow)| shadow.place.is_some() && key.0 + key.1 > at)
@@ -8220,6 +8250,90 @@ pub(crate) fn find_bounded_view(base: u64, width: u64, start: u64, bytes: u64) -
     lookup(base, width, false, Some((start, end)))
 }
 
+// Stage 28: the registered lookup already has FOUND. Cache only successful
+// ordinary canonical-window answers on the registered-miss path. The two
+// generations cover both priority changes (a registered buffer wins) and
+// window ownership/alias changes. Weak references never extend residency.
+static LOOSE_CHANGED: AtomicU64 = AtomicU64::new(1);
+static ROOT_OWNER_STATS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+type OwnerGeneration = (u64, u64);
+struct RootOwnerCache<T> {
+    entries: Vec<Option<(u64, OwnerGeneration, std::sync::Weak<T>)>>,
+    counts: [u64; 3],
+}
+impl<T> RootOwnerCache<T> {
+    const fn new() -> Self { Self { entries: Vec::new(), counts: [0; 3] } }
+    fn get(&self, address: u64, generation: OwnerGeneration) -> Option<Arc<T>> {
+        let (a, g, value) = self.entries.get(found_at(address, 1))?.as_ref()?;
+        if (*a, *g) != (address, generation) { return None; }
+        value.upgrade()
+    }
+    fn put(&mut self, address: u64, generation: OwnerGeneration, value: &Arc<T>) {
+        if self.entries.is_empty() { self.entries.resize_with(FOUND_MOST, || None); }
+        self.entries[found_at(address, 1)] = Some((address, generation, Arc::downgrade(value)));
+    }
+}
+thread_local! {
+    static ROOT_OWNERS: std::cell::RefCell<RootOwnerCache<Shadow>> = const { std::cell::RefCell::new(RootOwnerCache::new()) };
+}
+fn root_owner_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_STAGE28_ROOT_OWNER_CACHE"))
+}
+fn owner_generation() -> OwnerGeneration {
+    (BUFFERS_CHANGED.load(Ordering::SeqCst), LOOSE_CHANGED.load(Ordering::SeqCst))
+}
+fn root_owner_hit(address: u64, generation: OwnerGeneration) -> Option<Arc<Shadow>> {
+    ROOT_OWNERS.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        let answer = cache.get(address, generation).filter(|_| {
+            // Like FOUND: a writer either sees the upgraded Arc or this
+            // lookup sees its new generation and uses the locked path.
+            std::sync::atomic::fence(Ordering::SeqCst);
+            owner_generation() == generation
+        });
+        cache.counts[0] += 1;
+        cache.counts[1] += u64::from(answer.is_some());
+        // Batch the counters rather than adding contention to each lookup.
+        if cache.counts[0] >= 256 {
+            for (total, value) in ROOT_OWNER_STATS.iter().zip(std::mem::take(&mut cache.counts)) {
+                total.fetch_add(value, Ordering::Relaxed);
+            }
+        }
+        answer
+    })
+}
+fn root_owner_remember(address: u64, generation: OwnerGeneration, shadow: &Arc<Shadow>) {
+    // In-place resources have extra mapping-identity rules. Never cache
+    // them here, nor remember a miss or an answer across a map mutation.
+    if shadow.place.is_some() || shadow.mapped || owner_generation() != generation { return; }
+    ROOT_OWNERS.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        cache.put(address, generation, shadow);
+        cache.counts[2] += 1;
+    });
+}
+pub(crate) fn stage28_root_owner_line() {
+    if !root_owner_on() { return; }
+    let [attempts, hits, stored] = ROOT_OWNER_STATS.each_ref().map(|a| a.swap(0, Ordering::Relaxed));
+    if attempts != 0 {
+        tracing::info!(attempts, hits, stored, "stage28 root owner cache (batched interval counts)");
+    }
+}
+#[test]
+fn stage28_root_cache_is_weak_exact_and_generation_checked() {
+    let mut cache = RootOwnerCache::new();
+    let owner = Arc::new(7u32);
+    cache.put(0x1000, (1, 2), &owner);
+    assert_eq!(Arc::strong_count(&owner), 1);
+    assert_eq!(cache.get(0x1000, (1, 2)).as_deref(), Some(&7));
+    assert!(cache.get(0x1001, (1, 2)).is_none());
+    assert!(cache.get(0x1000, (2, 2)).is_none());
+    assert!(cache.get(0x1000, (1, 3)).is_none());
+    drop(owner);
+    assert!(cache.get(0x1000, (1, 2)).is_none());
+}
+
 fn lookup(address: u64, len: u64, any: bool, bounded: Option<(u64, u64)>) -> Option<Arc<Shadow>> {
     let quick = quick_find();
     if quick && let Some(shadow) = found(address, len) {
@@ -8227,6 +8341,14 @@ fn lookup(address: u64, len: u64, any: bool, bounded: Option<(u64, u64)>) -> Opt
         return Some(shadow);
     }
     let end = address.checked_add(len.max(1))?;
+    let generation = (root_owner_on() && len == 1 && !any && bounded.is_none() && canonical_windows())
+        .then(owner_generation);
+    if let Some(generation) = generation
+        && let Some(shadow) = root_owner_hit(address, generation)
+    {
+        note_loose_ask(&shadow, address, end, true);
+        return Some(shadow);
+    }
     let outside = || match bounded {
         Some((start, last)) => {
             BOUNDED_VIEWS.fetch_add(1, Ordering::Relaxed);
@@ -8249,7 +8371,11 @@ fn lookup(address: u64, len: u64, any: bool, bounded: Option<(u64, u64)>) -> Opt
             Some(_) => {}
             None => {
                 drop(map);
-                return outside();
+                let answer = outside();
+                if let (Some(generation), Some(shadow)) = (generation, answer.as_ref()) {
+                    root_owner_remember(address, generation, shadow);
+                }
+                return answer;
             }
         }
     }
@@ -8795,7 +8921,7 @@ static LOOSE_WRITES: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 /// said at powers of two.
 fn loose_write() -> std::sync::RwLockWriteGuard<'static, LooseWindows<Shadow>> {
     LOOSE_WRITES[0].fetch_add(1, Ordering::Relaxed);
-    match LOOSE.try_write() {
+    let map = match LOOSE.try_write() {
         Ok(map) => map,
         Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
         Err(std::sync::TryLockError::WouldBlock) => {
@@ -8811,7 +8937,9 @@ fn loose_write() -> std::sync::RwLockWriteGuard<'static, LooseWindows<Shadow>> {
             }
             LOOSE.write().unwrap_or_else(|e| e.into_inner())
         }
-    }
+    };
+    if root_owner_on() { LOOSE_CHANGED.fetch_add(1, Ordering::SeqCst); }
+    map
 }
 
 /// A new window `[start, start + len)` is made in `map`: counted if another
@@ -8839,6 +8967,23 @@ fn note_overlap(map: &BTreeMap<(u64, u64), Arc<Shadow>>, start: u64, len: u64) {
 fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Shadow>> {
     loose_named(address,end,unsized_ask,any,None)
 }
+fn note_loose_ask(shadow: &Shadow, address: u64, end: u64, unsized_ask: bool) {
+    // (Read first: the lines are shared by all recording threads.)
+    let now = crate::host::moment();
+    if shadow.used.load(Ordering::Relaxed) != now {
+        shadow.used.store(now, Ordering::Relaxed);
+    }
+    if shadow.asked[0].load(Ordering::Relaxed) > address {
+        shadow.asked[0].fetch_min(address, Ordering::Relaxed);
+    }
+    if shadow.asked[1].load(Ordering::Relaxed) < end {
+        shadow.asked[1].fetch_max(end, Ordering::Relaxed);
+    }
+    if unsized_ask {
+        shadow.unsized_asks.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
 fn loose_named(address: u64, end: u64, unsized_ask: bool, any: bool, root_grid: Option<u64>) -> Option<Arc<Shadow>> {
     let (cell, _) = window_of(address, end, WINDOW);
     let canonical = canonical_windows();
@@ -8849,22 +8994,7 @@ fn loose_named(address: u64, end: u64, unsized_ask: bool, any: bool, root_grid: 
         else if adaptive_windows() && !unsized_ask { demand_window(address, end) }
         else { window_of(address, end, if unsized_ask { WINDOW } else { window() }) };
     // Under the lock, with the handing out: see `let_go_idle`.
-    let note = |shadow: &Shadow| {
-        // (Read first: the lines are shared by all recording threads.)
-        let now = crate::host::moment();
-        if shadow.used.load(Ordering::Relaxed) != now {
-            shadow.used.store(now, Ordering::Relaxed);
-        }
-        if shadow.asked[0].load(Ordering::Relaxed) > address {
-            shadow.asked[0].fetch_min(address, Ordering::Relaxed);
-        }
-        if shadow.asked[1].load(Ordering::Relaxed) < end {
-            shadow.asked[1].fetch_max(end, Ordering::Relaxed);
-        }
-        if unsized_ask {
-            shadow.unsized_asks.fetch_add(1, Ordering::Relaxed);
-        }
-    };
+    let note = |shadow: &Shadow| note_loose_ask(shadow, address, end, unsized_ask);
     // Stable names are resolved under a read lock on the hot path. A
     // temporary sized binding can use a containing owner without recording
     // an alias; it holds the actual Arc with the list that binds it.

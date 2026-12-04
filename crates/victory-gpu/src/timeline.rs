@@ -1,8 +1,9 @@
 //! Diagnostics: a timeline of a few frames. `VICTORY_TIMELINE=<file>` writes
-//! one, from the first present after `VICTORY_TIMELINE_AT` seconds (60) on
-//! and for `VICTORY_TIMELINE_FRAMES` frames (3);
+//! one, after `VICTORY_TIMELINE_AT` seconds (60) and a warm-up host interval,
+//! for `VICTORY_TIMELINE_FRAMES` complete successful host Present intervals (3);
 //! `VICTORY_TIMELINE=<from s>[+<from s>..],<frames>,<file>` one for each of
-//! the times (each in a file of its own, the second in its name): a Chrome trace (JSON, for
+//! the times (each in a file of its own, the second in its name; event and
+//! timestamp capacities are shared over the process lifetime): a Chrome trace (JSON, for
 //! `chrome://tracing` or Perfetto) and beside it a text summary (`.txt`)
 //! with the chain of work and waits each frame's present came out of.
 //!
@@ -32,7 +33,7 @@ pub use hooks::import;
 #[cfg(all(windows, feature = "diagnostics"))]
 pub use record::{Span, span};
 #[cfg(all(windows, feature = "diagnostics"))]
-pub(crate) use record::{called, card_wait, on, polled, presented, sent, ticks, title_thread, told};
+pub(crate) use record::{batch_id, called, card_wait, frequency, host_presented, on, polled, presented, relay_published, sent, stamping, tagged_span, ticks, title_thread, told};
 
 /// A span of ours: from where it is made until it is dropped.
 #[cfg(not(all(windows, feature = "diagnostics")))]
@@ -55,3 +56,11 @@ impl Span {
 pub fn span(_name: &'static str) -> Span {
     Span
 }
+
+#[cfg(not(all(windows, feature = "diagnostics")))]
+#[inline(always)]
+pub(crate) fn batch_id() -> u64 { 0 }
+
+#[cfg(not(all(windows, feature = "diagnostics")))]
+#[inline(always)]
+pub(crate) fn tagged_span(_name: &'static str, _a: u64, _b: u64) -> Span { Span }

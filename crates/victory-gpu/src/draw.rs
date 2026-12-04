@@ -255,14 +255,52 @@ fn bake_record_range(constants: &[u32]) -> Option<(u32, u32)> {
 /// The slot numbers among `words` (each once, in the order they come: the
 /// constants' first, at most 1,024): those not 0 that `names_texture` says
 /// hold a texture view.
+#[cfg(test)]
 fn bake_candidates(words: Vec<u32>, names_texture: impl Fn(u32) -> bool) -> Vec<u32> {
-    const MOST_SOURCES: usize = 1024;
     let mut seen = std::collections::HashSet::new();
-    words
-        .into_iter()
+    bake_candidates_with(&words, &mut seen, names_texture)
+}
+
+fn bake_candidates_with(words: &[u32], seen: &mut std::collections::HashSet<u32>, names_texture: impl Fn(u32) -> bool) -> Vec<u32> {
+    const MOST_SOURCES: usize = 1024;
+    seen.clear();
+    words.iter().copied()
         .filter(|&w| w != 0 && seen.insert(w) && names_texture(w))
         .take(MOST_SOURCES)
         .collect()
+}
+
+#[derive(Default)]
+struct BakeScratch {
+    bytes: Vec<u8>,
+    words: Vec<u32>,
+    seen: std::collections::HashSet<u32>,
+}
+thread_local! {
+    static BAKE_SCRATCH: std::cell::RefCell<BakeScratch> = Default::default();
+}
+fn with_bake_scratch<R>(reuse: bool, f: impl FnOnce(&mut BakeScratch) -> R) -> R {
+    let mut scratch = if reuse { BAKE_SCRATCH.with(|s| std::mem::take(&mut *s.borrow_mut())) } else { BakeScratch::default() };
+    scratch.bytes.clear(); scratch.words.clear(); scratch.seen.clear();
+    let result = f(&mut scratch);
+    if reuse {
+        scratch.bytes.clear(); scratch.words.clear(); scratch.seen.clear();
+        if scratch.bytes.capacity() > 64 << 10 { scratch.bytes = Vec::new(); }
+        if scratch.words.capacity() > 64 << 10 { scratch.words = Vec::new(); }
+        if scratch.seen.capacity() > 64 << 10 { scratch.seen = Default::default(); }
+        BAKE_SCRATCH.with(|s| *s.borrow_mut() = scratch);
+    }
+    result
+}
+#[test]
+fn stage28_bake_scratch_no_stale_or_nested_contents() {
+    with_bake_scratch(true, |s| {
+        s.words.extend([0, 3, 3, 2]);
+        assert_eq!(bake_candidates_with(&s.words, &mut s.seen, |_| true), vec![3,2]);
+        with_bake_scratch(true, |nested| { assert!(nested.words.is_empty()); nested.words.push(7); });
+        assert_eq!(s.words, [0, 3, 3, 2]);
+    });
+    with_bake_scratch(true, |s| { assert!(s.words.is_empty() && s.bytes.is_empty() && s.seen.is_empty()); });
 }
 
 /// Says why a bake's source could not be brought up to date (the first
@@ -810,6 +848,18 @@ impl Drop for State {
 }
 
 impl State {
+    /// Extract ranges for a completed flight's shared release batch.
+    pub(crate) fn take_dynamic_tables(&mut self, out: &mut Vec<(usize, u64, u32, u32)>) {
+        // Preserve the existing repeated-recording warning and cleanup.
+        if self.tables_gone {
+            self.tables_done();
+            return;
+        }
+        // The caller has observed this flight's fence. Preserve every range
+        // and the heap generation; no slots are free until release_many.
+        out.append(&mut self.dynamic);
+    }
+
     /// The list's submission has run (submissions are waited for): the
     /// dynamic slots its tables were made in are given back, not kept
     /// until the title resets the list. A frame of a heavy scene
@@ -1805,7 +1855,9 @@ fn root_view(list: &HostList, address: u64, srv: bool) -> Option<u64> {
             }
         }
     }
+    let lookup = crate::timeline::span("root: direct owner lookup");
     let shadow = crate::shadow::find(address, 1)?;
+    lookup.end();
     let len = shadow
         .left(address)
         .min(if srv { limit } else { 1 << 16 });
@@ -1905,8 +1957,10 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
         Some(((shadow, address, address + len), written))
     };
     // Some slots at a time, on several threads.
-    const AT_A_TIME: usize = 256;
-    let parts: Vec<&[u32]> = slots.chunks(AT_A_TIME).collect();
+    static VIEW_GRAIN: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let grain = *VIEW_GRAIN.get_or_init(|| std::env::var("VICTORY_STAGE27_VIEW_GRAIN").ok()
+        .and_then(|s| s.parse::<usize>().ok()).unwrap_or(256).clamp(64, 256));
+    let parts: Vec<&[u32]> = slots.chunks(grain).collect();
     let found: Vec<std::sync::OnceLock<Vec<_>>> = parts.iter().map(|_| Default::default()).collect();
     crate::land::each_view(false, parts.len(), &|n| {
         let looked: Vec<_> = parts[n].iter().map(|&index| (index, look(index))).collect();
@@ -2466,7 +2520,7 @@ impl State {
             return match self.roots_ref(compute).get(usize::from(slot)) {
                 Some(&Root::View(address)) => crate::shadow::find(address, 1).map_or(0, |s| {
                     // SAFETY: a live buffer.
-                    let base = unsafe { s.buffer.GetGPUVirtualAddress() };
+                    let base = s.root_resource_gpu();
                     ((s.gpu(address) - base) & 15) as u32
                 }),
                 _ => 0,
@@ -2666,7 +2720,9 @@ impl State {
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
         let l = &list.list;
         // Textures picked by index, before anything asks for them.
+        let mut phase = crate::timeline::span("bind: early textures");
         self.early_textures(list, p, compute);
+        phase.next("bind: heaps and pipeline");
         if crate::host::walls_trace() {
             self.walls_census(p, compute);
         }
@@ -2750,6 +2806,7 @@ impl State {
             list.bind_pipeline(&p.name, &p.pso, &p.root);
         }
         for stage in &p.stages {
+            phase.next("bind: shader tables");
             let t = stage.translated();
             if victory_shader::emit::dirty_descriptor_audit() {
                 list.note_descriptor_dirty(t.dirty_root_proof);
@@ -2770,6 +2827,7 @@ impl State {
             }
             // What the shader stores through root views and raw addresses is
             // copied back into title memory afterwards.
+            phase.next("bind: memory and acceleration structures");
             let writes = (t.stores || !write_skip())
                 && !crate::pipeline::builder_quarantined(self.pipeline as This);
             // Title memory by address: what the shader finds it by.
@@ -2798,6 +2856,7 @@ impl State {
             } else {
                 None
             };
+            phase.next("bind: user data");
             if let Some((param, dwords)) = stage.user_data {
                 // (A root signature holds 64 dwords.)
                 let mut room = [0u32; 64];
@@ -2837,6 +2896,7 @@ impl State {
                     }
                 }
             }
+            phase.next("bind: root views");
             for (views, srv) in [(&stage.root_cbvs, false), (&stage.root_srvs, true)] {
                 for &(slot, param) in views {
                     if srv && slot == victory_shader::emit::SLOT_MEMORY {
@@ -2954,6 +3014,7 @@ impl State {
                     }
                 }
             }
+            phase.next("bind: root UAVs");
             for &(slot, param) in &stage.root_uavs {
                 if slot == victory_shader::emit::SLOT_DIRTY {
                     let Some(gpu)=crate::host::descriptor_dirty_gpu() else {
@@ -2995,6 +3056,7 @@ impl State {
         }
         // Depth textures it writes through unordered access: their colour
         // twins hold what they lack from here on.
+        phase.next("bind: depth twins");
         list.twins_written();
         true
     }
@@ -3027,10 +3089,10 @@ impl State {
                 .map_or(u64::MAX, |mb| mb << 20)
         });
         let find = |a: u64| {
+            let _lookup = crate::timeline::span("root: UAV owner lookup and flags");
             let s = crate::shadow::find(a, 1)?;
-            // SAFETY: a live buffer.
-            let flags = unsafe { s.buffer.GetDesc() }.Flags;
-            if flags.0 & UNORDERED == 0 {
+            let flags = s.root_resource_flags();
+            if flags & UNORDERED == 0 {
                 once!("a root UAV of a buffer whose host copy shaders cannot write");
                 return None;
             }
@@ -3056,7 +3118,7 @@ impl State {
             ready(a, &s);
             // From the 16 bytes below: the shader adds the rest.
             // SAFETY: a live buffer.
-            let base = unsafe { s.buffer.GetGPUVirtualAddress() };
+            let base = s.root_resource_gpu();
             let gpu = base + ((s.gpu(a) - base) & !15);
             // SAFETY: an open list; the address is in a live buffer.
             unsafe {
@@ -3085,6 +3147,7 @@ impl State {
         } else {
             let shadow = address.and_then(|a| find(a).map(|s| (a, s)));
             let Some(index) = host.dynamic(1).or_else(|| {
+                let _wait = crate::timeline::span("root: dynamic slot admission fence");
                 crate::host::settle_for_fence();
                 host.dynamic(1)
             }) else {
@@ -3093,7 +3156,7 @@ impl State {
             self.dynamic.push((key.0, host.id(), index, 1));
             if let Some((a, s)) = &shadow {
                 // SAFETY: a live buffer.
-                let base = unsafe { s.buffer.GetGPUVirtualAddress() };
+                let base = s.root_resource_gpu();
                 let offset = s.gpu(*a) - base;
                 // Raw views start on 16 bytes: from the 16 bytes
                 // below, and the shader adds the rest to its offsets
@@ -3159,8 +3222,11 @@ impl State {
             }
             index
         } else {
+            let lookup = crate::timeline::span("root: SRV owner lookup");
             let shadow = address.and_then(|a| crate::shadow::find_stream(a).map(|s| (a, s)));
+            lookup.end();
             let Some(index) = host.dynamic(1).or_else(|| {
+                let _wait = crate::timeline::span("root: dynamic slot admission fence");
                 crate::host::settle_for_fence();
                 host.dynamic(1)
             }) else {
@@ -3170,7 +3236,7 @@ impl State {
             match &shadow {
                 Some((a, s)) => {
                     // SAFETY: a live buffer.
-                    let base = unsafe { s.buffer.GetGPUVirtualAddress() };
+                    let base = s.root_resource_gpu();
                     let offset = s.gpu(*a) - base;
                     if biased {
                         // From the 16 bytes below; the shader adds the
@@ -3462,10 +3528,18 @@ impl State {
     /// at that texture's memory (and its upload if the card's copy is not
     /// what that memory holds).
     fn bake_sources(&self, p: &HostPipeline, heap: &crate::descriptor::Heap) -> Vec<u32> {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        with_bake_scratch(*ON.get_or_init(|| crate::switch::on("VICTORY_STAGE28_BAKE_SCRATCH")), |scratch| {
+            self.bake_sources_inner(p, heap, scratch)
+        })
+    }
+    fn bake_sources_inner(&self, p: &HostPipeline, heap: &crate::descriptor::Heap, scratch: &mut BakeScratch) -> Vec<u32> {
         const MOST_BYTES: u64 = 64 << 10;
-        let read = |address: u64, len: u64, words: &mut Vec<u32>| {
-            let mut bytes = vec![0u8; (len.min(MOST_BYTES) as usize) & !3];
-            if !bytes.is_empty() && crate::host::read_into(address as *const u8, &mut bytes) {
+        let bytes = &mut scratch.bytes;
+        let mut read = |address: u64, len: u64, words: &mut Vec<u32>| {
+            bytes.clear();
+            bytes.resize((len.min(MOST_BYTES) as usize) & !3, 0);
+            if !bytes.is_empty() && crate::host::read_into(address as *const u8, bytes) {
                 words.extend(bytes.chunks_exact(4).map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]])));
             }
         };
@@ -3476,7 +3550,7 @@ impl State {
             };
             crate::descriptor::view(table + u64::from(dwords) * 4)
         };
-        let mut words = Vec::new();
+        let words = &mut scratch.words;
         // (Vertex or mesh stage, then the pixel stage: the one that samples.)
         let last = p.stages.len().saturating_sub(1);
         for (i, stage) in p.stages.iter().enumerate() {
@@ -3488,7 +3562,7 @@ impl State {
                     continue;
                 };
                 let from = words.len();
-                read(address, u64::from(size), &mut words);
+                read(address, u64::from(size), words);
                 range = bake_record_range(&words[from..]).or(range);
             }
             for u in t.used.iter().filter(|u| u.root == RootType::Constants) {
@@ -3512,16 +3586,16 @@ impl State {
                 match range {
                     Some((first, end)) if stride > 0 && u64::from(end) * stride <= len => {
                         let at = u64::from(first) * stride;
-                        read(address + at, u64::from(end - first) * stride, &mut words);
+                        read(address + at, u64::from(end - first) * stride, words);
                     }
-                    _ => read(address, len, &mut words),
+                    _ => read(address, len, words),
                 }
             }
         }
         // (Not a null view: slot 1 and others hold views of no resource,
         // which small numbers among the words name all the time; they were
         // the "failed" sources of the first runs, 588 of 3,720.)
-        bake_candidates(words, |w| {
+        bake_candidates_with(words, &mut scratch.seen, |w| {
             heap.handle(w).and_then(crate::descriptor::view).as_ref().is_some_and(|view| {
                 crate::descriptor::host::is_texture_view(view) && !matches!(view, View::Shader(0, _))
             })
@@ -3701,6 +3775,7 @@ impl State {
         };
         if is_bake {
             let began = std::time::Instant::now();
+            let mut bake_phase = crate::timeline::span("bake: wait for textures aside");
             // A bake samples what it picks now: the pass beside the lists ends
             // its piece and waits until this one is done, and the uploads
             // ahead on their way land first (within the bake's time) and
@@ -3714,7 +3789,9 @@ impl State {
                 host.texture_slots_flip();
                 held
             });
+            bake_phase.next("bake: upload list lock");
             let mut bake_slot = BAKE_UPLOAD.lock().unwrap_or_else(|e| e.into_inner());
+            bake_phase.next("bake: upload list acquisition");
             let gpu = crate::host::host();
             if bake_slot.is_none()
                 && let Some(gpu) = gpu
@@ -3728,7 +3805,9 @@ impl State {
             if let (Some(gpu), Some(BakeList(bake_list))) = (gpu, bake_slot.as_ref()) {
                 let mut sync = BakeSync { publish: Vec::new(), keep: Vec::new() };
                 crate::texture::BAKING.set(exact);
+                bake_phase.next("bake: flush pending sources");
                 self.flush_for_bake(bake_list, host, Some(&mut sync));
+                bake_phase.next("bake: texture heap pass");
                 let left = bake_ms.saturating_sub(BAKED_MS.load(Ordering::Relaxed));
                 let run_pass = left > 0
                     && (first
@@ -3759,10 +3838,12 @@ impl State {
                 // Whatever the pass got to: the slots this very draw picks
                 // from are what title memory holds (still uploading with
                 // `BAKING`, on the bake's own list).
+                bake_phase.next("bake: exact source preparation");
                 if let Some(n) = self.bring_bake_sources(bake_list, p, heap, host, &mut sync) {
                     note_bake_sources(frame, n);
                 }
                 crate::texture::BAKING.set(false);
+                bake_phase.next("bake: synchronous GPU completion");
                 if bake_list.has_recorded_work() {
                     bake_list.close();
                     gpu.execute_sync_internal(bake_list);
@@ -3770,6 +3851,7 @@ impl State {
                 } else if !sync.publish.is_empty() {
                     crate::host::settle_for_fence();
                 }
+                bake_phase.next("bake: publish sources");
                 for (index, handle, key) in sync.publish {
                     let _ = host.publish_uploaded_slot(index, handle, key);
                 }

@@ -588,13 +588,15 @@ pub(crate) fn sync_heaps() {
         let before = host.copied_before(frame);
         let of_tables = std::sync::atomic::AtomicU64::new(0);
         crate::land::each_view(true, before.len().div_ceil(records_a_job), &|n| {
+            let mut local = 0u64;
             for &index in before.chunks(records_a_job).nth(n).unwrap_or_default() {
                 if host.copied_tabled(index, frame) {
-                    of_tables.fetch_add(1, Relaxed);
+                    local += 1;
                 } else {
                     host.mirror(index, start + u64::from(index) * step, false);
                 }
             }
+            if local != 0 { of_tables.fetch_add(local, Relaxed); }
         });
         let of_tables = of_tables.into_inner();
         tabled += of_tables;
@@ -639,12 +641,11 @@ pub(crate) fn sync_heaps() {
         // (The heap's size taken here: the heap itself is not shared with the jobs.)
         let heap_count = heap.desc.count;
         let in_place = sync_in_place() && step == 32 && crate::safecopy::on();
-        let found: Vec<std::sync::Mutex<SyncPart>> = parts.chunks(pages_a_job).map(|_| Default::default()).collect();
-        crate::land::each_view(true, found.len(), &|n| {
+        let found: Vec<std::sync::OnceLock<SyncPart>> = parts.chunks(pages_a_job).map(|_| Default::default()).collect();
+        crate::land::each_view(true, found.len(), &|n| stage27_scan_scratch(|scratch| {
             let mut out = SyncPart::default();
-            let mut page_bytes: Vec<u8> = Vec::new();
-            let mut changed: Vec<u32> = Vec::new();
-            let mut bits: Vec<u64> = Vec::new();
+            let Stage27ScanScratch { bytes: page_bytes, changed, bits } = scratch;
+            page_bytes.clear(); changed.clear(); bits.clear();
             for &(from, to) in parts.chunks(pages_a_job).nth(n).unwrap_or_default() {
                 let slots = changed_slots(from, to, start as usize, step, mirrored_count);
                 // Written records wholly past the host heap's share (their
@@ -679,7 +680,7 @@ pub(crate) fn sync_heaps() {
                     // SAFETY: as below; title memory is read by a copy that
                     // fails where a page is not there.
                     let whole =
-                        unsafe { copied.changes_in_place(first as u32, lead as *const u8, count as usize, &mut bits, &mut changed) };
+                        unsafe { copied.changes_in_place(first as u32, lead as *const u8, count as usize, bits, changed) };
                     out.pages += 1;
                     out.views += u64::from(crate::watch::guarded(from, to));
                     out.bytes += (to - from) as u64;
@@ -695,7 +696,7 @@ pub(crate) fn sync_heaps() {
                     // copy: a page the title unmaps meanwhile fails the read
                     // where 2,048 reads in place would fault.
                     page_bytes.resize(to - from, 0);
-                    if !crate::host::read_into(from as *const u8, &mut page_bytes) {
+                    if !crate::host::read_into(from as *const u8, page_bytes) {
                         continue;
                     }
                     out.pages += 1;
@@ -711,10 +712,10 @@ pub(crate) fn sync_heaps() {
                     changed.clear();
                     // SAFETY: the parts are ranges of the heap apart from one
                     // another, and only records that lie whole in one are its.
-                    unsafe { copied.changes(first as u32, &records[..(count * step) as usize], &mut changed) };
+                    unsafe { copied.changes(first as u32, &records[..(count * step) as usize], changed) };
                     records
                 };
-                for &index in &changed {
+                for &index in changed.iter() {
                     let at = (u64::from(index) - first) as usize * step as usize;
                     let word = |n: usize| {
                         records
@@ -757,11 +758,11 @@ pub(crate) fn sync_heaps() {
                     }] += 1;
                 }
             }
-            *found[n].lock().unwrap_or_else(|e| e.into_inner()) = out;
-        });
+            assert!(found[n].set(out).is_ok(), "descriptor scan job ran twice");
+        }));
         drop(copied);
         for part in found {
-            let mut part = part.into_inner().unwrap_or_else(|e| e.into_inner());
+            let mut part = part.into_inner().expect("descriptor scan job did not run");
             pages += part.pages;
             views += part.views;
             bytes += part.bytes;
@@ -843,6 +844,52 @@ fn sync_in_place() -> bool {
 /// another, a sampler; waited and no draw came.
 #[cfg(windows)]
 static SYNCED_KINDS: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+
+/// Scratch used by a descriptor scan job. The results (make/wait lists)
+/// are still owned by that job, and no shared heap record is cached here.
+#[cfg(windows)]
+#[derive(Default)]
+struct Stage27ScanScratch { bytes: Vec<u8>, changed: Vec<u32>, bits: Vec<u64> }
+
+#[cfg(windows)]
+fn stage27_scan_scratch(f: impl FnOnce(&mut Stage27ScanScratch)) {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    stage27_scan_scratch_with(*ON.get_or_init(|| crate::switch::on("VICTORY_STAGE27_DESCRIPTOR_SCRATCH")), f);
+}
+
+#[cfg(windows)]
+fn stage27_scan_scratch_with(reuse: bool, f: impl FnOnce(&mut Stage27ScanScratch)) {
+    if !reuse {
+        f(&mut Stage27ScanScratch::default());
+        return;
+    }
+    thread_local! { static SCRATCH: std::cell::RefCell<Stage27ScanScratch> = Default::default(); }
+    // Do not hold a RefCell borrow over callbacks that may reenter.
+    let mut scratch = SCRATCH.with(|s| std::mem::take(&mut *s.borrow_mut()));
+    f(&mut scratch);
+    scratch.bytes.clear(); scratch.changed.clear(); scratch.bits.clear();
+    if scratch.bytes.capacity() > 128 * 1024 { scratch.bytes = Vec::new(); }
+    if scratch.changed.capacity() > 16 * 1024 { scratch.changed = Vec::new(); }
+    if scratch.bits.capacity() > 4096 { scratch.bits = Vec::new(); }
+    SCRATCH.with(|s| *s.borrow_mut() = scratch);
+}
+
+#[cfg(all(windows, test))]
+#[test]
+fn stage27_scratch_starts_empty_even_on_reentry() {
+    for _ in 0..3 {
+        stage27_scan_scratch_with(true, |s| {
+            assert!(s.bytes.is_empty() && s.changed.is_empty() && s.bits.is_empty());
+            s.bytes.extend_from_slice(&[1, 2, 3]);
+            s.changed.push(12); s.bits.push(4);
+            stage27_scan_scratch_with(true, |nested| {
+                assert!(nested.bytes.is_empty() && nested.changed.is_empty() && nested.bits.is_empty());
+                nested.bytes.push(9);
+            });
+            assert_eq!(s.bytes, [1,2,3]);
+        });
+    }
+}
 
 /// What a thread found on its pages of a heap, for [`sync_heaps`].
 #[cfg(windows)]

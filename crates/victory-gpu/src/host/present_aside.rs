@@ -124,14 +124,23 @@ fn presenter(jobs: std::sync::mpsc::Receiver<Job>) {
 pub(crate) fn present(swap_chain: &IDXGISwapChain3, tearing: &mut bool, presenting: Option<crate::streamline::Presenting>) {
     let called = crate::streamline::present_called(&presenting);
     // SAFETY: our swap chain; its back buffer's copy is on the queue.
+    #[cfg(feature = "diagnostics")]
+    let mut completed;
     unsafe {
         let shown = swap_chain.Present(0, if *tearing { DXGI_PRESENT_ALLOW_TEARING } else { DXGI_PRESENT(0) });
+        #[cfg(feature = "diagnostics")]
+        { completed = (shown.0 == 0).then(crate::timeline::ticks); }
+        crate::streamline::present_answered(shown.is_ok());
         answered(shown.0 as u32);
         if shown.is_err() && *tearing {
             // Refused (full screen, say): at the next refresh from here on.
             tracing::warn!(error = ?shown, "a present shown at once was refused: frames wait for the refresh from here on");
             *tearing = false;
-            let _ = swap_chain.Present(0, DXGI_PRESENT(0));
+            let retry = swap_chain.Present(0, DXGI_PRESENT(0));
+            #[cfg(feature = "diagnostics")]
+            { completed = (retry.0 == 0).then(crate::timeline::ticks); }
+            crate::streamline::present_answered(retry.is_ok());
+            answered(retry.0 as u32);
         } else if shown.is_err() {
             // What Present answered was thrown away: a removal it is the first to report then
             // looked as if the next call found it. Said once. (After fxceless a59a95c57.)
@@ -147,6 +156,8 @@ pub(crate) fn present(swap_chain: &IDXGISwapChain3, tearing: &mut bool, presenti
     }
     crate::streamline::present_returned(called);
     crate::streamline::present_ends(presenting);
+    #[cfg(feature = "diagnostics")]
+    if let Some(at) = completed { crate::timeline::host_presented(at); }
 }
 
 /// What Present answered, said when it changes (the first 64 times): its status codes are

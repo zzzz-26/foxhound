@@ -7,6 +7,14 @@ const MAX: usize = 64;
 static MADE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 static NEXT: AtomicU64 = AtomicU64::new(0);
 static LOST: AtomicU64 = AtomicU64::new(0);
+static SELECTED: AtomicU64 = AtomicU64::new(0);
+static OCCUPIED: AtomicU64 = AtomicU64::new(0);
+static RECORDED: AtomicU64 = AtomicU64::new(0);
+static INVALID: AtomicU64 = AtomicU64::new(0);
+fn full_census() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_STAGE27_PIPELINE_CENSUS"))
+}
 static POOL: Mutex<Vec<Queries>> = Mutex::new(Vec::new());
 static STATS: Mutex<Option<std::collections::HashMap<(&'static str, String), Stat>>> = Mutex::new(None);
 
@@ -33,7 +41,9 @@ pub(super) fn pick() -> bool {
     // Mix the command serial to avoid sampling the same position in a
     // repeating render sequence. No RNG lock or time read on the draw path.
     let n = NEXT.fetch_add(1, Ordering::Relaxed).wrapping_mul(0x9e3779b97f4a7c15);
-    (n ^ (n >> 32)) % rate == 0
+    let selected = (n ^ (n >> 32)) % rate == 0;
+    if selected { SELECTED.fetch_add(1, Ordering::Relaxed); }
+    selected
 }
 fn make(host: &Host) -> Option<Queries> {
     let mut heap: Option<ID3D12QueryHeap> = None;
@@ -62,7 +72,7 @@ fn take() -> Option<Queries> {
 }
 pub(super) fn record(list: &HostList, kind: &'static str, name: &str, run: impl FnOnce()) {
     let mut recorded = list.pipeline_time.lock().unwrap_or_else(|e| e.into_inner());
-    if recorded.is_some() { drop(recorded); run(); return; }
+    if recorded.is_some() { OCCUPIED.fetch_add(1, Ordering::Relaxed); drop(recorded); run(); return; }
     let Some(q) = take() else {
         LOST.fetch_add(1, Ordering::Relaxed);
         drop(recorded); run(); return;
@@ -75,6 +85,7 @@ pub(super) fn record(list: &HostList, kind: &'static str, name: &str, run: impl 
         list.list.ResolveQueryData(&q.heap, D3D12_QUERY_TYPE_TIMESTAMP, 0, 2, &q.back, 0);
     }
     *recorded = Some(Recorded { q, kind, name: name.to_owned() });
+    RECORDED.fetch_add(1, Ordering::Relaxed);
 }
 // Call only for a list explicitly in the completed submission order. If it
 // ran twice, its readback holds the last execution; take it just once.
@@ -104,7 +115,7 @@ pub(super) fn completed(list: &HostList) {
             stat.ns = stat.ns.saturating_add(ns);
             stat.max_ns = stat.max_ns.max(ns);
         }
-    }
+    } else { INVALID.fetch_add(1, Ordering::Relaxed); }
     POOL.lock().unwrap_or_else(|e| e.into_inner()).push(q);
 }
 pub(super) fn line() {
@@ -114,10 +125,18 @@ pub(super) fn line() {
     let mut ranked: Vec<_> = stats.into_iter().collect();
     ranked.sort_unstable_by_key(|(_, s)| std::cmp::Reverse(s.ns));
     tracing::info!(samples, kinds = ranked.len(), unavailable = LOST.swap(0, Ordering::Relaxed), "stage19 pipeline timestamp sample totals");
+    let selected = SELECTED.swap(0, Ordering::Relaxed);
+    let occupied = OCCUPIED.swap(0, Ordering::Relaxed);
+    let recorded = RECORDED.swap(0, Ordering::Relaxed);
+    let invalid = INVALID.swap(0, Ordering::Relaxed);
+    if full_census() {
+        tracing::info!(selected, occupied, recorded, invalid, completed_samples = samples, rate = rate(),
+            "stage27 pipeline sampling coverage (recording and retirement intervals differ)");
+    }
     for (rank, ((kind, pipeline), s)) in ranked.into_iter().enumerate() {
         // Keep the explicit compatibility-clamp samples visible even when
         // title pipelines dominate the interval's top twelve.
-        if rank >= 12 && kind != "clamp_batch" { continue; }
+        if rank >= 12 && kind != "clamp_batch" && !full_census() { continue; }
         tracing::info!(kind, pipeline, samples = s.count, total_ms = s.ns as f64 / 1e6,
             mean_ms = s.ns as f64 / s.count as f64 / 1e6, max_ms = s.max_ns as f64 / 1e6, "stage19 sampled pipeline GPU interval");
     }

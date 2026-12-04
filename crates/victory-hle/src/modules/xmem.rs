@@ -1158,8 +1158,14 @@ fn page_table() -> RwLockReadGuard<'static, Pages> {
     PAGES.read().unwrap_or_else(|e| e.into_inner())
 }
 
+// Stage 28: a prepared page plan is only reusable at the generation at
+// which its page numbers were resolved. All mutations go through this
+// function (including page-number recycling and rearrangement).
+static PAGE_TABLE_GENERATION: AtomicU64 = AtomicU64::new(1);
 fn page_table_mut() -> RwLockWriteGuard<'static, Pages> {
-    PAGES.write().unwrap_or_else(|e| e.into_inner())
+    let table = PAGES.write().unwrap_or_else(|e| e.into_inner());
+    PAGE_TABLE_GENERATION.fetch_add(1, Ordering::Relaxed);
+    table
 }
 
 /// Whether the title's physical pages are a temporary file's
@@ -1915,6 +1921,69 @@ pub extern "system" fn XMemMapPhysicalPages(
     map_pages(address, n, pages, lazy_views() || soft_views() & SOFT_POOL != 0)
 }
 
+fn stage28_map_plan_on() -> bool {
+    static ON: LazyLock<bool> = LazyLock::new(|| std::env::var_os("VICTORY_STAGE28_MAP_PLAN").is_some_and(|v| v == "1"));
+    *ON
+}
+
+// Run planning is pure. Return the prefix which the original mapping call
+// would place before reporting an unknown page, including repeated pages.
+fn stage28_plan_runs<T>(numbers: &[usize], mut find: impl FnMut(usize) -> Option<T>,
+    consecutive: impl Fn(&T, &T, usize) -> bool) -> (Vec<(T, usize)>, usize) {
+    let mut runs: Vec<(T, usize)> = Vec::new();
+    let mut covered = 0;
+    for &number in numbers {
+        let Some(slice) = find(number) else { break; };
+        if let Some((first, count)) = runs.last_mut()
+            && consecutive(first, &slice, *count)
+        {
+            *count += 1;
+        } else {
+            runs.push((slice, 1));
+        }
+        covered += 1;
+    }
+    (runs, covered)
+}
+struct Stage28MapPlan {
+    generation: u64,
+    runs: Vec<(Slice, usize)>,
+    covered: usize,
+}
+impl Stage28MapPlan {
+    // Called under a page-table read lock. The generation cannot change
+    // until this read guard goes away, even if a writer is waiting.
+    fn prepare(table: &Pages, numbers: &[usize]) -> Self {
+        let (runs, covered) = stage28_plan_runs(numbers,
+            |page| table.pages.get(&page),
+            |first, next, count| Arc::ptr_eq(&first.section, &next.section) && first.index + count == next.index);
+        // Pin one backing section per run, not one Arc per page.
+        let runs = runs.into_iter().map(|(slice, count)| ((*slice).clone(), count)).collect();
+        Self { generation: PAGE_TABLE_GENERATION.load(Ordering::Relaxed), runs, covered }
+    }
+}
+static MAP_PLAN_STATS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+fn stage28_map_note(kind: usize, pages: usize) {
+    let calls = MAP_PLAN_STATS[0].fetch_add(1, Ordering::Relaxed) + 1;
+    MAP_PLAN_STATS[kind].fetch_add(1, Ordering::Relaxed);
+    // Cumulative counts at powers of two, not logging in every map call.
+    if calls.is_power_of_two() {
+        let [_, one_page, prepared, rebuilt] = MAP_PLAN_STATS.each_ref().map(|a| a.load(Ordering::Relaxed));
+        tracing::info!(calls, one_page, prepared, rebuilt, last_pages = pages, "stage28 physical mapping plans");
+    }
+}
+#[test]
+fn stage28_mapping_plan_preserves_order_and_unknown_prefix() {
+    let pages = [1, 2, 4, 4, 8, 9, 2];
+    let (runs, covered) = stage28_plan_runs(&pages, |p| (p != 8).then_some((p / 4, p)),
+        |a, b, count| a.0 == b.0 && a.1 + count == b.1);
+    assert_eq!(runs, vec![((0,1),2), ((1,4),1), ((1,4),1)]);
+    assert_eq!(covered, 4);
+    let (runs, covered) = stage28_plan_runs(&[9], |p| Some(p), |a,b,n| *a+n == *b);
+    assert_eq!(runs, vec![(9,1)]);
+    assert_eq!(covered, 1);
+}
+
 /// [`XMemMapPhysicalPages`]; `lazy`: views are mapped on the host when first
 /// touched ([`lazy_views`], [`soft_views`]).
 fn map_pages(address: *mut c_void, n: usize, pages: *const usize, lazy: bool) -> *mut c_void {
@@ -1922,7 +1991,12 @@ fn map_pages(address: *mut c_void, n: usize, pages: *const usize, lazy: bool) ->
     // Read before any lock is taken: a fault in title memory may wait for
     // the mapping call that holds them.
     // SAFETY: the title passes `n` page numbers, or null.
-    let pages = (!pages.is_null()).then(|| unsafe { std::slice::from_raw_parts(pages, n) }.to_vec());
+    let planned = stage28_map_plan_on();
+    // No heap allocation for the very common one-page title map. Read its
+    // number before taking any of our locks, exactly like the old Vec path.
+    let one = (planned && n == 1 && !pages.is_null()).then(|| [unsafe { pages.read() }]);
+    let many = (one.is_none() && !pages.is_null()).then(|| unsafe { std::slice::from_raw_parts(pages, n) }.to_vec());
+    let pages = one.as_ref().map(|v| v.as_slice()).or(many.as_deref());
     big_call(format_args!("{}", if pages.is_some() { "map" } else { "unmap" }), base, n * PAGE);
     if port_on()
         && let Some(pages) = &pages
@@ -1931,6 +2005,14 @@ fn map_pages(address: *mut c_void, n: usize, pages: *const usize, lazy: bool) ->
     }
     let mut costed = Costed::begin(Some(n));
     let _called = victory_gpu::timeline::span("the title's XMemMapPhysicalPages");
+    // Prepare run identities before the global remapping gate. Revalidate
+    // under the same page-table read lock the old path uses after unmap.
+    // Do not hold the page-table lock while waiting for PHYSICAL.
+    let mut phase = victory_gpu::timeline::span("map: prepare page runs");
+    let prepared = if planned && n > 1 {
+        pages.map(|numbers| Stage28MapPlan::prepare(&page_table(), numbers))
+    } else { None };
+    phase.next("map: acquire remapping gate");
     let _busy = Busy::begin();
     // Until the pages are mapped again: `unmap` takes whole views away and
     // maps what stays of them again, and a mapped view is a reservation
@@ -1939,18 +2021,64 @@ fn map_pages(address: *mut c_void, n: usize, pages: *const usize, lazy: bool) ->
     // the views, as everywhere: a reader that holds it may fault into a
     // lazy view and need the views to make it real ([`materialize`]).
     let _changing = victory_gpu::title_memory_remapping();
+    phase.next("map: acquire physical book");
     let mut physical = physical();
     if let Some(costed) = &mut costed {
         costed.waited = costed.started.elapsed().as_nanos() as u64;
     }
+    phase.next("map: remove old views");
     unmap(&mut physical, base, n * PAGE);
     let Some(pages) = pages else {
         return address;
     };
+    phase.next("map: resolve page identities");
+    if planned && n == 1 {
+        let slice = page_table().pages.get(&pages[0]).cloned();
+        stage28_map_note(1, n);
+        let Some(slice) = slice else {
+            tracing::warn!(page = pages[0], "XMemMapPhysicalPages: unknown page");
+            refused("map-unknown-page");
+            return std::ptr::null_mut();
+        };
+        phase.next("map: place host views");
+        if !place(&mut physical, base, PAGE, slice, lazy.then_some(Soft::NotedPool)) {
+            refused("map");
+            return std::ptr::null_mut();
+        }
+        return address;
+    }
+    if let Some(prepared) = prepared {
+        let (plan, rebuilt) = {
+            let table = page_table();
+            if prepared.generation == PAGE_TABLE_GENERATION.load(Ordering::Relaxed) {
+                (prepared, false)
+            } else {
+                (Stage28MapPlan::prepare(&table, pages), true)
+            }
+        };
+        stage28_map_note(if rebuilt {3} else {2}, n);
+        phase.next("map: place host views");
+        let mut i = 0;
+        for (first, run) in plan.runs {
+            if !place(&mut physical, base + i * PAGE, run * PAGE, first, lazy.then_some(Soft::NotedPool)) {
+                refused("map");
+                return std::ptr::null_mut();
+            }
+            i += run;
+        }
+        if i != n {
+            debug_assert_eq!(i, plan.covered);
+            tracing::warn!(page = pages[i], "XMemMapPhysicalPages: unknown page");
+            refused("map-unknown-page");
+            return std::ptr::null_mut();
+        }
+        return address;
+    }
     let slices: Vec<Option<Slice>> = {
         let table = page_table();
         pages.iter().map(|page| table.pages.get(page).cloned()).collect()
     };
+    phase.next("map: place host views");
     let mut i = 0;
     while i < n {
         let Some(first) = slices[i].clone() else {
@@ -2830,11 +2958,10 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
         .next_back()
         .filter(|(at, (size, _))| *at + size > base)
         .map(|(at, _)| *at);
-    let hit: Vec<usize> = first
-        .into_iter()
-        .chain(physical.views.range(base + 1..end).map(|(at, _)| *at))
-        .collect();
-    for at in hit {
+    let mut hits = first.into_iter().chain(physical.views.range(base + 1..end).map(|(at, _)| *at));
+    let first_hit = if stage28_map_plan_on() { hits.next() } else { None };
+    let rest: Vec<usize> = hits.collect();
+    for at in first_hit.into_iter().chain(rest) {
         let Some((size, slice)) = physical.views.remove(&at) else {
             continue;
         };

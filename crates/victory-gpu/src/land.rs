@@ -203,6 +203,7 @@ struct Pool {
     /// One batch at a time.
     turn: Mutex<()>,
     threads: usize,
+    name: &'static str,
 }
 
 struct State {
@@ -213,6 +214,8 @@ struct State {
     /// Helpers inside a call.
     running: usize,
     panicked: bool,
+    batch: u64,
+    chunk: usize,
 }
 
 #[derive(Clone, Copy)]
@@ -229,11 +232,12 @@ impl Pool {
 
     fn new(name: &'static str, threads: usize) -> &'static Pool {
         let pool: &'static Pool = Box::leak(Box::new(Pool {
-            state: Mutex::new(State { work: None, next: 0, count: 0, running: 0, panicked: false }),
+            state: Mutex::new(State { work: None, next: 0, count: 0, running: 0, panicked: false, batch: 0, chunk: 1 }),
             more: Condvar::new(),
             idle: Condvar::new(),
             turn: Mutex::new(()),
             threads,
+            name,
         }));
         for i in 1..threads {
             // (A helper that is not there is only missed.)
@@ -252,15 +256,18 @@ impl Pool {
     fn help(&self) {
         let mut state = self.state();
         loop {
-            let Some((work, i)) = take(&mut state) else {
+            let Some((work, range)) = take(&mut state) else {
                 state = self.more.wait(state).unwrap_or_else(|e| e.into_inner());
                 continue;
             };
             state.running += 1;
+            let batch = state.batch;
             drop(state);
-            let working = crate::timeline::span("a landing's job");
+            let working = crate::timeline::tagged_span("pool: helper work", batch, range.len() as u64);
             // SAFETY: counted in `running`, so `each` has not returned.
-            let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe { (*work.0)(i) }));
+            let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                for i in range { unsafe { (*work.0)(i) }; }
+            }));
             working.end();
             state = self.state();
             state.running -= 1;
@@ -278,13 +285,19 @@ impl Pool {
             (0..count).for_each(f);
             return;
         }
-        let _spread = crate::timeline::span("landing: spread over threads");
+        let batch = crate::timeline::batch_id();
+        // Distinguish the pools, which previously all appeared as land jobs.
+        let _spread = crate::timeline::tagged_span(self.name, batch, count as u64);
+        let waiting = crate::timeline::tagged_span("pool: admission", batch, 0);
         let _turn = self.turn.lock().unwrap_or_else(|e| e.into_inner());
+        waiting.end();
+        let chunk = chunk_size(self.name, count, self.threads);
         // SAFETY: the lifetime is left out only until this call returns, and
         // it does not before no helper is inside `f` and none can enter.
         let work = Work(unsafe { std::mem::transmute::<*const (dyn Fn(usize) + Sync + '_), *const (dyn Fn(usize) + Sync + 'static)>(f) });
         let mut state = self.state();
         (state.work, state.next, state.count, state.panicked) = (Some(work), 0, count, false);
+        (state.batch, state.chunk) = (batch, chunk);
         drop(state);
         if count > self.threads {
             self.more.notify_all();
@@ -293,15 +306,19 @@ impl Pool {
         }
         let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             loop {
-                let Some((_, i)) = take(&mut self.state()) else { break };
-                f(i);
+                let Some((_, range)) = take(&mut self.state()) else { break };
+                let _working = crate::timeline::tagged_span("pool: caller work", batch, range.len() as u64);
+                for i in range { f(i); }
             }
         }));
         let mut state = self.state();
         // (After a panic here: nothing more is begun.)
         state.work = None;
-        while state.running > 0 {
-            state = self.idle.wait(state).unwrap_or_else(|e| e.into_inner());
+        if state.running > 0 {
+            let _joining = crate::timeline::tagged_span("pool: join", batch, state.running as u64);
+            while state.running > 0 {
+                state = self.idle.wait(state).unwrap_or_else(|e| e.into_inner());
+            }
         }
         let panicked = state.panicked;
         drop(state);
@@ -312,14 +329,47 @@ impl Pool {
     }
 }
 
-/// The next number of the batch, if there is one.
-fn take(state: &mut State) -> Option<(Work, usize)> {
+/// Opt-in, for the under pool only: claim a small range of independent
+/// page/copy tasks per mutex acquisition. Shrink claims towards the tail.
+fn chunk_size(name: &str, count: usize, threads: usize) -> usize {
+    static UNDER: OnceLock<bool> = OnceLock::new();
+    static RECORDS: OnceLock<bool> = OnceLock::new();
+    let max = match name {
+        "victory-under" if *UNDER.get_or_init(|| crate::switch::on("VICTORY_STAGE26_UNDER_CHUNK")) => 4,
+        // Record jobs are more variable than under jobs: cap at two and
+        // leave at least sixteen claims per worker before grouping.
+        "victory-records" if *RECORDS.get_or_init(|| crate::switch::on("VICTORY_STAGE27_RECORD_CHUNK")) => 2,
+        _ => return 1,
+    };
+    let per_worker = if name == "victory-records" { 16 } else { 8 };
+    (count / (threads.max(1) * per_worker)).clamp(1, max)
+}
+
+fn claim(next: &mut usize, count: usize, chunk: usize) -> Option<std::ops::Range<usize>> {
+    if *next >= count { return None; }
+    let from = *next;
+    let size = if count - from < chunk.saturating_mul(4) { 1 } else { chunk.max(1) };
+    *next = from.saturating_add(size).min(count);
+    Some(from..*next)
+}
+
+/// The next disjoint claim of the batch, if there is one.
+fn take(state: &mut State) -> Option<(Work, std::ops::Range<usize>)> {
     let work = state.work?;
-    if state.next >= state.count {
-        return None;
+    claim(&mut state.next, state.count, state.chunk).map(|range| (work, range))
+}
+
+#[cfg(test)]
+#[test]
+fn stage26_claims_are_exact_and_tail_is_fine_grained() {
+    for count in 0..1024 {
+        for chunk in 1..=4 {
+            let mut next = 0;
+            let mut all = Vec::new();
+            while let Some(range) = claim(&mut next, count, chunk) { all.extend(range); }
+            assert_eq!(all, (0..count).collect::<Vec<_>>());
+        }
     }
-    state.next += 1;
-    Some((work, state.next - 1))
 }
 
 /// [`Pool::each`] on the threads kept for landing.

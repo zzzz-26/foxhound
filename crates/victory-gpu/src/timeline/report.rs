@@ -6,6 +6,8 @@ use std::fmt::Write as _;
 
 use super::record::{COMPUTE, COPY_QUEUE, DEPTH, Data, Event, Kind, frequency};
 
+mod overlap;
+
 /// The process's threads at a moment.
 #[derive(Default)]
 pub(super) struct Threads {
@@ -299,13 +301,15 @@ impl Trace {
                     trace.spans.entry(e.thread).or_default().push(i);
                 }
                 Kind::Frame => trace.frames.push((e.t1, e.thread)),
-                Kind::Told | Kind::Poll | Kind::Sample => {}
+                Kind::Told | Kind::Poll | Kind::Sample | Kind::RelayPublished | Kind::TitlePresent => {}
             }
         }
         for waits in trace.waits.values_mut() {
             waits.sort_by_key(|w| w.t1);
         }
         trace.runs.sort_by_key(|r| r.fence);
+        trace.frames.sort_unstable();
+        trace.frames.dedup_by_key(|f| f.0);
         trace.events = events;
         trace
     }
@@ -386,6 +390,16 @@ impl Trace {
             };
             self.doing(thread, w.t1, t, &mut out);
             let name = self.events[w.event].name;
+            // A Condvar can wake without completing the batch. Preserve the
+            // explicit join dependency instead of following an arbitrary
+            // earlier notifier into unobserved worker activity.
+            if let Some(join) = self.spans.get(&thread).and_then(|spans| spans.iter().rev()
+                .map(|&i| &self.events[i]).find(|e| e.name == "pool: join" && e.a != 0 && e.t0 <= w.t0 && e.t1 >= w.t1)) {
+                out.push(Part { from: w.t0.max(until), to: w.t1, thread,
+                    cause: format!("waiting for pool batch {} completion", join.a) });
+                t = w.t0;
+                continue;
+            }
             if w.fence != 0 && w.fence != COPY_QUEUE {
                 match self.card(w.fence, w.t1, until, &mut out) {
                     Some((sender, at)) if at < t => {
@@ -432,8 +446,8 @@ impl Trace {
     /// `until`, or (nothing put in) if the card's times are not known.
     fn card(&self, fence: u64, t: u64, until: u64, out: &mut Vec<Part>) -> Option<(u32, u64)> {
         let mut i = self.runs.partition_point(|r| r.fence < fence);
-        let first = self.runs.get(i)?;
-        if first.on == (0, 0) || first.t0 >= t {
+        let Some(first) = self.runs.get(i) else { return Some((0, u64::MAX)); };
+        if first.fence != fence || first.on.0 == 0 || first.on.1 <= first.on.0 || first.t0 >= t {
             return Some((0, u64::MAX));
         }
         let part = |from: u64, to: u64, cause: &str| Part {
@@ -472,7 +486,7 @@ impl Trace {
 }
 
 /// The cause of what a thread did outside every span.
-const OUTSIDE: &str = "outside our spans";
+const OUTSIDE: &str = "unattributed time (not measured CPU work)";
 
 fn ms(ticks: u64) -> f64 {
     ticks as f64 * 1e3 / frequency() as f64
@@ -490,13 +504,44 @@ fn by_cause(parts: &[Part], label: &dyn Fn(u32) -> String) -> Vec<(String, u64)>
     sums
 }
 
+/// Explicit batch IDs correlate work with its own admission and join; the
+/// generic wait/wake chain alone cannot establish this dependency.
+fn pool_batches(trace: &Trace, text: &mut String, label: &dyn Fn(u32) -> String, start: u64, stop: u64) {
+    let mut batches: BTreeMap<u64, Vec<&Event>> = BTreeMap::new();
+    for e in trace.events.iter().filter(|e| e.kind == Kind::Span && e.a != 0
+        && (e.name.starts_with("victory-") || e.name.starts_with("pool: "))) {
+        batches.entry(e.a).or_default().push(e);
+    }
+    let mut rows = Vec::new();
+    let mut incomplete = 0;
+    for (id, events) in batches {
+        let Some(batch) = events.iter().find(|e| e.name.starts_with("victory-")) else { incomplete += 1; continue; };
+        if batch.t0 < start || batch.t1 > stop { incomplete += 1; continue; }
+        let jobs = events.iter().filter(|e| matches!(e.name, "pool: helper work" | "pool: caller work"));
+        let claims = jobs.clone().count();
+        let count: u64 = jobs.map(|e| e.b).sum();
+        if count != batch.b { incomplete += 1; continue; }
+        let admission: u64 = events.iter().filter(|e| e.name == "pool: admission").map(|e| e.t1-e.t0).sum();
+        let join: u64 = events.iter().filter(|e| e.name == "pool: join").map(|e| e.t1-e.t0).sum();
+        let last = events.iter().filter(|e| matches!(e.name, "pool: helper work" | "pool: caller work")).max_by_key(|e| e.t1);
+        rows.push((batch.t1-batch.t0, id, batch.name, count, claims, admission, join, last.map(|e| (e.thread, e.t1-e.t0))));
+    }
+    rows.sort_by_key(|r| std::cmp::Reverse(r.0));
+    let _ = writeln!(text, "\nexplicit pool batches: {} complete, {incomplete} partial/outside window; longest complete batches", rows.len());
+    for &(wall, id, name, count, claims, admission, join, last) in rows.iter().take(30) {
+        let last = last.map_or(String::from("unknown"), |(thread, took)| format!("{} ({:.3} ms work span)", label(thread), ms(took)));
+        let _ = writeln!(text, "  batch {id} {name}: {count} tasks in {claims} claims, {:.3} ms wall, {:.3} ms admission, {:.3} ms join; last recorded worker {last}", ms(wall), ms(admission), ms(join));
+    }
+}
+
 /// The summary.
 pub(super) fn summary(trace: &Trace, names: &mut Names, stacks: &[[usize; DEPTH]], before: &Threads, after: &Threads) -> String {
     let mut text = String::new();
     let Some((&(start, _), &(stop, _))) = trace.frames.first().zip(trace.frames.last()) else {
-        return "no frames\n".into();
+        return "no host Present boundaries\n".into();
     };
-    let frames = (trace.frames.len() - 1).max(1) as f64;
+    if trace.frames.len() < 2 || stop <= start { return "no complete host Present intervals\n".into(); }
+    let frames = (trace.frames.len() - 1) as f64;
     let mut labels: HashMap<u32, String> = HashMap::new();
     for (&id, (_, name, begun)) in after.all.iter().chain(before.all.iter()) {
         labels.entry(id).or_insert_with(|| match name.is_empty() {
@@ -508,7 +553,10 @@ pub(super) fn summary(trace: &Trace, names: &mut Names, stacks: &[[usize; DEPTH]
         0 => "the card".to_string(),
         id => labels.get(&id).cloned().unwrap_or_else(|| id.to_string()),
     };
-    let _ = writeln!(text, "{} frames in {:.1} ms ({:.1} ms a frame); {} events", frames, ms(stop - start), ms(stop - start) / frames, trace.events.len());
+    let _ = writeln!(text, "{} host Present intervals in {:.1} ms ({:.1} ms an interval); {} events", frames, ms(stop - start), ms(stop - start) / frames, trace.events.len());
+    let _ = writeln!(text, "binding and root spans below {} us omitted; their time is not measured CPU work", super::record::bind_trace_us());
+    overlap::append(trace, &mut text);
+    pool_batches(trace, &mut text, &label, start, stop);
 
     // The chains.
     let mut all: Vec<Part> = Vec::new();
@@ -520,8 +568,11 @@ pub(super) fn summary(trace: &Trace, names: &mut Names, stacks: &[[usize; DEPTH]
         }
         all.extend(chain);
     }
-    let whole = trace.chain(trace.frames.last().map_or(0, |f| f.1), stop, start);
-    let _ = writeln!(text, "\nthe chain back through all frames, per frame, by cause");
+    // Aggregate independent bounded chains rather than extrapolating a
+    // single thread's wake chain across all preceding frame boundaries.
+    all.sort_by_key(|p| std::cmp::Reverse(p.from));
+    let whole = all;
+    let _ = writeln!(text, "\nthe bounded chains, per host Present interval, by cause (wake edges are inferred except explicit pool joins and matched fences)");
     for (cause, sum) in by_cause(&whole, &label).into_iter().take(40) {
         let _ = writeln!(text, "  {:7.2} ms  {cause}", ms(sum) / frames);
     }
@@ -540,38 +591,38 @@ pub(super) fn summary(trace: &Trace, names: &mut Names, stacks: &[[usize; DEPTH]
         let _ = writeln!(text, "  {:8.2} +{:6.2}  {:32} {}", ms(p.from - start), ms(p.to - p.from), label(p.thread), p.cause);
     }
 
-    // The card.
-    let runs: Vec<&Run> = trace.runs.iter().filter(|r| r.on != (0, 0) && r.on.1 > start && r.on.0 < stop).collect();
+    // Only call a gap between consecutive observed fences an idle gap.
+    // Missing/edge timestamps cannot establish GPU idleness.
+    let runs: Vec<&Run> = trace.runs.iter().filter(|r| r.on.0 != 0 && r.on.1 > r.on.0 && r.on.1 > start && r.on.0 < stop).collect();
+    let mut intervals: Vec<_> = runs.iter().map(|r| (r.on.0.max(start), r.on.1.min(stop))).collect();
+    intervals.sort_unstable();
     let (mut busy, mut reach) = (0, start);
-    let mut idle: BTreeMap<String, u64> = BTreeMap::new();
-    let mut idle_all = 0;
-    for r in &runs {
-        let (a, b) = (r.on.0.clamp(start, stop), r.on.1.clamp(start, stop));
-        if a > reach {
-            idle_all += a - reach;
-            if r.t1 > reach {
-                for p in trace.chain(r.thread, r.t1.min(a), reach) {
-                    let cause = if p.cause == OUTSIDE { format!("{} on {}", p.cause, label(p.thread)) } else { p.cause };
-                    *idle.entry(cause).or_default() += p.to - p.from;
-                }
-            }
-        }
+    for (a,b) in intervals {
         busy += b.saturating_sub(a.max(reach));
         reach = reach.max(b);
     }
-    let _ = writeln!(
-        text,
-        "\nthe card, per frame: {:.2} ms running {:.1} submissions, {:.2} ms idle between them; of the idle time, by what the chain to the \
-         next submission was",
-        ms(busy) / frames,
-        runs.len() as f64 / frames,
-        ms(idle_all) / frames
-    );
-    let mut idle: Vec<(String, u64)> = idle.into_iter().collect();
-    idle.sort_by_key(|i| std::cmp::Reverse(i.1));
-    for (cause, sum) in idle.into_iter().take(30) {
-        let _ = writeln!(text, "  {:7.2} ms  {cause}", ms(sum) / frames);
+    let mut gaps = Vec::new();
+    for pair in runs.windows(2) {
+        let (prev, next) = (pair[0], pair[1]);
+        if prev.fence.checked_add(1) != Some(next.fence) { continue; }
+        let a = prev.on.1.max(start);
+        let b = next.on.0.min(stop);
+        if a < b { gaps.push((b-a, a, b, next)); }
     }
+    gaps.sort_by_key(|g| std::cmp::Reverse(g.0));
+    let _ = writeln!(text, "\nGPU stamped union {:.2} ms/interval; unstamped wall time {:.2} ms/interval (not necessarily idle)",
+        ms(busy)/frames, ms((stop-start).saturating_sub(busy))/frames);
+    let _ = writeln!(text, "largest gaps between consecutive stamped fences (not proof of a particular CPU cause):");
+    for &(_, a, b, next) in gaps.iter().take(20) {
+        let enter = next.t0.clamp(a,b);
+        let returned = next.t1.clamp(enter,b);
+        let _ = writeln!(text, "  fence {} -> {}: {:.3} ms gap, {:.3} ms before send, {:.3} ms in send span, {:.3} ms after return, sender {}",
+            next.fence-1, next.fence, ms(b-a), ms(enter-a), ms(returned-enter), ms(b-returned), label(next.thread));
+        for (cause, sum) in by_cause(&trace.chain(next.thread, enter, a), &label).into_iter().take(5) {
+            let _ = writeln!(text, "    {:.3} ms {cause}", ms(sum));
+        }
+    }
+
     // The most a host queue of their own could run beside the rest
     // (`crate::host::two_queues`).
     let compute: Vec<&&Run> = runs.iter().filter(|r| r.compute).collect();
@@ -597,7 +648,7 @@ pub(super) fn summary(trace: &Trace, names: &mut Names, stacks: &[[usize; DEPTH]
         })
         .collect();
     threads.sort_by(|a, b| b.1.total_cmp(&a.1));
-    let _ = writeln!(text, "\nthreads, per frame: running, waiting in what is wrapped, outermost spans of ours");
+    let _ = writeln!(text, "\nthreads: approximate CPU-cycle time per interval (snapshot includes warm-up), wrapped waits and outermost spans in the measured window");
     for (id, ran, waited) in threads.into_iter().filter(|t| t.1 / frames >= 0.2).take(60) {
         let mut sums: BTreeMap<&str, u64> = BTreeMap::new();
         let mut reach = 0;
@@ -659,18 +710,19 @@ pub(super) fn summary(trace: &Trace, names: &mut Names, stacks: &[[usize; DEPTH]
         );
     }
 
-    // Long list calls.
-    let mut calls: HashMap<String, (u64, u64)> = HashMap::new();
-    for e in trace.events.iter().filter(|e| e.name == "a long list call" && e.t1 > start && e.t0 < stop) {
+    // Exact operation name even if optimized builds have no symbols.
+    let mut calls: HashMap<(&str, String), (u64, u64, u64)> = HashMap::new();
+    for e in trace.events.iter().filter(|e| (e.name == "a long list call" || e.name.starts_with("list call: ")) && e.t1 > start && e.t0 < stop) {
         let site = (e.stack as usize).checked_sub(1).and_then(|s| stacks.get(s)).map_or(String::new(), |s| names.site(s));
-        let c = calls.entry(site).or_default();
-        *c = (c.0 + (e.t1 - e.t0), c.1 + 1);
+        let c = calls.entry((e.name, site)).or_default();
+        let took = e.t1.min(stop) - e.t0.max(start);
+        *c = (c.0 + took, c.1 + 1, c.2.max(took));
     }
     let mut calls: Vec<_> = calls.into_iter().collect();
     calls.sort_by_key(|c| std::cmp::Reverse(c.1.0));
-    let _ = writeln!(text, "\nlist calls of 50 us or more, per frame");
-    for (site, (sum, n)) in calls.into_iter().take(25) {
-        let _ = writeln!(text, "  {:7.2} ms in {:7.1}  {site}", ms(sum) / frames, n as f64 / frames);
+    let _ = writeln!(text, "\nlist calls of 50 us or more, per interval (elapsed, not CPU execution)");
+    for ((op, site), (sum, n, max)) in calls.into_iter().take(40) {
+        let _ = writeln!(text, "  {:7.2} ms in {:7.1}, longest {:7.2} ms  {op} | {site}", ms(sum) / frames, n as f64 / frames, ms(max));
     }
     text
 }
@@ -714,6 +766,11 @@ pub(super) fn chrome(
         let (pid, tid, cpu) = (1, e.thread, e.cpu);
         match e.kind {
             Kind::Wake => {}
+            Kind::RelayPublished => write!(
+                out,
+                ",\n{{\"ph\":\"X\",\"pid\":{pid},\"tid\":{tid},\"ts\":{ts:.1},\"dur\":{dur:.1},\"cat\":\"relay\",\"name\":\"relay lands and publishes\",\"args\":{{\"last submission fence\":\"{}\",\"flights\":{}}}}}",
+                e.a, e.b
+            )?,
             Kind::Told => write!(
                 out,
                 ",\n{{\"ph\":\"i\",\"s\":\"t\",\"pid\":{pid},\"tid\":{tid},\"ts\":{ts:.1},\"cat\":\"told\",\"name\":\"{}\",\"args\":{{\"at\":\"{:#x}\",\"value\":\"{:#x}\"}}}}",
@@ -732,7 +789,7 @@ pub(super) fn chrome(
                     stack.join(" ")
                 )?;
             }
-            Kind::Frame => write!(out, ",\n{{\"ph\":\"i\",\"s\":\"g\",\"pid\":{pid},\"tid\":{tid},\"ts\":{ts:.1},\"name\":\"a frame ends\"}}")?,
+            Kind::Frame | Kind::TitlePresent => write!(out, ",\n{{\"ph\":\"i\",\"s\":\"g\",\"pid\":{pid},\"tid\":{tid},\"ts\":{ts:.1},\"name\":\"{}\"}}", escaped(e.name))?,
             Kind::Wait => {
                 let site = (e.stack as usize).checked_sub(1).and_then(|s| stacks.get(s)).map_or(String::new(), |s| names.site(s));
                 write!(
@@ -826,6 +883,57 @@ mod tests {
 
     fn causes(parts: &[Part]) -> Vec<(u32, u64, u64, &str)> {
         parts.iter().map(|p| (p.thread, p.from, p.to, p.cause.as_str())).collect()
+    }
+
+    #[test]
+    fn stage26_title_returns_do_not_create_host_frame_boundaries() {
+        let trace = Trace::new(vec![
+            event(Kind::Frame, "host", 1, (100,100),0,0),
+            event(Kind::TitlePresent, "title", 2, (101,101),0,0),
+            event(Kind::TitlePresent, "title", 2, (102,102),0,0),
+            event(Kind::Frame, "host", 1, (200,200),0,0),
+        ], &[]);
+        assert_eq!(trace.frames, vec![(100,1),(200,1)]);
+    }
+
+    #[test]
+    fn stage26_pool_join_does_not_follow_unrelated_condvar_wake() {
+        let trace = Trace::new(vec![
+            event(Kind::Span, "pool: join", 1, (10,90),77,1),
+            event(Kind::Wait, "WaitOnAddress", 1, (20,80),5,0),
+            event(Kind::Wake, "WakeByAddressSingle", 2, (70,70),5,0),
+        ], &[]);
+        let chain = trace.chain(1,100,0);
+        assert!(chain.iter().any(|p| p.cause == "waiting for pool batch 77 completion" && p.to-p.from == 60));
+        assert!(!chain.iter().any(|p| p.thread == 2));
+    }
+
+    #[test]
+    fn stage26_missing_fence_does_not_borrow_next_submission() {
+        let trace = Trace::new(vec![event(Kind::Sent, "send", 2, (10,20),9,1)], &[(30,40)]);
+        let mut parts = Vec::new();
+        assert_eq!(trace.card(8,50,0,&mut parts), Some((0,u64::MAX)));
+        assert!(parts.is_empty());
+    }
+
+    #[test]
+    fn relay_attribution_pairs_the_last_fence_and_reports_missing_observations() {
+        let events = vec![
+            event(Kind::Frame, "present", 1, (100, 100), 0, 0),
+            event(Kind::Frame, "present", 1, (300, 300), 0, 0),
+            event(Kind::Sent, "send", 2, (103, 105), 7, 1),
+            event(Kind::Sent, "send", 2, (107, 110), 8, 0),
+            event(Kind::Sent, "send", 2, (111, 115), 9, 2),
+            event(Kind::RelayPublished, "batch", 3, (180, 190), 7, 2),
+            event(Kind::RelayPublished, "batch", 3, (190, 200), 8, 1),
+            event(Kind::RelayPublished, "batch", 3, (200, 220), 9, 1),
+            event(Kind::RelayPublished, "batch", 3, (280, 320), 10, 1),
+        ];
+        let trace = Trace::new(events, &[(120, 160), (170, 205)]);
+        let mut text = String::new();
+        overlap::append(&trace, &mut text);
+        assert!(text.contains("2/3 sends"));
+        assert!(text.contains("1 matched, 1 without matching timestamps, 1 with reversed clocks"));
     }
 
     /// The present's thread waited for the title's, which waited for the

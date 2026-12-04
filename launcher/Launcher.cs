@@ -1195,6 +1195,10 @@ namespace Foxhound
             env["VICTORY_LOG"] = s.Get("log", "full") == "warn" ? "warn" : "info";
             if (Diag(s)) env["VICTORY_RECORD"] = CaptureDir;
             foreach (KeyValuePair<string, string> p in ExtraLines(s)) env[p.Key] = p.Value;
+            string timeline, allowRecord;
+            if (env.TryGetValue("VICTORY_TIMELINE", out timeline) && !String.IsNullOrWhiteSpace(timeline)
+                && !(env.TryGetValue("VICTORY_TIMELINE_ALLOW_RECORD", out allowRecord) && allowRecord == "1"))
+                env.Remove("VICTORY_RECORD");
             return env;
         }
 

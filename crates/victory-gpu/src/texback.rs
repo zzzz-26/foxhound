@@ -321,9 +321,11 @@ pub(crate) fn land_all(backs: &[Back]) {
         }
         return;
     }
+    let key = |back: &Back| (back.ticket.owner, back.ticket.at, back.ticket.end);
+    let indexed = crate::host::stage24b_readback() && backs.len() >= 8;
+    let selected = indexed.then(|| latest_indices(backs.iter().map(key), backs.len()));
     for (i, back) in backs.iter().enumerate() {
-        let key = (back.ticket.owner, back.ticket.at, back.ticket.end);
-        if backs[i + 1..].iter().any(|later| (later.ticket.owner, later.ticket.at, later.ticket.end) == key) {
+        if selected.as_ref().map_or_else(|| backs[i + 1..].iter().any(|later| key(later) == key(back)), |keep| !keep[i]) {
             let n = SKIPPED.fetch_add(1, Ordering::Relaxed) + 1;
             if n == 1 || n.is_power_of_two() {
                 tracing::info!(skipped = n, "texture readbacks left out for a later copy of the same texture in the list (VICTORY_READBACK_LATEST)");
@@ -334,8 +336,33 @@ pub(crate) fn land_all(backs: &[Back]) {
     }
 }
 
+fn latest_indices<K: Eq + std::hash::Hash>(keys: impl DoubleEndedIterator<Item = K>, len: usize) -> Vec<bool> {
+    let mut seen = std::collections::HashSet::with_capacity(len);
+    let mut keep = vec![false; len];
+    for (i, key) in keys.rev().enumerate() { keep[len - i - 1] = seen.insert(key); }
+    keep
+}
+
+thread_local! {
+    // Bounded per-thread storage; no sharing or retaining large transient textures.
+    static TILE_SCRATCH: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
 /// Once the list has run, tile its texels back into the same title allocation.
 pub(crate) fn land(back: &Back) {
+    if crate::host::stage24b_readback() && back.range().1.saturating_sub(back.range().0) <= 2 << 20 {
+        let used = TILE_SCRATCH.with(|scratch| {
+            let Ok(mut scratch) = scratch.try_borrow_mut() else { return false };
+            land_with(back, &mut scratch);
+            if scratch.capacity() > 2 << 20 || crate::residency::critical_commit() { *scratch = Vec::new(); }
+            true
+        });
+        if used { return; }
+    }
+    land_with(back, &mut Vec::new());
+}
+
+fn land_with(back: &Back, tiled: &mut Vec<u8>) {
     static COPIED: AtomicU64 = AtomicU64::new(0);
     static STALE: AtomicU64 = AtomicU64::new(0);
     let _mapping = crate::watch::title_memory_reading();
@@ -354,9 +381,11 @@ pub(crate) fn land(back: &Back) {
     }
     let (at, end) = back.range();
     let size = end - at;
-    let mut tiled = vec![0u8; size];
+    tiled.resize(size, 0);
+    let no_write = D3D12_RANGE { Begin: 0, End: 0 };
+    let written = if crate::host::stage24b_readback() { Some(&no_write as *const D3D12_RANGE) } else { None };
     // Keep title bytes the subresources do not cover.
-    if !crate::host::read_into(at as *const u8, &mut tiled) {
+    if !crate::host::time_readback(0, || crate::host::read_into(at as *const u8, tiled)) {
         return;
     }
     let mut data = std::ptr::null_mut();
@@ -373,7 +402,7 @@ pub(crate) fn land(back: &Back) {
         let len = pitch * rows as usize * f.Depth as usize;
         // SAFETY: the subresource's part of the mapped buffer.
         let linear = unsafe { std::slice::from_raw_parts(data.cast::<u8>().add(footprint.Offset as usize), len) };
-        if let Err(e) = back.layout.tile(&mut tiled, mip, slice, linear, pitch, pitch * rows as usize) {
+        if let Err(e) = crate::host::time_readback(1, || back.layout.tile(tiled, mip, slice, linear, pitch, pitch * rows as usize)) {
             // Counted, not said once: a texture that never lands is one the
             // title's CPU keeps reading stale, after every list that writes it.
             static UNTILED: AtomicU64 = AtomicU64::new(0);
@@ -393,13 +422,13 @@ pub(crate) fn land(back: &Back) {
                 );
             }
             // SAFETY: mapped above.
-            unsafe { back.buffer.Unmap(0, None) };
+            unsafe { back.buffer.Unmap(0, written) };
             return;
         }
     }
     // SAFETY: mapped above.
-    unsafe { back.buffer.Unmap(0, None) };
-    crate::host::copy_mapped(at as *mut u8, tiled.as_ptr(), size, true);
+    unsafe { back.buffer.Unmap(0, written) };
+    crate::host::time_readback(2, || crate::host::copy_mapped(at as *mut u8, tiled.as_ptr(), size, true));
     let copied = COPIED.fetch_add(1, Ordering::Relaxed) + 1;
     if copied == 1 || copied.is_multiple_of(128) {
         tracing::info!(copied, bytes = size, "texture readback landed");
@@ -410,6 +439,15 @@ pub(crate) fn land(back: &Back) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stage24b_latest_indices_match_ordered_suffix_search() {
+        for len in 0..128 {
+            let keys: Vec<_> = (0..len).map(|i| (i * 13 + i / 7) % 19).collect();
+            let expected: Vec<_> = (0..len).map(|i| !keys[i+1..].contains(&keys[i])).collect();
+            assert_eq!(latest_indices(keys.iter().copied(), len), expected);
+        }
+    }
 
     #[test]
     fn only_readbacks_for_changed_allocations_are_invalidated() {

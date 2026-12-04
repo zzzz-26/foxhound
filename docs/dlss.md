@@ -67,7 +67,7 @@ later), hardware-accelerated GPU scheduling on (frame generation needs it).
 | `VICTORY_DLSS_REACTIVE` | `0` | on | `0`: the program's reactive mask is not given to DLSS |
 | `VICTORY_FSR_PATH` | `1` | off | the program's FidelityFX path at `VICTORY_DLSS_MODE`'s scale with its own FidelityFX (no Streamline): the comparison for DLSS |
 | `VICTORY_FRAMEGEN_HUDLESS` | `0` | on (with `VICTORY_FRAMEGEN=1`) | `0`: no colour without the interface is copied or tagged on Series X (generated frames then warp the interface) |
-| `VICTORY_STREAMLINE_PRESENT` | `1` | off | DLSS without frame generation: our swap chain is Streamline's proxy of it, so Streamline sees the presents (no "presentCommon() was not observed") |
+| `VICTORY_STREAMLINE_PRESENT` | `0`, `1` | on | DLSS without frame generation: upgrade our native swap chain for Streamline presentation bookkeeping; `0` restores the old unproxied path. The CLI check still uses explicit `1` to select DLSS-only presentation testing. |
 
 ## How it works
 

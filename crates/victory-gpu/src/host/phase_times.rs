@@ -26,6 +26,12 @@ pub(super) struct Sample {
     frequency:u64,
     sync:bool,
     check:bool,
+    ordinary:bool,
+    #[cfg(feature = "diagnostics")]
+    capture:u64,
+}
+impl Drop for Sample {
+    fn drop(&mut self) { MADE.fetch_sub(1, Ordering::Relaxed); }
 }
 fn rate()->u64 {
     static RATE:OnceLock<u64>=OnceLock::new();
@@ -36,14 +42,30 @@ fn rate()->u64 {
 pub(super) fn take(host:&Host)->Option<Sample> {
     let rate=rate();
     // Single drawing queue only. No comparisons between different clocks.
-    if rate==0 || two_queues::on() || NEXT.fetch_add(1,Ordering::Relaxed)%rate!=0 {return None;}
-    if let Some(mut s)=POOL.lock().unwrap_or_else(|e|e.into_inner()).pop() {
-        s.sync=false;s.check=false;return Some(s);
+    #[cfg(feature = "diagnostics")]
+    let capture = gpu_cost::request(gpu_cost::Source::Plan);
+    #[cfg(not(feature = "diagnostics"))]
+    let capture = 0u64;
+    if (rate == 0 && capture == 0) || two_queues::on() { return None; }
+    let ordinary = rate != 0 && NEXT.fetch_add(1, Ordering::Relaxed) % rate == 0;
+    if !ordinary && capture == 0 { return None; }
+    let pooled = POOL.lock().unwrap_or_else(|e| e.into_inner()).pop();
+    let mut s = match pooled {
+        Some(s) => s,
+        None => {
+            MADE.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| (n < MAX_SAMPLES).then_some(n + 1)).ok()?;
+            make(host).or_else(|| { MADE.fetch_sub(1, Ordering::Relaxed); None })?
+        }
+    };
+    s.sync = false;
+    s.check = false;
+    s.ordinary = ordinary;
+    #[cfg(feature = "diagnostics")]
+    {
+        s.capture = capture;
+        gpu_cost::issued(capture, gpu_cost::Source::Plan);
     }
-    MADE.fetch_update(Ordering::Relaxed,Ordering::Relaxed,|n|(n<MAX_SAMPLES).then_some(n+1)).ok()?;
-    let s=make(host);
-    if s.is_none() {MADE.fetch_sub(1,Ordering::Relaxed);}
-    s
+    Some(s)
 }
 fn make(host:&Host)->Option<Sample> {
     let mut heap:Option<ID3D12QueryHeap>=None;
@@ -61,7 +83,8 @@ fn make(host:&Host)->Option<Sample> {
         if frequency==0 {return None;}
         host.device.CreateQueryHeap(&D3D12_QUERY_HEAP_DESC {Type:D3D12_QUERY_HEAP_TYPE_TIMESTAMP,Count:QUERIES,NodeMask:0},&mut heap).ok()?;
         host.device.CreateCommittedResource(&props,D3D12_HEAP_FLAG_NONE,&desc,D3D12_RESOURCE_STATE_COPY_DEST,None,&mut back).ok()?;
-        Some(Sample {heap:heap?,back:back?,frequency,sync:false,check:false})
+        Some(Sample {heap:heap?,back:back?,frequency,sync:false,check:false,ordinary:false,
+            #[cfg(feature = "diagnostics")] capture:0})
     }
 }
 impl Sample {
@@ -83,17 +106,30 @@ pub(super) fn done(s:Sample) {
     let mut data=std::ptr::null_mut();
     let range=D3D12_RANGE {Begin:0,End:QUERIES as usize*8};
     let no_write=D3D12_RANGE {Begin:0,End:0};
-    unsafe {
-        if s.back.Map(0,Some(&range),Some(&mut data)).is_ok() {
-            let t=|i:usize|data.cast::<u64>().add(i).read();
-            let mut sums=SUMS.lock().unwrap_or_else(|e|e.into_inner());
-            if s.sync {sums[0].add(t(0),t(1),s.frequency);sums[1].add(t(1),t(2),s.frequency);}
-            if s.check {sums[2].add(t(3),t(4),s.frequency);sums[3].add(t(4),t(5),s.frequency);}
-            // Includes title commands, intervening preludes and idle gaps;
-            // not a direct measure of translated shader execution time.
-            if s.sync && s.check {sums[4].add(t(2),t(3),s.frequency);}
-            s.back.Unmap(0,Some(&no_write));
-        }
+    let mut ticks = [0u64; QUERIES as usize];
+    // Read only ranges resolved by this plan. A recycled sample can hold a
+    // valid-looking timestamp from a different plan in its unused half.
+    let read = unsafe {
+        if s.back.Map(0, Some(&range), Some(&mut data)).is_ok() {
+            if s.sync { std::ptr::copy_nonoverlapping(data.cast::<u64>(), ticks.as_mut_ptr(), 3); }
+            if s.check { std::ptr::copy_nonoverlapping(data.cast::<u64>().add(3), ticks.as_mut_ptr().add(3), 3); }
+            s.back.Unmap(0, Some(&no_write));
+            true
+        } else { false }
+    };
+    let [a,b,c,d,e,f] = ticks;
+    if read && s.ordinary {
+        let mut sums = SUMS.lock().unwrap_or_else(|e| e.into_inner());
+        if s.sync { sums[0].add(a,b,s.frequency); sums[1].add(b,c,s.frequency); }
+        if s.check { sums[2].add(d,e,s.frequency); sums[3].add(e,f,s.frequency); }
+        if s.sync && s.check { sums[4].add(c,d,s.frequency); }
+    }
+    #[cfg(feature = "diagnostics")]
+    if s.capture != 0 {
+        use gpu_cost::Category::*;
+        let pairs = [(Upload,a,b),(Rehash,b,c),(Compare,d,e),(Publish,e,f)];
+        let selected = &pairs[if s.sync {0} else {2} .. if s.check {4} else {2}];
+        gpu_cost::retired(s.capture, gpu_cost::Source::Plan, read, selected);
     }
     POOL.lock().unwrap_or_else(|e|e.into_inner()).push(s);
 }

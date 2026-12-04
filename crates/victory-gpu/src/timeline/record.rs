@@ -592,6 +592,7 @@ pub(crate) fn host_presented(at: u64) {
     if stage.frames <= asked.frames { return; }
     stage.writing = true;
     STAMPING.store(false, Ordering::SeqCst);
+    crate::host::gpu_cost::stop_recording();
     let before = stage.before.take().unwrap_or_default();
     let file = match asked.after.len() {
         1 => asked.file.clone(),
@@ -640,6 +641,7 @@ pub(super) fn make_room() {
 pub(super) fn begin() {
     FIRST.store(NEXT.load(Ordering::Acquire), Ordering::Release);
     FIRST_TICK.store(ticks(), Ordering::Release);
+    crate::host::gpu_cost::begin();
     ON.store(true, Ordering::SeqCst);
     STAMPING.store(true, Ordering::SeqCst);
 }
@@ -654,6 +656,7 @@ pub(super) struct Data {
 
 /// Recording ends.
 pub(super) fn end() -> Data {
+    crate::host::gpu_cost::stop_recording();
     STAMPING.store(false, Ordering::SeqCst);
     ON.store(false, Ordering::SeqCst);
     // Those about to write do.

@@ -1,5 +1,5 @@
 //! Sample actual native draw/dispatch intervals without splitting submissions.
-//! Each sampled recording owns its query resources until its flight finishes.
+//! Each sampled recording owns its query resources until the recording ends.
 //! These are timestamp intervals, not isolated shader-stage durations.
 use super::*;
 
@@ -28,7 +28,12 @@ struct Queries {
 impl Drop for Queries {
     fn drop(&mut self) { MADE.fetch_sub(1, Ordering::Relaxed); }
 }
-pub(super) struct Recorded { q: Queries, kind: &'static str, name: String }
+pub(super) struct Recorded {
+    q: Queries, kind: &'static str, name: String,
+    executed: bool,
+    #[cfg(feature = "diagnostics")]
+    capture: u64,
+}
 fn rate() -> u64 {
     static RATE: OnceLock<u64> = OnceLock::new();
     *RATE.get_or_init(|| if crate::switch::on("VICTORY_PIPELINE_TIMING") {
@@ -71,6 +76,8 @@ fn take() -> Option<Queries> {
     q
 }
 pub(super) fn record(list: &HostList, kind: &'static str, name: &str, run: impl FnOnce()) {
+    #[cfg(feature = "diagnostics")]
+    let capture = gpu_cost::request(gpu_cost::Source::Pipeline);
     let mut recorded = list.pipeline_time.lock().unwrap_or_else(|e| e.into_inner());
     if recorded.is_some() { OCCUPIED.fetch_add(1, Ordering::Relaxed); drop(recorded); run(); return; }
     let Some(q) = take() else {
@@ -84,14 +91,35 @@ pub(super) fn record(list: &HostList, kind: &'static str, name: &str, run: impl 
         list.list.EndQuery(&q.heap, D3D12_QUERY_TYPE_TIMESTAMP, 1);
         list.list.ResolveQueryData(&q.heap, D3D12_QUERY_TYPE_TIMESTAMP, 0, 2, &q.back, 0);
     }
-    *recorded = Some(Recorded { q, kind, name: name.to_owned() });
+    #[cfg(feature = "diagnostics")]
+    let capture = if capture != 0 && unsafe { list.list.GetType() } == D3D12_COMMAND_LIST_TYPE_DIRECT {
+        gpu_cost::issued(capture, gpu_cost::Source::Pipeline);
+        capture
+    } else { 0 };
+    *recorded = Some(Recorded { q, kind, name: name.to_owned(), executed: false,
+        #[cfg(feature = "diagnostics")] capture });
     RECORDED.fetch_add(1, Ordering::Relaxed);
 }
-// Call only for a list explicitly in the completed submission order. If it
-// ran twice, its readback holds the last execution; take it just once.
+// A closed list can execute again. Its embedded ResolveQueryData still
+// targets this buffer even after its first submission fence signals.
 pub(super) fn completed(list: &HostList) {
     if rate() == 0 { return; }
-    let Some(Recorded { q, kind, name }) = list.pipeline_time.lock().unwrap_or_else(|e| e.into_inner()).take() else { return; };
+    if let Some(sample) = list.pipeline_time.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        sample.executed = true;
+    }
+}
+
+// The host's ordinary reset / last owner ends the recording after *all*
+// its flights. A replayed list contributes only its last execution.
+pub(super) fn release(list: &HostList) {
+    if rate() == 0 { return; }
+    let Some(Recorded { q, kind, name, executed, #[cfg(feature = "diagnostics")] capture }) = list.pipeline_time.lock().unwrap_or_else(|e| e.into_inner()).take() else { return; };
+    if !executed {
+        #[cfg(feature = "diagnostics")]
+        gpu_cost::retired(capture, gpu_cost::Source::Pipeline, false, &[]);
+        POOL.lock().unwrap_or_else(|e| e.into_inner()).push(q);
+        return;
+    }
     let range = D3D12_RANGE { Begin: 0, End: 16 };
     let no_write = D3D12_RANGE { Begin: 0, End: 0 };
     let mut data = std::ptr::null_mut();
@@ -101,10 +129,16 @@ pub(super) fn completed(list: &HostList) {
             let first = data.cast::<u64>().read();
             let last = data.cast::<u64>().add(1).read();
             q.back.Unmap(0, Some(&no_write));
-            (first != 0 && last >= first).then_some(last.saturating_sub(first))
+            (first != 0 && last >= first).then_some((first, last))
         } else { None }
     };
-    if let Some(ticks) = ticks {
+    #[cfg(feature = "diagnostics")]
+    if capture != 0 {
+        let span = ticks.zip(gpu_cost::Category::pipeline(kind)).map(|((a,b), k)| (k,a,b));
+        gpu_cost::retired(capture, gpu_cost::Source::Pipeline, span.is_some(), span.as_slice());
+    }
+    if let Some((first, last)) = ticks {
+        let ticks = last - first;
         let ns = (u128::from(ticks) * 1_000_000_000 / u128::from(q.frequency)).min(u128::from(u64::MAX)) as u64;
         let mut all = STATS.lock().unwrap_or_else(|e| e.into_inner());
         let stats = all.get_or_insert_with(Default::default);

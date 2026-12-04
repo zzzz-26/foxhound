@@ -1904,6 +1904,7 @@ static PRELUDES: Mutex<Vec<Prelude>> = Mutex::new(Vec::new());
 
 impl Drop for HostList {
     fn drop(&mut self) {
+        pipeline_times::release(self);
         if self
             .prelude
             .get_mut()
@@ -6921,6 +6922,8 @@ pub(crate) mod present_aside;
 mod send;
 pub(crate) use send::{goes_as_words, words_under};
 mod phase_times;
+#[cfg(feature = "diagnostics")]
+pub(crate) mod gpu_cost;
 mod pipeline_times;
 mod retirement;
 mod retired_arena;
@@ -6935,6 +6938,8 @@ pub(crate) mod two_queues;
 pub(crate) mod upcheck;
 #[cfg(feature = "diagnostics")]
 pub(crate) use stamps::{timeline_ready, timeline_stamps, stamp_sent};
+#[cfg(feature = "diagnostics")]
+pub(crate) use stamps::Clock as TimelineClock;
 
 #[cfg(test)]
 mod late_tests {
@@ -11290,6 +11295,7 @@ impl HostList {
         // Every submission of the recording has run: its stamps are read
         // (`VICTORY_PROFILE=1`).
         prof::harvest(self);
+        pipeline_times::release(self);
         // Before the epoch moves on below.
         let left_open = self.still_left_open();
         self.changed_something();

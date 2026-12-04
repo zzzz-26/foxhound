@@ -843,11 +843,16 @@ pub(super) fn chrome(
 }
 
 /// Writes both files.
-pub(super) fn write(file: &std::path::Path, data: Data, before: &Threads, after: &Threads, stamps: Vec<(u64, u64)>) {
+pub(super) fn write(file: &std::path::Path, data: Data, before: &Threads, after: &Threads, (stamps, clock): (Vec<(u64, u64)>, Option<crate::host::TimelineClock>)) {
+    let cost = crate::host::gpu_cost::take();
     let mut names = Names::new();
     let (events, lost) = (data.events.len(), data.lost);
     let trace = Trace::new(data.events, &stamps);
     let mut text = summary(&trace, &mut names, &data.stacks, before, after);
+    if let Some(cost) = cost {
+        let main: Vec<_> = trace.runs.iter().filter(|r| !r.compute && r.on.0 != 0 && r.on.1 > r.on.0).map(|r| r.on).collect();
+        cost.append(&mut text, clock, &trace.frames, &main);
+    }
     if lost > 0 {
         let _ = writeln!(text, "\n{lost} events were lost: the buffer was full");
     }

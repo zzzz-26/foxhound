@@ -66,13 +66,13 @@ pub(super) fn lists(at: usize) -> Option<(ID3D12CommandList, ID3D12CommandList)>
 
 /// By place, from when to when a submission ran on the card, in ticks of
 /// the PC's counter. Once the card has run them.
-pub(crate) fn timeline_stamps() -> Vec<(u64, u64)> {
-    let Some(Some(stamps)) = STAMPS.get() else { return Vec::new(); };
+pub(crate) fn timeline_stamps() -> (Vec<(u64, u64)>, Option<Clock>) {
+    let Some(Some(stamps)) = STAMPS.get() else { return (Vec::new(), None); };
     let requested = NEXT.load(Ordering::Relaxed);
-    let out = times(requested.min(stamps.capacity));
+    let (out, clock) = times(requested.min(stamps.capacity));
     tracing::info!(requested, capacity = stamps.capacity, usable = out.iter().filter(|&&(a,b)| a != 0 && b > a).count(),
         exhausted = requested.saturating_sub(stamps.capacity), "timeline timestamp slots (process lifetime)");
-    out
+    (out, clock)
 }
 
 /// Mark a timestamp pair readable only once its own queue signal completes.
@@ -84,40 +84,52 @@ pub(crate) fn stamp_sent(at: usize, fence: u64) {
     }
 }
 
+/// One calibration for every timestamp in the report.
+#[derive(Clone, Copy)]
+pub(crate) struct Clock { card: u64, pc: u64, rate: f64 }
+
+impl Clock {
+    pub(super) fn place(self, ticks: u64) -> u64 {
+        (self.pc as f64 + ((i128::from(ticks) - i128::from(self.card)) as f64) * self.rate) as u64
+    }
+}
+
 /// The first `taken` of them, after their individual fences complete.
-fn times(taken: usize) -> Vec<(u64, u64)> {
+fn times(taken: usize) -> (Vec<(u64, u64)>, Option<Clock>) {
     let (Some(Some(stamps)), Some(host)) = (STAMPS.get(), host()) else {
-        return Vec::new();
+        return (Vec::new(), None);
     };
     let (mut card, mut pc) = (0, 0);
     // SAFETY: plain queries; the mapping holds twice `most` tick counts.
     let (frequency, back, completed) = unsafe {
         if host.queue.GetClockCalibration(&mut card, &mut pc).is_err() {
-            return Vec::new();
+            return (Vec::new(), None);
         }
         let frequency = host.queue.GetTimestampFrequency().unwrap_or(0);
         (frequency, stamps.back as *const u64, host.fence.GetCompletedValue())
     };
     if frequency == 0 || completed == u64::MAX {
-        return Vec::new();
+        return (Vec::new(), None);
     }
     // By the two calibrations, the card's clock as it ran between them.
     let (card0, pc0) = stamps.calibrated;
-    let rate = match card.saturating_sub(card0) {
-        0 => crate::timeline::frequency() as f64 / frequency as f64,
-        passed => pc.saturating_sub(pc0) as f64 / passed as f64,
+    let rate = if card > card0 && pc > pc0 {
+        (pc - pc0) as f64 / (card - card0) as f64
+    } else {
+        crate::timeline::frequency() as f64 / frequency as f64
     };
-    let place = |ticks: u64| (pc0 as f64 + (ticks as f64 - card0 as f64) * rate) as u64;
-    (0..taken)
+    let clock = Clock { card: card0, pc: pc0, rate };
+    let out = (0..taken)
         .map(|at| {
             let fence = stamps.fences[at].load(Ordering::Acquire);
             if fence == 0 || fence > completed { return (0, 0); }
             // SAFETY: both queries precede this completed signal, and this
             // pair is never reused. Other pairs may still be GPU-written.
             let (from, to) = unsafe { (back.add(at).read_volatile(), back.add(stamps.capacity + at).read_volatile()) };
-            if from == 0 || to <= from { (0, 0) } else { (place(from), place(to)) }
+            if from == 0 || to <= from { (0, 0) } else { (clock.place(from), clock.place(to)) }
         })
-        .collect()
+        .collect();
+    (out, Some(clock))
 }
 
 impl Host {
@@ -167,6 +179,73 @@ impl Host {
 mod tests {
     use super::*;
 
+    // Explicit opt-in: this exercises an actual D3D12 queue and fails if no
+    // device is available. Run in its own process with the Stage 29 switch.
+    #[test]
+    #[ignore = "requires D3D12 and VICTORY_STAGE29_GPU_COST=1"]
+    fn stage29_coherence_on_both_sides_of_main() {
+        use super::super::{gpu_cost, phase_times};
+        let host = host().expect("D3D12 device");
+        assert!(gpu_cost::enabled());
+        timeline_ready();
+        gpu_cost::begin();
+        let mut sample = phase_times::take(host).expect("capture requested a phase sample");
+        let (ahead, behind) = lists(0).expect("main bracket");
+        let (sync_alloc, sync) = host.make_prelude().unwrap();
+        let (check_alloc, check) = host.make_prelude().unwrap();
+        let bytes = 2 * 1024 * 1024;
+        let (src, data) = host.upload_buffer(bytes).unwrap();
+        let dst = host.read_back_buffer(bytes).unwrap();
+        // The four known synthetic intervals all copy data. This tests
+        // marker placement and the clock, independent of any title shaders.
+        let start = crate::timeline::ticks();
+        unsafe {
+            std::ptr::write_bytes(data, 0x5a, bytes as usize);
+            sync_alloc.Reset().unwrap();
+            sync.Reset(&sync_alloc, None).unwrap();
+            sample.begin_sync(&sync);
+            sync.CopyBufferRegion(&dst, 0, &src, 0, bytes);
+            sample.stamp(&sync, 1);
+            sync.CopyBufferRegion(&dst, 0, &src, 0, bytes);
+            sample.end_sync(&sync);
+            sync.Close().unwrap();
+            check_alloc.Reset().unwrap();
+            check.Reset(&check_alloc, None).unwrap();
+            sample.begin_check(&check);
+            check.CopyBufferRegion(&dst, 0, &src, 0, bytes);
+            sample.stamp(&check, 4);
+            check.CopyBufferRegion(&dst, 0, &src, 0, bytes);
+            sample.end_check(&check);
+            check.Close().unwrap();
+            let mut submitted = host.submitted.lock().unwrap_or_else(|e| e.into_inner());
+            super::wait_sent();
+            *submitted += 1;
+            host.queue.ExecuteCommandLists(&[Some(sync.cast().unwrap())]);
+            host.queue.ExecuteCommandLists(&[Some(ahead), Some(check.cast().unwrap()), Some(behind)]);
+            host.queue.Signal(&host.fence, *submitted).unwrap();
+            stamp_sent(0, *submitted);
+            host.fence.SetEventOnCompletion(*submitted, host.event).unwrap();
+            assert_eq!(WaitForSingleObject(host.event, 10_000), windows::Win32::Foundation::WAIT_OBJECT_0);
+            let mut mapped = std::ptr::null_mut();
+            dst.Map(0, Some(&D3D12_RANGE { Begin: 0, End: bytes as usize }), Some(&mut mapped)).unwrap();
+            assert!(std::slice::from_raw_parts(mapped.cast::<u8>(), bytes as usize).iter().all(|&v| v == 0x5a));
+            dst.Unmap(0, Some(&D3D12_RANGE { Begin: 0, End: 0 }));
+        }
+        let stop = crate::timeline::ticks();
+        gpu_cost::stop_recording();
+        phase_times::done(sample);
+        let (main, clock) = times(1);
+        let mut out = String::new();
+        gpu_cost::take().unwrap().append(&mut out, clock, &[(start, 0), (stop, 0)], &main);
+        println!("{out}");
+        assert!(out.contains("coherence plans: requested 1, issued 1, retired 1, unavailable 0, outstanding at snapshot 0"));
+        for (kind, inside) in [("upload + setup", false), ("rehash", false), ("compare + barriers", true), ("result publication", true)] {
+            let row = out.lines().find(|s| s.starts_with(&format!("{kind} |"))).unwrap();
+            let values: Vec<f64> = row.split('|').skip(1).map(|v| v.trim().parse().unwrap()).collect();
+            assert!(values[usize::from(!inside)] > 0.0 && values[usize::from(inside)] == 0.0, "{row}");
+        }
+    }
+
     /// What goes ahead of and behind a submission says when it ran, by the
     /// PC's own counter.
     #[test]
@@ -196,7 +275,7 @@ mod tests {
             }
         }
         let done = crate::timeline::ticks();
-        let times = times(6);
+        let (times, _) = times(6);
         assert_eq!(times[4], (0, 0), "not run");
         let (from, to) = times[5];
         // (The two clocks agree to some tens of microseconds.)

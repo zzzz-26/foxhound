@@ -271,6 +271,13 @@ unsafe impl Send for Aside {}
 /// that: run n11 was lost as n08 was with it alone.) Best done off a hot
 /// path: a tenth of a millisecond to some.
 pub(crate) fn mapped(device: &ID3D12Device) -> windows::core::Result<()> {
+    if wait_resident() && residency_batch::mapped_on() {
+        return residency_batch::mapped(device);
+    }
+    mapped_now(device)
+}
+
+fn mapped_now(device: &ID3D12Device) -> windows::core::Result<()> {
     static ASIDE: Mutex<Option<Aside>> = Mutex::new(None);
     if !wait_resident() {
         return Ok(());
@@ -339,7 +346,18 @@ pub(crate) fn mapped(device: &ID3D12Device) -> windows::core::Result<()> {
         a.queue.Signal(&a.fence, a.value)?;
         if a.fence.GetCompletedValue() < a.value {
             a.fence.SetEventOnCompletion(a.value, a.event)?;
-            WaitForSingleObject(a.event, INFINITE);
+            let waited = WaitForSingleObject(a.event, INFINITE);
+            if waited != windows::Win32::Foundation::WAIT_OBJECT_0 {
+                return Err(windows::core::Error::from_hresult(windows::Win32::Foundation::E_FAIL));
+            }
+        }
+        let completed = a.fence.GetCompletedValue();
+        if completed == u64::MAX {
+            device.GetDeviceRemovedReason()?;
+            return Err(windows::core::Error::from_hresult(windows::Win32::Foundation::E_FAIL));
+        }
+        if completed < a.value {
+            return Err(windows::core::Error::from_hresult(windows::Win32::Foundation::E_FAIL));
         }
     }
     let us = started.elapsed().as_micros() as u64;
@@ -435,6 +453,18 @@ pub(crate) fn keep_high(device: &ID3D12Device, object: &impl Interface) {
 /// memory pressure (#462), with nothing to tell which kind of memory waited.
 #[track_caller]
 pub(crate) fn resident(device: &ID3D12Device, object: &impl Interface) -> windows::core::Result<()> {
+    resident_impl(device, object, false)
+}
+
+/// Only the two CPU upload allocation paths opt into grouped MakeResident.
+/// Other heaps/resources retain their original independent admission.
+#[track_caller]
+fn resident_upload(device: &ID3D12Device, object: &impl Interface) -> windows::core::Result<()> {
+    resident_impl(device, object, true)
+}
+
+#[track_caller]
+fn resident_impl(device: &ID3D12Device, object: &impl Interface, upload: bool) -> windows::core::Result<()> {
     if !wait_resident() {
         return Ok(());
     }
@@ -442,7 +472,11 @@ pub(crate) fn resident(device: &ID3D12Device, object: &impl Interface) -> window
     let started = std::time::Instant::now();
     let object: ID3D12Pageable = object.cast()?;
     // SAFETY: a live heap or resource of the device's.
-    let made = unsafe { device.MakeResident(&[Some(object)]) };
+    let made = if upload && residency_batch::resident_on() {
+        residency_batch::resident(device, object)
+    } else {
+        unsafe { device.MakeResident(&[Some(object)]) }
+    };
     let us = started.elapsed().as_micros() as u64;
     crate::list::thin::waited(us);
     RESIDENT[0].fetch_add(1, Ordering::Relaxed);
@@ -576,39 +610,84 @@ fn sweep() {
     if !*ON.get_or_init(|| std::env::var_os("VICTORY_SWEEP").is_none_or(|v| v != "0")) {
         return;
     }
-    static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let now = now_ms();
-    let last = LAST.load(Ordering::Relaxed);
-    if now < last + 1000
-        || LAST
-            .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
-            .is_err()
-    {
-        return;
-    }
-    #[cfg(feature = "diagnostics")]
-    crate::book::check();
-    crate::residency::refresh();
-    crate::shadow::trim_idle_snapshots();
-    send::trim_adaptive();
-    if crate::residency::pressured() {
-        trim_spare_chunks(if crate::residency::critical_commit() { 0 } else { spare_warm() });
-        crate::texback::trim_pool();
-        crate::shadow::trim_snapshot_pool();
-        place::trim_native();
-        if crate::residency::trim_speculative() {
-            send::trim_spare();
-            card_steps::trim_idle();
-            if place::ordered_on() {
-                trim_list_uploads();
+    static STAGGER: OnceLock<bool> = OnceLock::new();
+    let phases = if *STAGGER.get_or_init(|| crate::switch::on("VICTORY_STAGE33_SWEEP_STAGGER")) {
+        static SCHEDULE: Mutex<Option<[u64; 4]>> = Mutex::new(None);
+        let mut schedule = SCHEDULE.lock().unwrap_or_else(|e| e.into_inner());
+        let next = schedule.get_or_insert_with(|| [now, now.saturating_add(250), now.saturating_add(500), now.saturating_add(750)]);
+        if !next.iter().any(|&at| now >= at) { return; }
+        sweep_due(next, now, crate::residency::critical_commit())
+    } else {
+        static LAST: AtomicU64 = AtomicU64::new(0);
+        let last = LAST.load(Ordering::Relaxed);
+        if now < last + 1000
+            || LAST.compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed).is_err()
+        { return; }
+        [true; 4]
+    };
+    // The existing submission lock and quiescence requirement still cover
+    // every phase. No maintenance runs concurrently with active submissions.
+    if phases[0] {
+        let mut phase = crate::timeline::span("sweep: refresh memory policy");
+        #[cfg(feature = "diagnostics")]
+        crate::book::check();
+        crate::residency::refresh();
+        phase.next("sweep: trim idle upload pools");
+        crate::shadow::trim_idle_snapshots();
+        send::trim_adaptive();
+        if crate::residency::pressured() {
+            trim_spare_chunks(if crate::residency::critical_commit() { 0 } else { spare_warm() });
+            crate::texback::trim_pool();
+            crate::shadow::trim_snapshot_pool();
+            place::trim_native();
+            if crate::residency::trim_speculative() {
+                send::trim_spare();
+                card_steps::trim_idle();
+                if place::ordered_on() { trim_list_uploads(); }
             }
         }
+        phase.next("sweep: texture room and pipeline library");
+        crate::pool::room(host().and_then(|h| h.video_memory()));
+        crate::pipeline::trim_library();
     }
-    crate::pool::room(host().and_then(|h| h.video_memory()));
-    crate::pipeline::trim_library();
-    crate::shadow::let_go_idle();
-    crate::texture::let_go_idle();
-    crate::resource::let_go_idle();
+    if phases[1] {
+        let _phase = crate::timeline::span("sweep: idle shadow scan");
+        crate::shadow::let_go_idle();
+    }
+    if phases[2] {
+        let _phase = crate::timeline::span("sweep: idle staging scan");
+        crate::texture::let_go_idle();
+    }
+    if phases[3] {
+        let _phase = crate::timeline::span("sweep: idle texture scan");
+        crate::resource::let_go_idle();
+    }
+}
+
+// Each phase is eligible once per second, initially offset to avoid
+// coincident work. If critical commitment pressure exists, service all due
+// work together at the next existing quiescent opportunity. No new settles.
+fn sweep_due(next: &mut [u64; 4], now: u64, critical: bool) -> [bool; 4] {
+    let mut due = (*next).map(|at| now >= at);
+    if critical && due.iter().any(|v| *v) { due = [true; 4]; }
+    for i in 0..4 {
+        if due[i] {
+            next[i] = now.saturating_add(1000 + if critical { 250 * i as u64 } else { 0 });
+        }
+    }
+    due
+}
+
+#[cfg(test)]
+#[test]
+fn stage33_sweep_deadlines_and_pressure() {
+    let mut next = [1000, 1250, 1500, 1750];
+    assert_eq!(sweep_due(&mut next, 1000, false), [true, false, false, false]);
+    assert_eq!(sweep_due(&mut next, 1250, false), [false, true, false, false]);
+    assert_eq!(sweep_due(&mut next, 1500, true), [true; 4]);
+    assert_eq!(sweep_due(&mut next, 1501, true), [false; 4]);
+    assert_eq!(sweep_due(&mut next, 2500, true), [true; 4]);
 }
 
 /// The number of the newest submission begun, and of the newest of which all
@@ -6926,6 +7005,7 @@ mod phase_times;
 pub(crate) mod gpu_cost;
 mod pipeline_times;
 mod retirement;
+mod residency_batch;
 mod retired_arena;
 #[cfg(feature = "diagnostics")]
 pub(crate) mod spans;
@@ -14894,7 +14974,7 @@ impl Host {
                 )
                 .and_then(|()| {
                     let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
-                    resident(&self.device, b)?;
+                    resident_upload(&self.device, b)?;
                     b.Map(0, None, Some(&mut data))
                 })
         };
@@ -14955,7 +15035,7 @@ impl Host {
                 )
                 .and_then(|()| {
                     let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
-                    resident(&self.device, b)?;
+                    resident_upload(&self.device, b)?;
                     b.Map(0, None, Some(&mut data))
                 })
         };
@@ -15127,6 +15207,7 @@ impl Meter {
         if elapsed < std::time::Duration::from_secs(1) {
             return;
         }
+        let mut meter_phase = crate::timeline::span("meter: frame statistics");
         frame_times_line(&mut self.intervals);
         let drawn = crate::draw::drawn();
         let frames = f64::from(self.frames);
@@ -15167,9 +15248,11 @@ impl Meter {
         crate::shadow::back_line(frames);
         submit_split_line(frames);
         crate::hwrt::line();
+        meter_phase.next("meter: video memory and counters");
         video_memory_row();
         crate::shadow::unwatched_diff_line(frames);
         crate::shadow::stage28_root_owner_line();
+        residency_batch::line();
         fresh_open_line(frames);
         crate::heap_marks::line(frames);
         #[cfg(feature = "diagnostics")]
@@ -15199,7 +15282,10 @@ impl Meter {
             hash_coverage::line(frames);
             log_descriptor_dirty();
             phase_times::line();
-            pipeline_times::line();
+            {
+                let _phase = crate::timeline::span("meter: pipeline census");
+                pipeline_times::line();
+            }
             crate::draw::indirect_batch_line();
             log_hash_join(frames);
             let wc_left = crate::shadow::WC_LEFT.swap(0, Ordering::Relaxed) as f64 / 1e6 / frames;
@@ -16506,8 +16592,14 @@ impl Host {
                 }
             }
             showing.next("the frame meter");
-            p.panel.frame(p.meter.line_due());
-            p.meter.frame(p.hwnd);
+            {
+                let _phase = crate::timeline::span("meter: panel counters");
+                p.panel.frame(p.meter.line_due());
+            }
+            {
+                let _phase = crate::timeline::span("meter: statistics and reports");
+                p.meter.frame(p.hwnd);
+            }
             showing.end();
             #[cfg(feature = "diagnostics")]
             return Some(probe.is_some_and(|b| crate::capture::black(&b)));

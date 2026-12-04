@@ -25,6 +25,9 @@ use crate::host::{HostList, host};
 use crate::watch::PAGE;
 
 mod unwatched;
+mod ownership_audit;
+pub(crate) fn stage35_ownership_on() -> bool { ownership_audit::on() }
+pub(crate) fn stage35_ownership_log() { ownership_audit::log(); }
 pub(crate) use unwatched::{enabled as unwatched_diff_enabled, line as unwatched_diff_line};
 
 struct Copied {
@@ -1241,6 +1244,12 @@ pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)
             })
             .unwrap_or_default();
         if !ranges.is_empty() {
+            // Outside dirty/sent locks. The observation never authorizes a skip.
+            if ownership_audit::on() && relay() {
+                for &(a, b) in &ranges {
+                    ownership_audit::scheduled(shadow.id, shadow.start as usize + a, shadow.start as usize + b, sent_as);
+                }
+            }
             out.push((shadow, ranges));
         }
     }
@@ -7660,6 +7669,9 @@ impl Shadow {
             self.walls_merged(hi - lo, merged as usize);
             if merged > 0 {
                 self.note_landing(lo, hi);
+                if ownership_audit::on() {
+                    ownership_audit::published(self.id, self.start as usize + lo, self.start as usize + hi, merged, fetched_after);
+                }
             }
             put += merged;
         }

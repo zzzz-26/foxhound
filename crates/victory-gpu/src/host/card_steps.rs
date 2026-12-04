@@ -8,6 +8,8 @@ use std::sync::atomic::AtomicU64;
 use super::*;
 use crate::shadow::Shadow;
 
+use super::buffer_versions as version;
+
 /// The stage (`VICTORY_CARD_STEPS`; off by default): `1` constant buffers
 /// of descriptor tables (`Step::Fill` with a slot of its own), `2` the
 /// title's buffer copies (`Step::Copy`) too, with the steps of the same
@@ -1358,6 +1360,101 @@ enum To {
     Buffer(ID3D12Resource),
 }
 
+// Stage 34: retain the immutable GPU version already captured by an
+// admitted copy. The normal dependency planner and all of its owner,
+// mapping, alias and CPU-visibility checks run *before* this pass. No
+// command moves between dependency levels and all destination writes stay.
+fn stage34_versions_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_STAGE34_BUFFER_VERSIONS"))
+}
+
+#[derive(Default)]
+struct VersionStats {
+    plans: u64,
+    copies: u64,
+    fills: u64,
+    forwarded_copies: u64,
+    forwarded_slots: u64,
+    bytes: u64,
+    places_removed: u64,
+}
+static VERSION_STATS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+impl VersionStats {
+    fn publish(&self) {
+        for (counter, value) in VERSION_STATS.iter().zip([
+            self.plans, self.copies, self.fills, self.forwarded_copies,
+            self.forwarded_slots, self.bytes, self.places_removed,
+        ]) { counter.fetch_add(value, Ordering::Relaxed); }
+    }
+}
+
+fn version_range(shadow: &Shadow, start: usize, len: usize) -> Option<version::Range> {
+    version::Range::new(shadow.id(), shadow.buffer.as_raw() as usize, start, len)
+}
+
+// Op::at is still a place index here. Forwarding is confined to already
+// planned copies and private constant slots, never arbitrary CPU fills or
+// a native list's placed copy. Retain logical Op::from for refreshes and
+// statistics. read_from owns each surviving snapshot through recording;
+// the original op owners are held by the normal refresh/landing machinery.
+fn stage34_versions(ops: &mut [Op], places: &mut Vec<Place>,
+    read_from: &mut Vec<Arc<Shadow>>) -> (Vec<u64>, VersionStats) {
+    let mut stats = VersionStats { plans: 1, ..Default::default() };
+    stats.copies = ops.iter().filter(|o| matches!(o.to, To::Copy(..))).count() as u64;
+    stats.fills = ops.len() as u64 - stats.copies;
+    // The overwhelming majority of plans have no explicit copy. Avoid
+    // allocating or scanning a ledger for those plans.
+    if stats.copies == 0 { return (Vec::new(), stats); }
+    let mut ledger = version::Ledger::default();
+    let mut offsets = vec![0u64; ops.len()];
+    for (i, op) in ops.iter_mut().enumerate() {
+        let slot = matches!(op.to, To::Slot(..));
+        let copy = matches!(op.to, To::Copy(..));
+        let mut source = version::Snapshot { place: op.at as usize, offset: 0,
+            capacity: places[op.at as usize].len };
+        if (slot || copy) && op.from.0.forward_source_ok()
+            && let Some(range) = version_range(&op.from.0, op.from.1, op.len)
+            && let Some(snapshot) = ledger.read(range, op.level, slot)
+        {
+            source = snapshot;
+            op.at = source.place as u64;
+            offsets[i] = source.offset as u64;
+            if slot { stats.forwarded_slots += 1; } else { stats.forwarded_copies += 1; }
+            stats.bytes += op.len as u64;
+        }
+        match &op.to {
+            To::Copy(dest, at) => {
+                let Some(range) = version_range(dest, *at, op.len) else { ledger.clear(); continue; };
+                let proven = op.from.0.forward_source_ok() && dest.forward_source_ok();
+                // Even a refused producer invalidates overlapping proofs.
+                ledger.write(range, proven.then_some(source), op.level);
+            }
+            To::Buffer(_) => ledger.clear(), // unknown alias of this write
+            To::Slot(..) => {}
+        }
+    }
+    if stats.forwarded_slots + stats.forwarded_copies == 0 { return (Vec::new(), stats); }
+    let mut used = vec![false; places.len()];
+    for op in ops.iter() { used[op.at as usize] = true; }
+    let mut remap = vec![0usize; places.len()];
+    let old_len = places.len();
+    let mut next = 0;
+    for (i, (&keep, old)) in used.iter().zip(remap.iter_mut()).enumerate() {
+        if keep {
+            *old = next;
+            places.swap(next, i);
+            read_from.swap(next, i);
+            next += 1;
+        }
+    }
+    places.truncate(next);
+    read_from.truncate(next);
+    for op in ops.iter_mut() { op.at = remap[op.at as usize] as u64; }
+    stats.places_removed = (old_len - next) as u64;
+    (offsets, stats)
+}
+
 /// Adjacent copies can be fused only within one dependency level and one
 /// direction. Exact contiguity on both sides is required; never bridge gaps.
 fn stage27_join_offsets(a: (u64,u64,u64), b: (u64,u64,u64)) -> Option<u64> {
@@ -1451,7 +1548,12 @@ fn record(
     }
     let both = |b: &ID3D12Resource| dests.iter().any(|d| d.as_raw() == b.as_raw());
     let constants = source | D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER;
-    let mut barriers = vec![transition(between, dest, constants)];
+    // A forwarded version may leave a later level with writes but no
+    // reads. The immutable between buffer is already in COPY_SOURCE |
+    // VERTEX_AND_CONSTANT_BUFFER state from the preceding read level.
+    if !first && reads.is_empty() && writes.is_empty() { return; }
+    let mut barriers = if !first && reads.is_empty() { Vec::new() }
+        else { vec![transition(between, dest, constants)] };
     barriers.extend(sources.iter().map(|b| transition(b, source, if both(b) { dest } else { common })));
     let done: Vec<D3D12_RESOURCE_BARRIER> = dests.iter().map(|b| transition(b, dest, common)).collect();
     // SAFETY: an open list; live buffers, and the callers' ranges lie in
@@ -1469,13 +1571,13 @@ fn record(
                     }),
                 },
             }]);
-        } else {
+        } else if !reads.is_empty() {
             list.ResourceBarrier(&[transition(between, constants, dest)]);
         }
         stage27_native_ranges(reads, between, |buffer, offset, at, len| {
             list.CopyBufferRegion(between, at, buffer, offset, len);
         });
-        list.ResourceBarrier(&barriers);
+        if !barriers.is_empty() { list.ResourceBarrier(&barriers); }
         stage27_native_ranges(writes, between, |buffer, offset, at, len| {
             list.CopyBufferRegion(buffer, offset, between, at, len);
         });
@@ -2292,6 +2394,11 @@ impl Host {
                 to,
             });
         }
+        let (version_offsets, version_stats) = if stage34_versions_on()
+            && !by_source && forwarded.is_empty() && scratch.is_empty()
+        {
+            stage34_versions(&mut ops, &mut read_at, &mut read_from)
+        } else { (Vec::new(), VersionStats::default()) };
         // Where each place's bytes go in the buffer between: places read by a
         // slot are constant buffer views, whose address must be on 256 bytes.
         for op in &ops {
@@ -2303,8 +2410,8 @@ impl Host {
         if end > BETWEEN {
             return Err("too much at once");
         }
-        for op in &mut ops {
-            op.at = read_at[op.at as usize].at;
+        for (i, op) in ops.iter_mut().enumerate() {
+            op.at = read_at[op.at as usize].at + version_offsets.get(i).copied().unwrap_or(0);
         }
         spent.next("steps on the card: the list");
         let Some(mut own) = self.own_list(end) else {
@@ -2434,6 +2541,7 @@ impl Host {
             None
         };
         let copies = ops.iter().filter(|op| matches!(op.to, To::Copy(..))).count();
+        if version_stats.plans != 0 { version_stats.publish(); }
         DONE[0].fetch_add((ops.len() - copies) as u64, Ordering::Relaxed);
         DONE[1].fetch_add(copies as u64, Ordering::Relaxed);
         DONE[2].fetch_add(ops.iter().map(|op| op.len as u64).sum(), Ordering::Relaxed);
@@ -2544,6 +2652,12 @@ pub(super) fn log(frames: f64) {
     if stage27_copy_coalesce() {
         let [original, emitted, joined_bytes] = STAGE27_NATIVE_COPIES.each_ref().map(|n| n.swap(0, Ordering::Relaxed));
         tracing::info!(original, emitted, joined_bytes, "stage27 native step copy coalescing (interval counts)");
+    }
+    if stage34_versions_on() {
+        let [plans, copies, fills, forwarded_copies, forwarded_slots, bytes, places_removed] =
+            VERSION_STATS.each_ref().map(|n| n.load(Ordering::Relaxed));
+        tracing::info!(plans, copies, fills, forwarded_copies, forwarded_slots, bytes,
+            places_removed, "stage34 buffer versions (cumulative; admitted preludes)");
     }
     if graph_on() {
         let [plans, steps, levels] = GRAPH.each_ref().map(|n| n.swap(0, Ordering::Relaxed));

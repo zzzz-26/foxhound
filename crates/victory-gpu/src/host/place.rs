@@ -47,6 +47,12 @@ pub(super) fn ordered_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| crate::switch::on("VICTORY_CARD_STEPS_NATIVE"))
 }
+pub(super) fn stage34_native_versions() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_STAGE34_NATIVE_VERSIONS"))
+}
+static STAGE35_REJECT: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+static NATIVE_VERSIONS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 static ORDERED: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 pub(super) fn log_ordered() {
     if deferred_mirror_on() {
@@ -54,6 +60,14 @@ pub(super) fn log_ordered() {
         tracing::info!(candidates,eligible,skipped,bytes,"stage14 deferred GPU mirrors");
     }
     if !ordered_on() { return; }
+    if stage34_native_versions() {
+        let [eligible, reused, bytes] = NATIVE_VERSIONS.each_ref().map(|n| n.load(Ordering::Relaxed));
+        tracing::info!(eligible, reused, bytes, "stage34 native buffer versions (cumulative)");
+        if crate::shadow::stage35_ownership_on() {
+            let [misses, unknown, source, range] = STAGE35_REJECT.each_ref().map(|n| n.load(Ordering::Relaxed));
+            tracing::info!(misses, unknown, source, range, "stage35 native version admission (cumulative; exclusive rejection reasons)");
+        }
+    }
     let [candidates, copies, bytes, local, nonlocal, reused] = ORDERED.each_ref().map(|n| n.swap(0, Ordering::Relaxed));
     tracing::info!(candidates, copies, bytes, local, nonlocal, reused, "stage14 native constant copies");
     if pool_on() || barriers_on() {
@@ -190,6 +204,29 @@ impl HostList {
             ORDERED[5].fetch_add(1, Ordering::Relaxed);
             return Some((b.clone(),unsafe { b.GetGPUVirtualAddress() } + offset));
         }
+        let version_range = if stage34_native_versions() && !d.forward_unknown && from.forward_source_ok() {
+            buffer_versions::Range::new(from.id(), from.buffer.as_raw() as usize, at, bytes)
+        } else { None };
+        if stage34_native_versions() && crate::shadow::stage35_ownership_on() {
+            STAGE35_REJECT[0].fetch_add(1, Ordering::Relaxed);
+            if d.forward_unknown { STAGE35_REJECT[1].fetch_add(1, Ordering::Relaxed); }
+            else if !from.forward_source_ok() { STAGE35_REJECT[2].fetch_add(1, Ordering::Relaxed); }
+            else if version_range.is_none() { STAGE35_REJECT[3].fetch_add(1, Ordering::Relaxed); }
+        }
+        if let Some(range) = version_range {
+            NATIVE_VERSIONS[0].fetch_add(1, Ordering::Relaxed);
+            if let Some(s) = d.ordered_versions.read(range, 1, true)
+                && let Some((b, used, _)) = d.ordered_constants.get(s.place)
+                && s.capacity as u64 <= *used
+            {
+                // The arena belongs to this recording and is append-only.
+                // The original copy/barrier is earlier in this same list.
+                // Replaying the recording recreates the snapshot in order.
+                NATIVE_VERSIONS[1].fetch_add(1, Ordering::Relaxed);
+                NATIVE_VERSIONS[2].fetch_add(len, Ordering::Relaxed);
+                return Some((b.clone(), unsafe { b.GetGPUVirtualAddress() } + s.offset as u64));
+            }
+        }
         let host = host()?;
         let padded = len.next_multiple_of(256);
         let found = d.ordered_constants.iter().position(|(_, used, _)| *used + padded <= CONSTANT_ARENA);
@@ -239,6 +276,11 @@ impl HostList {
         ORDERED[1].fetch_add(1, Ordering::Relaxed);
         ORDERED[2].fetch_add(len, Ordering::Relaxed);
         let result = (buffer.clone(),gpu);
+        if let Some(range) = version_range {
+            d.ordered_versions.remember(range, buffer_versions::Snapshot {
+                place: i, offset: offset as usize, capacity: (offset + len) as usize,
+            }, 0);
+        }
         if d.ordered_filled.len() < 1024 { d.ordered_filled.insert((at,bytes),(i,offset)); }
         Some(result)
     }

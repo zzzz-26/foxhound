@@ -229,7 +229,13 @@ pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
         let emit = || victory_shader::emit::translate(c).map_err(|e| e.to_string());
         let lds_unbounded = unbounded(c);
         let shader = if lds_unbounded { victory_shader::emit::with_lds_unbounded(emit) } else { emit() };
-        say_notes(c, victory_shader::emit::take_notes(), lds_unbounded && shader.is_ok(), started.elapsed());
+        let notes = victory_shader::emit::take_notes();
+        if shader.is_ok() && let Some([guest_wave, wave, form, group, meets, candidates, removed]) = notes.stage35_lds {
+            let hash = blake3::hash(c);
+            let program = format!("{:016x}", u64::from_be_bytes(hash.as_bytes()[..8].try_into().expect("eight bytes")));
+            tracing::info!(program, guest_wave, wave, form, group, meets, candidates, removed, "stage35 compute LDS lowering");
+        }
+        say_notes(c, notes, lds_unbounded && shader.is_ok(), started.elapsed());
         shader
     };
     let shader = match CACHE.get() {

@@ -522,6 +522,7 @@ pub fn translation_fingerprint() -> Vec<u8> {
     }
     out.extend_from_slice(&lower::host_max_wave().to_le_bytes());
     out.extend_from_slice(&lower::host_rdna().to_le_bytes());
+    out.push(u8::from(lower::host_is_nvidia()));
     out.extend_from_slice(&shader::view_heap_limit().to_le_bytes());
     out.extend_from_slice(&shader::raw_views().to_le_bytes());
     out.extend_from_slice(&loop_limit().to_le_bytes());
@@ -547,6 +548,8 @@ pub struct Notes {
     /// A program of the title profile's shadow rays whose node tests answer "occluded" while the
     /// structures are not built (`VICTORY_SHADOW_RAYS_LIT=1`: tested as other rays are).
     pub shadow_rays_occluded: bool,
+    /// Stage35: [guest wave, host wave hint, sync form, group size, group LDS meets, candidates, removed].
+    pub stage35_lds: Option<[u32; 7]>,
 }
 
 thread_local! {
@@ -557,6 +560,7 @@ thread_local! {
             most_trips: 0,
             typed_stores_at_base: 0,
             shadow_rays_occluded: false,
+            stage35_lds: None,
         })
     };
 }
@@ -1552,6 +1556,10 @@ fn emit_program_plain_pruned(
         EARLY_DEPTH_COUNTS[n].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
     let wave_size = l.wave_size;
+    if lower::stage35_audit() && native.stage == HwStage::Cs {
+        let [form, group, meets, candidates, removed] = l.stage35_lds;
+        note(|n| n.stage35_lds = Some([if native.wave64 { 64 } else { 32 }, wave_size.unwrap_or(0), form, group, meets, candidates, removed]));
+    }
     let shader = HostShader {
         stage: native.stage,
         dxil: l.dxil,

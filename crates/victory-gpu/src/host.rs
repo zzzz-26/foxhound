@@ -4708,6 +4708,9 @@ struct Deferred {
     // they actually name. No address lookup may substitute another owner.
     ordered_placed: Vec<(usize, usize, std::sync::Arc<crate::shadow::Shadow>)>,
     ordered_constants: Vec<(ID3D12Resource, u64, bool)>,
+    // Immutable arena snapshots, valid only within this recording.
+    // Never transferred by reset_reusing, including replay/reset cycles.
+    ordered_versions: buffer_versions::Ledger,
     ordered_filled: std::collections::HashMap<
         (usize, usize),
         (usize, u64),
@@ -4813,6 +4816,7 @@ impl Deferred {
         self.filled.clear();
         self.ordered_placed.clear();
         self.ordered_filled.clear();
+        self.ordered_versions.clear();
     }
 
     fn placed_written(
@@ -4826,6 +4830,7 @@ impl Deferred {
             return;
         }
         let mut owners = std::mem::take(&mut self.ordered_placed);
+        let mut versions = std::mem::take(&mut self.ordered_versions);
         self.title_written();
         let Some(end) = dst.checked_add(len) else {
             return;
@@ -4835,6 +4840,12 @@ impl Deferred {
         owners.retain(|(a, b, _)| *b <= dst || end <= *a);
         if owners.len() >= 32 {
             owners.remove(0);
+        }
+        if place::stage34_native_versions() && !self.forward_unknown {
+            if let Some(range) = buffer_versions::Range::new(shadow.id(), shadow.buffer.as_raw() as usize, dst, len) {
+                versions.invalidate(range);
+                self.ordered_versions = versions;
+            }
         }
         owners.push((dst, end, shadow));
         self.ordered_placed = owners;
@@ -6962,6 +6973,7 @@ fn late_line(frames: f64) {
     }
     card_steps::log(frames);
     place::log_ordered();
+    crate::shadow::stage35_ownership_log();
     crate::port::log(frames);
     crate::picked::log(frames);
     #[cfg(feature = "diagnostics")]
@@ -6979,6 +6991,7 @@ fn late_line(frames: f64) {
 pub(crate) mod aside;
 pub(crate) mod awake;
 mod card_steps;
+mod buffer_versions;
 mod hash_coverage;
 #[cfg(feature = "diagnostics")]
 pub(crate) mod indirects;
@@ -12313,6 +12326,8 @@ impl HostList {
             return;
         }
         let mut deferred = self.deferred();
+        // Unknown backing identity cannot certify any immutable version.
+        deferred.ordered_versions.clear();
         if place::ordered_on() {
             let end = address.saturating_add(len);
             deferred
@@ -12366,6 +12381,11 @@ impl HostList {
         // Even a deduplicated GPU write is a barrier for the stronger range
         // proof. Other copies may alias these bytes.
         deferred.refresh_coverage.clear();
+        if !deferred.ordered_versions.is_empty() {
+            if let Some(range) = buffer_versions::Range::new(shadow.id(), shadow.buffer.as_raw() as usize, address, len) {
+                deferred.ordered_versions.invalidate(range);
+            } else { deferred.ordered_versions.clear(); }
+        }
         if place::ordered_on() && !deferred.ordered_placed.is_empty() {
             let end = address.saturating_add(len);
             deferred.ordered_placed.retain(|(a, b, s)| {

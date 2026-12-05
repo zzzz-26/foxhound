@@ -52,3 +52,21 @@ bounded pitched ranges. Direct unsynchronized guest CPU reads and concurrent
 guest writes have no universal interception mechanism. CPU-readable results
 still publish eagerly at retirement. The BVH-size symptom needs gameplay
 evidence before attributing it to this path.
+## December 5 validation checkpoint
+
+Runtime commit `e12a8d2` includes the readback publication fix on top of
+`add375b`. Five targeted tests passed on the final source, including the
+D3D12 queue-fence and padding test. The diagnostic executable was rebuilt
+and installed beside the launcher. Its SHA-256 is
+`03F444FF2AAD7CE6645AE1777AAC502A23AC9517023BA601323A5F81051D38A2`.
+The prior diagnostic executable was backed up under `target/stage37-benchmark`.
+
+Use the diagnostic build with the four full launcher configs under
+`target/stage37-benchmark/configs`. Run A1-control, B1-demand, B2-demand,
+then A2-control from the same restored save with warmed caches, the same
+route, 1440p output, DLSS Balanced and frame generation off. All four derive
+from the same 216-switch gameplay header. They use separate trace filenames.
+Only demand materialization varies between A and B. The readback correctness
+fix is active throughout. Check visual parity, frame time, preparation,
+GPU time and the cumulative private constant counters. Gameplay results and
+positive GPU-slot activation in this title remain unverified.

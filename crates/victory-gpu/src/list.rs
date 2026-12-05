@@ -286,6 +286,11 @@ pub(crate) struct Detached {
 
 #[cfg(windows)]
 impl Detached {
+    #[cfg(test)]
+    pub(crate) fn for_test(host: crate::host::HostList) -> Self {
+        Self { host, _uploads: Vec::new(), _state: Default::default() }
+    }
+
     pub(crate) fn host(&self) -> &crate::host::HostList {
         &self.host
     }
@@ -1555,7 +1560,8 @@ fn read_back(
         };
         (footprint, size, dst.footprint.offset, shape)
     };
-    let data = buffer_range(dst.resource, offset, shape.guest_bytes() as u64).ok_or("a destination outside its buffer")?;
+    let target = crate::texback::Ticket::linear(dst.resource, offset, shape.guest_bytes())
+        .ok_or("a readback destination outside its live buffer")?;
     let buffer = host.read_back_buffer(size).ok_or("no read-back buffer")?;
     // As a texture source of any copy: what shaders wrote to a depth twin
     // and what the title wrote itself first, then the state.
@@ -1584,7 +1590,7 @@ fn read_back(
         list.list
             .CopyTextureRegion((&raw const to).cast(), 0, 0, 0, (&raw const from).cast(), host_box)
     };
-    list.defer_read_back(buffer, data, shape);
+    list.defer_read_back(buffer, target, shape);
     Ok(())
 }
 

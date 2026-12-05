@@ -19,7 +19,7 @@
 //! what the list's last write left; a title read in between sees the frame
 //! before, as it would before the console's GPU has run.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -59,8 +59,9 @@ pub(crate) fn wanted(resource: This) -> bool {
 
 /// An outstanding write to a specific allocation. Mapping and resource
 /// changes invalidate only the writes that could touch the replaced memory.
-struct Ticket {
+pub(crate) struct Ticket {
     owner: usize,
+    tiled: bool,
     at: usize,
     end: usize,
     valid: AtomicBool,
@@ -79,19 +80,58 @@ fn latest_only() -> bool {
 }
 
 static TICKETS: Mutex<Vec<Weak<Ticket>>> = Mutex::new(Vec::new());
-static TRACKING: AtomicBool = AtomicBool::new(false);
+static LIVE: AtomicUsize = AtomicUsize::new(0);
+static LINEAR: AtomicUsize = AtomicUsize::new(0);
 
-fn track(owner: usize, at: usize, end: usize) -> Arc<Ticket> {
-    let ticket = Arc::new(Ticket { owner, at, end, valid: AtomicBool::new(true), busy: Mutex::new(()) });
+fn track(owner: usize, at: usize, end: usize, tiled: bool) -> Arc<Ticket> {
+    let ticket = Arc::new(Ticket { owner, tiled, at, end, valid: AtomicBool::new(true), busy: Mutex::new(()) });
     let mut tickets = TICKETS.lock().unwrap_or_else(|e| e.into_inner());
     tickets.retain(|weak| weak.strong_count() != 0);
     tickets.push(Arc::downgrade(&ticket));
-    TRACKING.store(true, Ordering::Relaxed);
+    LIVE.fetch_add(1, Ordering::Release);
+    if !tiled { LINEAR.fetch_add(1, Ordering::Release); }
     ticket
 }
 
+impl Drop for Ticket {
+    fn drop(&mut self) {
+        if !self.tiled { LINEAR.fetch_sub(1, Ordering::Release); }
+        LIVE.fetch_sub(1, Ordering::Release);
+    }
+}
+
+impl Ticket {
+    #[cfg(test)]
+    pub(crate) fn test_linear(at: usize, len: usize) -> Arc<Self> {
+        track(at, at, at + len, false)
+    }
+    /// Register a checked guest destination while the mapping that supplied
+    /// its address is held. An address reused later cannot revive this ticket.
+    pub(crate) fn linear(owner: This, offset: u64, len: usize) -> Option<Arc<Self>> {
+        let _mapping = crate::watch::title_memory_reading();
+        let (base, size) = crate::resource::buffer_bytes(owner)?;
+        if offset.checked_add(len as u64)? > size || len == 0 || base.is_null() { return None; }
+        let at = (base as usize).checked_add(usize::try_from(offset).ok()?)?;
+        Some(track(owner as usize, at, at.checked_add(len)?, false))
+    }
+
+    pub(crate) fn range(&self) -> (usize, usize) { (self.at, self.end) }
+    pub(crate) fn valid(&self) -> bool { self.valid.load(Ordering::Acquire) }
+
+    /// No GPU wait here. The caller already observed completion. Serialize
+    /// only this publication with destruction and the existing mapping gate.
+    pub(crate) fn publish(&self, write: impl FnOnce()) -> bool {
+        if !self.valid.load(Ordering::Acquire) { return false; }
+        let _mapping = crate::watch::title_memory_reading();
+        let _busy = self.busy.lock().unwrap_or_else(|e| e.into_inner());
+        if !self.valid.load(Ordering::Acquire) { return false; }
+        write();
+        true
+    }
+}
+
 fn invalidate(matches: impl Fn(&Ticket) -> bool) {
-    if !TRACKING.load(Ordering::Relaxed) {
+    if !tracking() {
         return;
     }
     let mut hit = Vec::new();
@@ -114,14 +154,20 @@ pub(crate) fn released(owner: usize) {
     invalidate(|ticket| ticket.owner == owner);
 }
 
+pub(crate) fn tracks_linear() -> bool { LINEAR.load(Ordering::Acquire) != 0 }
+
 pub(crate) fn replaced(at: usize) {
-    invalidate(|ticket| ticket.at == at);
+    invalidate(|ticket| ticket.tiled && ticket.at == at);
 }
 
 pub(crate) fn remapped(at: usize, len: usize) {
     let end = at.saturating_add(len);
     invalidate(|ticket| at < ticket.end && ticket.at < end);
 }
+
+/// Called inside the mapping transition after a successful VirtualFree.
+/// A failed free leaves the producer's publication valid.
+pub(crate) fn tracking() -> bool { LIVE.load(Ordering::Acquire) != 0 }
 
 pub(crate) struct Target {
     pub(crate) copy: Arc<crate::resource::HostTexture>,
@@ -136,7 +182,7 @@ impl Target {
         let _mapping = crate::watch::title_memory_reading();
         let (layout, at, size) = crate::resource::title_texture(resource)?;
         let end = at.checked_add(size).filter(|&end| at != 0 && end > at)?;
-        let ticket = track(resource as usize, at, end);
+        let ticket = track(resource as usize, at, end, true);
         Some(Self { copy, layout, ticket })
     }
 
@@ -469,8 +515,34 @@ mod tests {
     use super::*;
 
     #[test]
+    fn stage37_failed_free_preserves_linear_publication_and_recommit_rejects_old_bytes() {
+        use windows_sys::Win32::System::Memory::*;
+        // SAFETY: reserve, decommit and recommit a page of this test's own.
+        unsafe {
+            let p = VirtualAlloc(std::ptr::null(), 8192, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+            assert!(!p.is_null());
+            let old = Ticket::test_linear(p as usize + 16, 4);
+            let neighbor = Ticket::test_linear(p as usize + 4096, 4);
+            // Another resource created over the same bytes does not destroy a live buffer.
+            replaced(old.at);
+            assert_eq!(crate::free_guest_pages(p as usize, 4096, || 0), 0);
+            assert!(old.publish(|| p.cast::<u8>().add(16).write(0x47)));
+            assert_ne!(crate::free_guest_pages(p as usize + 100, 1,
+                || VirtualFree(p.byte_add(100), 1, MEM_DECOMMIT)), 0);
+            assert_eq!(VirtualAlloc(p, 4096, MEM_COMMIT, PAGE_READWRITE), p);
+            assert!(!old.publish(|| panic!("a previous allocation wrote into recommitted memory")));
+            assert_eq!(p.cast::<u8>().add(16).read(), 0);
+            let fresh = Ticket::test_linear(p as usize + 16, 4);
+            assert!(fresh.publish(|| p.cast::<u8>().add(16).write(0x8a)));
+            assert!(neighbor.valid());
+            assert_ne!(crate::free_guest_pages(p as usize, 0, || VirtualFree(p, 0, MEM_RELEASE)), 0);
+            assert!(!fresh.valid() && !neighbor.valid());
+        }
+    }
+
+    #[test]
     fn stage31_early_stale_rejection_does_not_revalidate_a_ticket() {
-        let ticket = Ticket { owner: 1, at: 64, end: 128, valid: AtomicBool::new(true), busy: Mutex::new(()) };
+        let ticket = track(1, 64, 128, true);
         assert!(!stage31_already_invalid(&ticket));
         ticket.valid.store(false, Ordering::Release);
         assert!(stage31_already_invalid(&ticket));
@@ -488,9 +560,9 @@ mod tests {
 
     #[test]
     fn only_readbacks_for_changed_allocations_are_invalidated() {
-        let first = track(91, 0x1000, 0x2000);
-        let next = track(92, 0x2000, 0x3000);
-        let far = track(93, 0x4000, 0x5000);
+        let first = track(91, 0x1000, 0x2000, true);
+        let next = track(92, 0x2000, 0x3000, true);
+        let far = track(93, 0x4000, 0x5000, true);
 
         remapped(0x0f00, 0x200);
         assert!(!first.valid.load(Ordering::Acquire));
@@ -501,6 +573,6 @@ mod tests {
 
         released(93);
         assert!(!far.valid.load(Ordering::Acquire));
-        assert!(track(94, 0x2000, 0x3000).valid.load(Ordering::Acquire));
+        assert!(track(94, 0x2000, 0x3000, true).valid.load(Ordering::Acquire));
     }
 }

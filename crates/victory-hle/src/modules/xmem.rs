@@ -3753,21 +3753,13 @@ extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u
     big_call(format_args!("vfree:{kind:x}"), address as usize, size);
     // Splitting and joining placeholders changes nothing they show.
     let changes = kind & (MEM_PRESERVE_PLACEHOLDER | MEM_COALESCE_PLACEHOLDERS) == 0;
-    if changes {
-        victory_gpu::title_memory_freed(address as usize, size);
-    }
-    // What it takes away reads as zeros from now on, with no write-watch bit
-    // set: found before the call, told after it succeeded
-    // (`VICTORY_DECOMMIT_NOTED`).
-    let span = changes.then(|| victory_gpu::title_memory_freeing_span(address as usize, size)).flatten();
-    // SAFETY: the title's own arguments.
-    let freed = unsafe { VirtualFree(address, size, kind) };
-    if freed == 0 {
-        refused("free");
-    } else if let Some((start, end)) = span {
-        victory_gpu::title_memory_decommitted(start, end);
-    }
-    freed
+    let free = || {
+        // SAFETY: the title's own arguments.
+        let freed = unsafe { VirtualFree(address, size, kind) };
+        if freed == 0 { refused("free"); }
+        freed
+    };
+    if changes { victory_gpu::free_guest_pages(address as usize, size, free) } else { free() }
 }
 
 /// The title's own `VirtualQuery`, while views are kept in the books alone

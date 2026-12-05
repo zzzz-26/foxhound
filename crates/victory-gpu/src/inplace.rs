@@ -538,6 +538,38 @@ pub(crate) fn cover(at: usize, len: usize) -> Cover {
     cover_in(&views().views, at, len)
 }
 
+/// Other current virtual addresses of the exact physical bytes that will
+/// be published. Resolve under one view-table read, including views created
+/// after recording. An oversized result requires waiting for publication.
+pub(crate) fn publication_aliases(ranges: &[(usize, usize)]) -> Option<Vec<(usize, usize)>> {
+    let v = views();
+    let mut out = Vec::new();
+    if v.pages_twice == 0 { return Some(out); }
+    for &(lo, hi) in ranges {
+        if lo >= hi { continue; }
+        let first = v.views.range(..=lo).next_back()
+            .filter(|&(&base, &(len, _, _))| base.saturating_add(len) > lo)
+            .map_or(lo, |(&base, _)| base);
+        for (&base, &(len, section, offset)) in v.views.range(first..hi) {
+            let start = lo.max(base) - base;
+            let end = hi.min(base.saturating_add(len)) - base;
+            for page in start / K64..end.div_ceil(K64) {
+                let off = page * K64;
+                let a = start.saturating_sub(off);
+                let b = (end - off).min(K64);
+                let shown = v.pages.get(&(section, offset + off as u64))?;
+                for &other in shown {
+                    if other != base + off {
+                        if out.len() == 256 { return None; }
+                        out.push((other + a, other + b));
+                    }
+                }
+            }
+        }
+    }
+    Some(out)
+}
+
 /// The whole stretch of views around `[at, at + len)` that follow one
 /// another in memory and in one section alike, if the range is one run of a
 /// section ([`Cover::Run`]): its first address, its bytes, the section and

@@ -4740,6 +4740,10 @@ fn hand_out_resource(
 #[cfg(windows)]
 impl Drop for Resource {
     fn drop(&mut self) {
+        // Both tiled and linear GPU readbacks name this guest allocation.
+        if self.desc.dimension != BUFFER || crate::texback::tracks_linear() {
+            crate::texback::released(std::ptr::from_ref::<Resource>(self) as usize);
+        }
         // Hardware ray tracing's structures kept in this buffer go with it.
         if self.desc.dimension == BUFFER {
             crate::hwrt::released(self.data() as u64, self.desc.width);
@@ -4748,7 +4752,6 @@ impl Drop for Resource {
         // in it, under its lock.
         if self.desc.dimension != BUFFER {
             let address = std::ptr::from_ref::<Resource>(self) as usize;
-            crate::texback::released(address);
             textures().remove(&address);
             if !fills(&self.desc) {
                 let mut targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());

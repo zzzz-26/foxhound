@@ -171,7 +171,7 @@ pub use shadow::{
 pub use shadow::reserve_watched;
 #[cfg(windows)]
 pub use watch::{
-    SoftViews, kernel_writing, soft_view_guards, title_memory_allocated, title_memory_decommitted, title_memory_freed,
+    SoftViews, free_guest_pages, kernel_writing, soft_view_guards, title_memory_allocated, title_memory_decommitted, title_memory_freed,
     title_memory_freeing_span, title_memory_made_real,
     title_memory_protecting, title_memory_reading, title_memory_notes_gathered, title_memory_remapped, title_memory_remapping,
     title_memory_splitting, title_memory_unmapping,

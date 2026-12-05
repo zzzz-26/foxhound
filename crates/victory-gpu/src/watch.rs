@@ -4354,14 +4354,31 @@ fn decommit_noted() -> bool {
 
 /// What the title's free call of `[at, at + len)` takes, or with no length
 /// the whole allocation at `at`: asked before the call (a released
-/// allocation cannot be asked about after). `None` without
-/// [`decommit_noted`].
+/// allocation cannot be asked about after). Windows rounds a decommit to
+/// all intersected kernel pages, including bytes before an unaligned start.
 pub fn title_memory_freeing_span(at: usize, len: usize) -> Option<(usize, usize)> {
-    if !decommit_noted() {
+    if !decommit_noted() && !crate::texback::tracking() {
         return None;
     }
-    let end = if len != 0 { at.saturating_add(len) } else { allocation_end(at, at) };
-    (end > at).then_some((at, end))
+    let end = if len != 0 { at.checked_add(len)?.checked_next_multiple_of(KERNEL_PAGE)? } else { allocation_end(at, at) };
+    (end > at).then_some((at / KERNEL_PAGE * KERNEL_PAGE, end))
+}
+
+/// Exclude publication from the kernel call through invalidation. A failed
+/// free preserves the recorded lifetime; journaling can run outside the gate.
+pub fn free_guest_pages(at: usize, len: usize, free: impl FnOnce() -> i32) -> i32 {
+    title_memory_freed(at, len);
+    let (result, span) = {
+        let _mapping = title_memory_remapping();
+        let span = title_memory_freeing_span(at, len);
+        let result = free();
+        if let Some((lo, hi)) = span.filter(|_| result != 0) {
+            crate::texback::remapped(lo, hi - lo);
+        }
+        (result, span)
+    };
+    if let Some((lo, hi)) = span.filter(|_| result != 0) { title_memory_decommitted(lo, hi); }
+    result
 }
 
 /// The title decommitted or released `[at, end)` (the call succeeded): its

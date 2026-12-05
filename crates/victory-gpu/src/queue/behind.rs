@@ -455,7 +455,7 @@ enum Job {
     Lists(usize, Recordings),
     /// Parts taken along with a submission ([`crate::host::joins`]): where they
     /// begin in the order, and the signals given behind them.
-    Joined(usize, Vec<crate::list::Detached>, Vec<usize>, Vec<usize>, Vec<(usize, u64)>, Option<Vec<(usize,usize)>>),
+    Joined(usize, Vec<crate::list::Detached>, Vec<usize>, Vec<usize>, Vec<(usize, u64)>, Option<crate::host::JoinWrites>),
     /// A signal of the queue's.
     Signal(usize, u64),
     /// A frame is shown: the base texture (and optional overlay plane) and the states their lists leave them in.
@@ -615,7 +615,7 @@ impl Work for Job {
                         fresh.insert(crate::host::join_write_ranges(hosts()))
                     };
                     if let Some(reason) = limit {
-                        if !crate::host::hot_hash_join_overlap(ranges, &runs) {
+                        if !crate::host::hot_hash_join_overlap(&ranges.written, &runs) {
                             note_hash_join(reason);
                             note_hash_join(Event::HotNoOverlap);
                             return Err(next);

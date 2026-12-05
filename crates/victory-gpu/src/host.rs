@@ -4737,7 +4737,7 @@ struct Deferred {
     /// has run: the host buffer the list copies the texels into, the title
     /// memory they go to, the bytes of a row, the rows, the title's row
     /// pitch.
-    backs: Vec<(ID3D12Resource, usize, crate::resource::ReadbackRows)>,
+    backs: Vec<linear_readback::Readback>,
     /// Title textures of the kinds copied back ([`crate::texback`]) that
     /// the list's shaders write, copied when the list closes.
     back_wanted: Vec<crate::texback::Target>,
@@ -5217,8 +5217,8 @@ struct Sent {
     back: Vec<Declared>,
     /// What was taken off it to be done on the card.
     own: Option<card_steps::Taken>,
-    /// Title-memory ranges written when its shader textures are copied back.
-    texture_back_ranges: Vec<(usize, usize)>,
+    /// Guest bytes that become visible only when this flight's readbacks land.
+    publication_ranges: Vec<(usize, usize)>,
     /// Its bottom-of-pipe writes.
     writes: Vec<(usize, crate::queue::Written, usize)>,
     /// Published ([`split_send`]): what the thread that sends it does.
@@ -5484,7 +5484,7 @@ struct Flight {
     back: Vec<Declared>,
     /// The list of ours that ran ahead of them ([`card_steps`]).
     own: Option<card_steps::Taken>,
-    texture_back_ranges: Vec<(usize, usize)>,
+    publication_ranges: Vec<(usize, usize)>,
 }
 
 /// One thing in the line of what waits for the card, in order.
@@ -5502,6 +5502,8 @@ struct Line {
     /// The title memory the flights' shaders and texture readbacks may write
     /// (address, end), in order and joined.
     written: Vec<(usize, usize)>,
+    /// Readback bytes awaiting guest publication, including flights being landed.
+    publications: Vec<(usize, usize)>,
     /// Host lists in the flights.
     lists: usize,
     /// The value signalled on the host's fence behind the last flight.
@@ -5530,6 +5532,7 @@ unsafe impl Send for Line {}
 static LINE: Mutex<Line> = Mutex::new(Line {
     line: Vec::new(),
     written: Vec::new(),
+    publications: Vec::new(),
     lists: 0,
     target: 0,
     settling: false,
@@ -6168,13 +6171,15 @@ pub(crate) fn joinable<'a>(ahead: impl Iterator<Item = &'a HostList>, next: &[&H
         return false;
     }
     if hash_join_on() {
-        return joinable_after_copy_check(&join_write_ranges(ahead), next);
+        let ranges = join_write_ranges(ahead);
+        return joinable_after_copy_check(&ranges.written, next) && !linear_readback::conflicts(&ranges.publications, next);
     }
     let ahead: Vec<&HostList> = ahead.collect();
     let mut written: Vec<(usize, usize)> = declared_writes(&ahead)
         .into_iter()
         .flat_map(|(_, ranges)| ranges)
         .collect();
+    let mut publications = Vec::new();
     for list in &ahead {
         let deferred = list.deferred();
         written.extend(
@@ -6183,13 +6188,12 @@ pub(crate) fn joinable<'a>(ahead: impl Iterator<Item = &'a HostList>, next: &[&H
                 .iter()
                 .map(|&(at, _, bytes)| (at, at + bytes)),
         );
-        written.extend(
-            deferred.backs.iter().map(|&(_, at, shape)| (at, at.saturating_add(shape.guest_bytes()))),
-        );
+        publications.extend(deferred.publication_ranges());
     }
     let mut joined = Vec::new();
-    join_ranges(&mut joined, written);
-    let ok = blocked_by(&joined, next, false).is_none();
+    join_ranges(&mut publications, []);
+    join_ranges(&mut joined, written.into_iter().chain(publications.iter().copied()));
+    let ok = !linear_readback::conflicts(&publications, next) && blocked_by(&joined, next, false).is_none();
     if !ok { note_hash_join(HashJoinEvent::Dependency); }
     ok
 }
@@ -6199,27 +6203,40 @@ fn list_write_ranges(d: &Deferred) -> impl Iterator<Item = (usize, usize)> + '_ 
         Step::GpuWrite(_, at, len) => Some((*at, at.saturating_add(*len))),
         _ => None,
     }).chain(d.writes.iter().map(|&(at, _, n)| (at, at.saturating_add(n))))
-      .chain(d.backs.iter().map(|&(_, at, shape)| (at, at.saturating_add(shape.guest_bytes()))))
+
+}
+
+/// Declared shader writes have heuristic admission rules. Explicit readback
+/// publications always constrain overlapping CPU preparation.
+#[derive(Default)]
+pub(crate) struct JoinWrites {
+    pub(crate) written: Vec<(usize, usize)>,
+    publications: Vec<(usize, usize)>,
 }
 
 /// An owned union of recorded writes, kept only in the queue's pending Job.
 pub(crate) fn join_write_ranges<'a>(
     lists: impl Iterator<Item = &'a HostList>,
-) -> Vec<(usize, usize)> {
-    let mut joined = Vec::new();
+) -> JoinWrites {
+    let mut joined = JoinWrites::default();
     extend_join_writes(&mut joined, lists);
     joined
 }
 
 // Only the scheduler's address union is deduplicated here. Each original
 // write still reaches submission and memory-coherence processing.
-pub(crate) fn extend_join_writes<'a>(written: &mut Vec<(usize, usize)>, lists: impl Iterator<Item = &'a HostList>) {
+pub(crate) fn extend_join_writes<'a>(ranges: &mut JoinWrites, lists: impl Iterator<Item = &'a HostList>) {
     let mut new = std::collections::HashSet::<_, std::hash::BuildHasherDefault<AddressHash>>::default();
     for list in lists {
-        new.extend(list_write_ranges(&list.deferred()).filter(|&(lo, hi)| adds_write_range(written, lo, hi)));
+        let d = list.deferred();
+        new.extend(list_write_ranges(&d).filter(|&(lo, hi)| adds_write_range(&ranges.written, lo, hi)));
+        if !d.backs.is_empty() || !d.texture_backs.is_empty() {
+            join_ranges(&mut ranges.publications, d.publication_ranges());
+            new.extend(d.publication_ranges());
+        }
     }
     if !new.is_empty() {
-        join_ranges(written, new);
+        join_ranges(&mut ranges.written, new);
     }
 }
 fn adds_write_range(written: &[(usize, usize)], start: usize, end: usize) -> bool {
@@ -6251,12 +6268,12 @@ fn contains_copy_or_run(next: &[&HostList]) -> bool {
             .any(|s| matches!(s, Step::Copy(..) | Step::Run(_)))
     })
 }
-pub(crate) fn joinable_ranges(written: &[(usize, usize)], next: &[&HostList]) -> bool {
+pub(crate) fn joinable_ranges(ranges: &JoinWrites, next: &[&HostList]) -> bool {
     if contains_copy_or_run(next) {
         note_hash_join(HashJoinEvent::CopyOrRun);
         return false;
     }
-    joinable_after_copy_check(written, next)
+    !linear_readback::conflicts(&ranges.publications, next) && joinable_after_copy_check(&ranges.written, next)
 }
 fn joinable_after_copy_check(written: &[(usize, usize)], next: &[&HostList]) -> bool {
     let ok = blocked_by(written, next, false).is_none();
@@ -6353,7 +6370,8 @@ pub(crate) fn late_met_known(wait: &crate::list::ValueWait) -> Option<bool> {
     let (address, bytes) = wait.place();
     {
         let line = line();
-        if line.line.is_empty() && line.in_hand.is_empty() {
+        if linear_readback::value_pending(&line.publications, address, bytes) { return None; }
+        if line.line.is_empty() && line.in_hand.is_empty() && line.written.is_empty() {
             return Some(false);
         }
         let mut unsure = touches(&line.written, address, address + bytes);
@@ -6994,6 +7012,7 @@ pub(crate) mod aside;
 pub(crate) mod awake;
 mod card_steps;
 mod buffer_versions;
+mod linear_readback;
 mod prepare_steps;
 pub(crate) mod constant_fill;
 mod hash_coverage;
@@ -7205,53 +7224,7 @@ fn read_backs(list: &HostList) {
     let deferred = list.deferred();
     retirement::detail(retirement::READ_TEXTURE, || crate::texback::land_all(&deferred.texture_backs));
     let began = retirement::detail_start();
-    for (buffer, at, shape) in &deferred.backs {
-        let crate::resource::ReadbackRows { row, rows, depth, pitch, slice_pitch } = *shape;
-        let stride = row.next_multiple_of(256);
-        let mut data = std::ptr::null_mut();
-        // SAFETY: a read-back buffer of ours, written by the list that has
-        // run, holding `depth` slices of `rows` rows at `stride` with no gap
-        // between slices; the title's destination holds every row of every
-        // slice at its own pitches (checked when the copy was recorded).
-        // Bytes of the title's outside the copied box are left as they are.
-        unsafe {
-            if buffer.Map(0, None, Some(&mut data)).is_ok() && !data.is_null() {
-                let from = data.cast::<u8>().cast_const();
-                if stage24b_readback() && stride == row && pitch == row {
-                    // Full contiguous rows, but preserve any destination slice gap.
-                    for slice in 0..depth {
-                        std::ptr::copy_nonoverlapping(from.add(slice * rows * row),
-                            (*at as *mut u8).add(slice * slice_pitch), rows * row);
-                    }
-                } else {
-                    for slice in 0..depth {
-                        for line in 0..rows {
-                            let source = from.add((slice * rows + line) * stride);
-                            let destination = (*at as *mut u8).add(slice * slice_pitch + line * pitch);
-                            std::ptr::copy_nonoverlapping(source, destination, row);
-                        }
-                    }
-                }
-                // The walls trace: what the title is handed (one row of at
-                // most 24 values: its 5x1 and 1x1 float targets).
-                if walls_trace() && depth == 1 && rows == 1 && row <= 96 {
-                    let mut values = [0f32; 24];
-                    std::ptr::copy_nonoverlapping(from, values.as_mut_ptr().cast::<u8>(), row & !3);
-                    tracing::info!(
-                        frame = crate::frame::current(),
-                        to = format_args!("{:#x}", *at),
-                        bytes = row,
-                        values = ?&values[..row / 4],
-                        "walls trace: a read-back lands in title memory"
-                    );
-                }
-                if stage24b_readback() {
-                    // CPU only read the buffer; tell the driver no bytes were written.
-                    buffer.Unmap(0, Some(&D3D12_RANGE { Begin: 0, End: 0 }));
-                } else { buffer.Unmap(0, None); }
-            }
-        }
-    }
+    for back in &deferred.backs { back.publish(); }
     retirement::detail_end(retirement::READ_LINEAR, began);
 }
 
@@ -9235,6 +9208,7 @@ impl Host {
             let Line {
                 line: items,
                 written,
+                publications,
                 lists,
                 settling,
                 poke,
@@ -9248,16 +9222,18 @@ impl Host {
             landing.clear();
             // What is still in the air, from the flights that are.
             written.clear();
+            publications.clear();
             *lists = 0;
             let mut ranges = Vec::new();
             for item in items.iter() {
                 if let Late::Run(flight) = item {
                     *lists += flight.order.len().max(1);
                     ranges.extend(flight.back.iter().flat_map(|(_, r)| r.iter().copied()));
-                    ranges.extend(flight.texture_back_ranges.iter().copied());
+                    publications.extend_from_slice(&flight.publication_ranges);
                 }
             }
-            join_ranges(written, ranges);
+            join_ranges(publications, []);
+            join_ranges(written, ranges.into_iter().chain(publications.iter().copied()));
             *settling = false;
             // The landed lists are reset, and what queues hold looked at,
             // by the helper thread (they take locks a waiter may hold).
@@ -9449,7 +9425,20 @@ impl Host {
     pub(crate) fn execute(&self, runs: &[&HostList]) {
         // Behind what the title's queues were given before it.
         crate::queue::before_sync();
-        let _ = self.submit(runs, &[], false, false);
+        self.execute_publishing(runs, &[]);
+    }
+
+    fn execute_publishing(&self, runs: &[&HostList], parts: &[usize]) {
+        let mut start = 0;
+        loop {
+            let tail = &runs[start..];
+            let count = linear_readback::first_boundary(tail).unwrap_or(tail.len());
+            let end = start + count;
+            let cuts: Vec<_> = parts.iter().filter(|&&p| p > start && p < end).map(|p| p - start).collect();
+            let _ = self.submit(&runs[start..end], &cuts, false, false);
+            if end == runs.len() { return; }
+            start = end;
+        }
     }
 
     /// Runs a closed internal upload-only host list synchronously without
@@ -9494,7 +9483,23 @@ impl Host {
             return;
         }
         late_threads();
-        if let Some((cut, island)) = {
+        // A repeated recording can occur on both sides of a required cut.
+        // Retain its slots and backing through every execution in that case.
+        let mandatory = if order.len() > 1 {
+            let runs: Vec<_> = order.iter().map(|&i| lists[i].host()).collect();
+            linear_readback::first_boundary(&runs)
+        } else { None };
+        if let Some(cut) = mandatory {
+            // Use the normal relay on either side when both halves own their lists.
+            if order[..cut].iter().any(|i| order[cut..].contains(i)) || *island_budget == 0 {
+                let runs: Vec<_> = order.iter().map(|&i| lists[i].host()).collect();
+                self.execute_publishing(&runs, parts);
+                crate::list::recycle(lists, &order);
+                return;
+            }
+            *island_budget -= 1;
+        }
+        if let Some((cut, island)) = mandatory.map(|cut| (cut, false)).or_else(|| {
             let runs: Vec<&HostList> = order.iter().map(|&i| lists[i].host()).collect();
             card_steps::cut_for(&runs)
                 .map(|cut| (cut, false))
@@ -9505,13 +9510,13 @@ impl Host {
                         card_steps::island_cut(&runs).map(|cut| (cut, true))
                     }
                 })
-        } {
+        }) {
             match split(lists, order, cut) {
                 Ok([(lists, order), (more, behind)]) => {
                     if island {
                         *island_budget -= 1;
                         card_steps::island_applied(cut);
-                    } else {
+                    } else if mandatory.is_none() {
                         card_steps::partition_applied();
                     }
                     let first: Vec<usize> = parts.iter().copied().filter(|&p| p < cut).collect();
@@ -9549,6 +9554,7 @@ impl Host {
             let Line {
                 line: items,
                 written,
+                publications,
                 lists: flying,
                 target,
                 ..
@@ -9558,8 +9564,9 @@ impl Host {
                 sent.back
                     .iter()
                     .flat_map(|(_, ranges)| ranges.iter().copied())
-                    .chain(sent.texture_back_ranges.iter().copied()),
+                    .chain(sent.publication_ranges.iter().copied()),
             );
+            if !sent.publication_ranges.is_empty() { join_ranges(publications, sent.publication_ranges.iter().copied()); }
             *flying += order.len();
             *target = *submitted;
             items.push(Late::Run(Flight {
@@ -9570,7 +9577,7 @@ impl Host {
                 card: sent.card,
                 back: sent.back,
                 own: sent.own,
-                texture_back_ranges: sent.texture_back_ranges,
+                publication_ranges: sent.publication_ranges,
             }));
             items.extend(
                 sent.writes
@@ -9623,6 +9630,7 @@ impl Host {
             let Line {
                 line: items,
                 written,
+                publications,
                 lists: flying,
                 target,
                 ..
@@ -9632,8 +9640,9 @@ impl Host {
                 sent.back
                     .iter()
                     .flat_map(|(_, ranges)| ranges.iter().copied())
-                    .chain(sent.texture_back_ranges.iter().copied()),
+                    .chain(sent.publication_ranges.iter().copied()),
             );
+            if !sent.publication_ranges.is_empty() { join_ranges(publications, sent.publication_ranges.iter().copied()); }
             *flying += 1;
             *target = *submitted;
             items.push(Late::Run(Flight {
@@ -9644,7 +9653,7 @@ impl Host {
                 card: sent.card,
                 back: sent.back,
                 own: sent.own,
-                texture_back_ranges: sent.texture_back_ranges,
+                publication_ranges: sent.publication_ranges,
             }));
             items.extend(
                 sent.writes
@@ -9812,6 +9821,7 @@ impl Host {
                 let mut line = line();
                 if line.line.is_empty() {
                     line.settling = false;
+                    line.publications.clear();
                     break;
                 }
                 line.settling = true;
@@ -10030,7 +10040,15 @@ impl Host {
         self.video_memory_look();
         // The round of the heaps' records asked for when the title submitted
         // these lists, if that is known (`crate::heap_marks`, 0: not).
-        let heaps_mark = if late { crate::heap_marks::needed() } else { 0 };
+        // A readback heap has no GPU representation the prelude may forward.
+        // Wait only when this submission consumes or overwrites pending bytes.
+        let waited_for_publication = if late && relay() {
+            relay_wait(WHY_READ, |line| !linear_readback::conflicts(&line.publications, runs))
+        } else if late && linear_readback::conflicts(&line().publications, runs) {
+            self.settle(&mut submitted, WHY_READ);
+            true
+        } else { false };
+        let heaps_mark = if late && !waited_for_publication { crate::heap_marks::needed() } else { 0 };
         // Else with [`heap_sync_first`]: the heaps' records begun now, beside
         // the planning of steps done on the card and the look at flights.
         let first_heaps = (late && heaps_mark == 0 && heap_sync_first())
@@ -10441,15 +10459,7 @@ impl Host {
             // any thread, signals a higher one.
             *submitted += 1;
             let back = crate::picked::with(declared, &picked.written);
-            let mut texture_back_ranges = Vec::new();
-            for list in runs {
-                texture_back_ranges.extend(
-                    list.deferred()
-                        .texture_backs
-                        .iter()
-                        .map(crate::texback::Back::range),
-                );
-            }
+            let publication_ranges = linear_readback::pending(runs);
             let writes = runs
                 .iter()
                 .flat_map(|l| l.deferred().writes.clone())
@@ -10478,7 +10488,7 @@ impl Host {
                 card: None,
                 back,
                 own,
-                texture_back_ranges,
+                publication_ranges,
                 writes,
                 handoff: Some(Box::new(handoff)),
             };
@@ -10561,15 +10571,7 @@ impl Host {
             }
             split.part(5);
             let back = crate::picked::with(declared, &picked.written);
-            let mut texture_back_ranges = Vec::new();
-            for list in runs {
-                texture_back_ranges.extend(
-                    list.deferred()
-                        .texture_backs
-                        .iter()
-                        .map(crate::texback::Back::range),
-                );
-            }
+            let publication_ranges = linear_readback::pending(runs);
             let writes = runs
                 .iter()
                 .flat_map(|l| l.deferred().writes.clone())
@@ -10586,7 +10588,7 @@ impl Host {
                 card,
                 back,
                 own,
-                texture_back_ranges,
+                publication_ranges,
                 writes,
                 handoff: None,
             };
@@ -12412,10 +12414,10 @@ impl HostList {
     pub(crate) fn defer_read_back(
         &self,
         buffer: ID3D12Resource,
-        dst: *mut u8,
+        target: std::sync::Arc<crate::texback::Ticket>,
         rows: crate::resource::ReadbackRows,
     ) {
-        self.deferred().backs.push((buffer, dst as usize, rows));
+        self.deferred().backs.push(linear_readback::Readback { buffer, target, rows });
     }
 
     /// Stores `what` (`bytes` of it) at `dst` once the list has run.
@@ -14659,34 +14661,32 @@ fn direct_writes() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_DIRECT_WRITES").is_none_or(|v| v != "0"))
 }
 
+/// Write from live host storage into an already materialized guest range.
+/// A guarded publication cannot re-enter the mapping gate to retry.
+fn write_open(at: usize, src: *const u8, len: usize) -> bool {
+    use windows_sys::Win32::System::{Diagnostics::Debug::WriteProcessMemory, Threading::GetCurrentProcess};
+    if crate::safecopy::on() {
+        // SAFETY: the caller supplies len live bytes; an inaccessible destination fails the copy.
+        return unsafe { crate::safecopy::copy(at as *mut u8, src, len) };
+    }
+    let mut done = 0;
+    // SAFETY: the source is live and both system calls check destination accessibility.
+    let ok = unsafe {
+        if direct_writes() {
+            NtWriteVirtualMemory(GetCurrentProcess(), at as _, src.cast(), len, &mut done) >= 0
+        } else {
+            WriteProcessMemory(GetCurrentProcess(), at as _, src.cast(), len, &mut done) != 0
+        }
+    };
+    ok && done == len
+}
+
 /// Copies host memory into title memory after a submission (what shaders
 /// wrote), leaving pages that are not mapped alone.
 pub(crate) fn write_mapped(dst: *mut u8, src: *const u8, len: usize) {
-    use windows_sys::Win32::System::Diagnostics::Debug::WriteProcessMemory;
-    use windows_sys::Win32::System::Threading::GetCurrentProcess;
     crate::watch::materialize(dst as usize, len);
-    let direct = direct_writes();
     let since = crate::watch::changes();
-    let write = |at: usize, n: usize| {
-        let from = src.wrapping_add(at - dst as usize);
-        if crate::safecopy::on() {
-            // SAFETY: the source is ours; a destination page that is not
-            // there, or not writable, fails the copy.
-            return unsafe { crate::safecopy::copy(at as *mut u8, from, n) };
-        }
-        let mut done = 0;
-        if direct {
-            // SAFETY: as below; the kernel checks the destination and
-            // writes nothing it cannot (the caller opened its guards:
-            // `crate::watch::writing`).
-            return unsafe {
-                NtWriteVirtualMemory(GetCurrentProcess(), at as _, from.cast(), n, &mut done) >= 0
-            };
-        }
-        // SAFETY: the source is our mapped host copy; the kernel checks the
-        // destination.
-        unsafe { WriteProcessMemory(GetCurrentProcess(), at as _, from.cast(), n, &mut done) != 0 }
-    };
+    let write = |at: usize, n: usize| write_open(at, src.wrapping_add(at - dst as usize), n);
     if len == 0 || write(dst as usize, len) {
         return;
     }

@@ -723,16 +723,9 @@ pub(super) fn writers(items: &[Late]) -> Vec<Writer> {
                         copy: false,
                     }));
                 }
-                for &i in &flight.order {
-                    for &(_, at, shape) in &flight.lists[i].host().deferred().backs {
-                        out.push(Writer {
-                            shadow: None,
-                            from: at,
-                            to: at + shape.guest_bytes(),
-                            copy: false,
-                        });
-                    }
-                }
+                out.extend(flight.publication_ranges.iter().map(|&(from, to)| Writer {
+                    shadow: None, from, to, copy: false,
+                }));
                 out.extend(flight.own.iter().flat_map(Taken::copied));
             }
             Late::Write(at, _, bytes) => out.push(Writer {
